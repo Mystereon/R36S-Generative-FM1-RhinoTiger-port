@@ -820,7 +820,21 @@ int main(void)
     vis_mode_cycle();
     CHECK(vis_mode == 5 && strcmp(vis_mode_name(), "ORGANIC") == 0, "modes: cycle 4->5 ORGANIC");
     vis_mode_cycle();
-    CHECK(vis_mode == 0, "modes: cycle wraps 5->0 SPECTRUM");
+    CHECK(vis_mode == 6 && strcmp(vis_mode_name(), "TUNNEL") == 0, "modes: cycle 5->6 TUNNEL");
+    vis_mode_cycle();
+    CHECK(vis_mode == 7 && strcmp(vis_mode_name(), "STARFIELD") == 0, "modes: cycle 6->7 STARFIELD");
+    vis_mode_cycle();
+    CHECK(vis_mode == 8 && strcmp(vis_mode_name(), "KALEIDOSCOPE") == 0, "modes: cycle 7->8 KALEIDOSCOPE");
+    vis_mode_cycle();
+    CHECK(vis_mode == 9 && strcmp(vis_mode_name(), "FIRE") == 0, "modes: cycle 8->9 FIRE");
+    vis_mode_cycle();
+    CHECK(vis_mode == 10 && strcmp(vis_mode_name(), "RADIAL") == 0, "modes: cycle 9->10 RADIAL");
+    vis_mode_cycle();
+    CHECK(vis_mode == 11 && strcmp(vis_mode_name(), "WAVE") == 0, "modes: cycle 10->11 WAVE");
+    vis_mode_cycle();
+    CHECK(vis_mode == 12 && strcmp(vis_mode_name(), "GOOM") == 0, "modes: cycle 11->12 GOOM");
+    vis_mode_cycle();
+    CHECK(vis_mode == 0, "modes: cycle wraps 12->0 SPECTRUM");
     /* A on VIS cycles the mode and plays no note; off VIS it does not
      * cycle (it plays its white key as before) */
     vis_active = 1;
@@ -860,8 +874,8 @@ int main(void)
         vis_feed(pcm, 256);
         stub_tick = 0;                  /* on the beat: ring at full strength */
         vis_active = 1;
-        uint64_t hashes[6] = { 0 };
-        for (int m = 0; m < 6; m++) {
+        uint64_t hashes[12] = { 0 };
+        for (int m = 0; m < 12; m++) {
             vis_mode = m;
             memset(frame640, 0, sizeof frame640);
             render_vis();
@@ -871,10 +885,10 @@ int main(void)
         }
         {
             int distinct = 1;
-            for (int a = 0; a < 6 && distinct; a++)
-                for (int b = a + 1; b < 6; b++)
+            for (int a = 0; a < 12 && distinct; a++)
+                for (int b = a + 1; b < 12; b++)
                     if (hashes[a] == hashes[b]) distinct = 0;
-            CHECK(distinct, "modes render: all six modes draw a distinct frame");
+            CHECK(distinct, "modes render: all twelve modes draw a distinct frame");
         }
         /* SCOPE: the acid waveform fills the content area (tall span) */
         vis_mode = VIS_SCOPE;
@@ -953,6 +967,181 @@ int main(void)
         vis_mode = 0;
     }
 
+    /* --- v16 modes: render signatures for the six new modes, and the
+     * mode persisting for the session --- */
+    {
+        int16_t pcm[512];
+        for (int i = 0; i < 256; i++) {
+            pcm[2 * i] = (int16_t)(30000.0f * sinf(2.0f * (float)M_PI * 8.0f * (float)i / 256.0f));
+            pcm[2 * i + 1] = (int16_t)(30000.0f * sinf(2.0f * (float)M_PI * 13.0f * (float)i / 256.0f));
+        }
+        /* fill the whole waveform ring (WAVE reads it across its grid) */
+        for (int k = 0; k < 8; k++) vis_feed(pcm, 256);
+        stub_tick = 0;                  /* on the beat: env at full strength */
+        /* open VIS properly (the HOOKS tests leave stub_page off
+         * GLOBAL, and vis_poll would close a directly-set VIS) */
+        stub_page = 16;
+        CHECK(vis_select_enc(+1) == 1 && vis_active == 1, "v16: open VIS via SELECT right past GLOBAL");
+        /* TUNNEL: rings + spokes in the part hues (not the background) */
+        vis_mode = VIS_TUNNEL;
+        memset(frame640, 0, sizeof frame640);
+        render_vis();
+        {
+            int tun_px = 0;
+            for (int y = 26; y < 361; y++)
+                for (int x = 12; x < 628; x++)
+                    if (frame640[y * 640 + x] != 0x1100u) tun_px++;
+            CHECK(tun_px > 200, "v16 render: TUNNEL rings+spokes drawn (%d px)", tun_px);
+        }
+        /* STARFIELD: stars in the part hues */
+        vis_mode = VIS_STARFIELD;
+        memset(frame640, 0, sizeof frame640);
+        render_vis();
+        {
+            int star_px = 0;
+            for (int y = 26; y < 361; y++)
+                for (int x = 12; x < 628; x++) {
+                    uint16_t px = frame640[y * 640 + x];
+                    if (px == 0x1000u || px == 0x1200u || px == 0x1300u || px == 0x1400u || px == 0x1500u) star_px++;
+                }
+            CHECK(star_px > 40, "v16 render: STARFIELD stars drawn (%d px)", star_px);
+        }
+        /* KALEIDOSCOPE: the mirrored field covers the content area */
+        vis_mode = VIS_KALEIDOSCOPE;
+        memset(frame640, 0, sizeof frame640);
+        render_vis();
+        {
+            int kal_px = 0;
+            for (int y = 26; y < 362; y++)
+                for (int x = 0; x < 640; x++)
+                    if (frame640[y * 640 + x] != 0x1100u) kal_px++;
+            CHECK(kal_px > 100000, "v16 render: KALEIDOSCOPE field covers the area (%d px)", kal_px);
+        }
+        /* FIRE: let the flame rise (heat climbs one row per present),
+         * then it must fill the lower half in more than one hue */
+        vis_mode = VIS_FIRE;
+        for (int f = 0; f < 30; f++) {
+            memset(frame640, 0, sizeof frame640);
+            render_vis();
+        }
+        {
+            int fire_px = 0, fire_base = 0, fire_tip = 0;
+            for (int y = 200; y < 362; y++)
+                for (int x = 0; x < 640; x++) {
+                    uint16_t px = frame640[y * 640 + x];
+                    if (px != 0x1100u) fire_px++;
+                    if (px == 0x1000u) fire_base++;
+                    if (px == 0x1300u) fire_tip++;
+                }
+            CHECK(fire_px > 5000 && fire_base > 100 && fire_tip > 100,
+                  "v16 render: FIRE flame risen (area %d px, base %d px, tip %d px)", fire_px, fire_base, fire_tip);
+        }
+        /* RADIAL: circular bars in the part hues */
+        vis_mode = VIS_RADIAL;
+        memset(frame640, 0, sizeof frame640);
+        render_vis();
+        {
+            int rad_px = 0;
+            for (int y = 26; y < 361; y++)
+                for (int x = 12; x < 628; x++) {
+                    uint16_t px = frame640[y * 640 + x];
+                    if (px == 0x1000u || px == 0x1200u || px == 0x1300u || px == 0x1400u || px == 0x1500u) rad_px++;
+                }
+            CHECK(rad_px > 300, "v16 render: RADIAL circular bars drawn (%d px)", rad_px);
+        }
+        /* WAVE: the landscape grid in the part hues */
+        vis_mode = VIS_WAVE;
+        memset(frame640, 0, sizeof frame640);
+        render_vis();
+        {
+            int wav_px = 0;
+            for (int y = 26; y < 361; y++)
+                for (int x = 12; x < 628; x++) {
+                    uint16_t px = frame640[y * 640 + x];
+                    if (px == 0x1000u || px == 0x1200u || px == 0x1300u || px == 0x1400u || px == 0x1500u) wav_px++;
+                }
+            CHECK(wav_px > 500, "v16 render: WAVE landscape grid drawn (%d px)", wav_px);
+        }
+        /* the mode persists across renders and polls, and A cycles
+         * through the new modes and wraps */
+        vis_mode = 9;   /* FIRE */
+        render_vis();
+        CHECK(vis_mode == 9 && strcmp(vis_mode_name(), "FIRE") == 0, "v16: mode persists across a render (FIRE)");
+        vis_poll();   /* page unchanged: VIS stays, mode stays */
+        CHECK(vis_active == 1 && vis_mode == 9, "v16: mode persists across vis_poll (FIRE)");
+        ev_key(BTN_SOUTH, 1);
+        CHECK(vis_mode == 10, "v16: A on VIS cycles FIRE->RADIAL");
+        ev_key(BTN_SOUTH, 0);
+        ev_key(BTN_SOUTH, 1);
+        CHECK(vis_mode == 11 && strcmp(vis_mode_name(), "WAVE") == 0, "v16: A on VIS cycles RADIAL->WAVE");
+        ev_key(BTN_SOUTH, 0);
+        ev_key(BTN_SOUTH, 1);
+        CHECK(vis_mode == 12 && strcmp(vis_mode_name(), "GOOM") == 0, "v17: A on VIS cycles WAVE->GOOM");
+        ev_key(BTN_SOUTH, 0);
+        ev_key(BTN_SOUTH, 1);
+        CHECK(vis_mode == 0, "v17: A on VIS wraps GOOM->SPECTRUM");
+        ev_key(BTN_SOUTH, 0);
+        vis_active = 0;
+        vis_mode = 0;
+    }
+
+    /* --- v17 GOOM: the vendored core renders, animates, and the HUD
+     * strips stay solid over the full-frame picture. --- */
+    {
+        int16_t pcm[512];
+        for (int i = 0; i < 256; i++) {
+            pcm[2 * i] = (int16_t)(30000.0f * sinf(2.0f * (float)M_PI * 8.0f * (float)i / 256.0f));
+            pcm[2 * i + 1] = (int16_t)(30000.0f * sinf(2.0f * (float)M_PI * 13.0f * (float)i / 256.0f));
+        }
+        for (int k = 0; k < 8; k++) vis_feed(pcm, 256);
+        stub_tick = 0;
+        stub_page = 16;
+        CHECK(vis_select_enc(+1) == 1 && vis_active == 1, "v17 GOOM: open VIS via SELECT right past GLOBAL");
+        vis_mode = VIS_GOOM;
+        memset(frame640, 0, sizeof frame640);
+        render_vis();
+        {
+            /* the picture area (below the title strip) is Goom's, not
+             * the background; the HUD strips are the background. */
+            int goom_px = 0;
+            for (int y = 26; y < 364; y++)
+                for (int x = 0; x < 640; x++)
+                    if (frame640[y * 640 + x] != 0x1100u) goom_px++;
+            CHECK(goom_px > 10000, "v17 GOOM: Goom picture drawn (%d px, not background)", goom_px);
+            CHECK(frame640[0] == 0x1100u && frame640[639] == 0x1100u,
+                  "v17 GOOM: title strip solid (corners are the background)");
+            CHECK(frame640[479 * 640] == 0x1100u && frame640[479 * 640 + 639] == 0x1100u,
+                  "v17 GOOM: info strip solid (bottom corners are the background)");
+            {
+                /* the title text is drawn AFTER the picture (v17 fix:
+                 * Goom's HUD strips would erase it otherwise). */
+                int title_px = 0;
+                for (int y = 6; y < 22; y++)
+                    for (int x = 0; x < 640; x++)
+                        if (frame640[y * 640 + x] == 0xFFFFu) title_px++;
+                CHECK(title_px > 20, "v17 GOOM: title text drawn over the picture (%d px)", title_px);
+            }
+        }
+        /* a second present with fresh audio animates the picture. */
+        {
+            uint16_t first[640 * 480];
+            memcpy(first, frame640, sizeof first);
+            for (int k = 0; k < 8; k++) vis_feed(pcm, 256);
+            render_vis();
+            int diff = 0;
+            for (int i = 0; i < 640 * 480; i++)
+                if (frame640[i] != first[i]) diff++;
+            CHECK(diff > 1000, "v17 GOOM: second present differs (%d px) — it animates", diff);
+        }
+        /* mode persists across renders and polls. */
+        render_vis();
+        CHECK(vis_mode == 12 && strcmp(vis_mode_name(), "GOOM") == 0, "v17 GOOM: mode persists across a render");
+        vis_poll();
+        CHECK(vis_active == 1 && vis_mode == 12, "v17 GOOM: mode persists across vis_poll");
+        vis_active = 0;
+        vis_mode = 0;
+    }
+
     /* --- v15: WARP splash — the logo header converts cleanly --- */
     stub_expect_held = 0;
     CHECK(warp_splash_on() == 0, "splash: off when the logo is down");
@@ -974,11 +1163,12 @@ int main(void)
         CHECK(splash_nz > 100000, "splash: %d non-black pixels", splash_nz);
     }
 
-    /* --- v15: HOOKS — half-time scheduling, loop wrap, clean stop --- */
-    /* Half-time, exactly: one engine beat (136 BPM) is 240 hook-ticks,
-     * so the 256-frame block advances 240*256/(44100*60/136) ticks. */
-    CHECK(fabsf(HOOK_TICKS_PER_FRAME * 44100.0f * 60.0f / 136.0f - 240.0f) < 0.001f,
-          "hook: one engine beat is 240 hook-ticks (half-time, got %.4f)",
+    /* --- v17: HOOKS — full-speed scheduling, loop wrap, clean stop --- */
+    /* Full speed, exactly: one engine beat (136 BPM) is 480 hook-ticks
+     * (v15's half-time 240 was a bad call — device testing showed the
+     * half-speed hooks sounded awful). */
+    CHECK(fabsf(HOOK_TICKS_PER_FRAME * 44100.0f * 60.0f / 136.0f - 480.0f) < 0.001f,
+          "hook: one engine beat is 480 hook-ticks (full speed, got %.4f)",
           HOOK_TICKS_PER_FRAME * 44100.0f * 60.0f / 136.0f);
     {
         int16_t hbuf[512];
@@ -991,14 +1181,16 @@ int main(void)
         CHECK(!hook_note_on(35) && !hook_note_on(42) && !hook_note_on(38) && !hook_note_on(44),
               "hook: drum notes never sound (role 4 skipped)");
         CHECK(hook_voices_active() == 2, "hook: exactly 2 voices for the first chord (got %d)", hook_voices_active());
-        for (int b = 1; b < 300; b++) hook_mix(hbuf, 256);
+        /* the second chord is at tick 960: at full speed that is
+         * 960 / 6.317 ticks per block = block 152. */
+        for (int b = 1; b < 100; b++) hook_mix(hbuf, 256);
         CHECK(!hook_note_on(62) && !hook_note_on(65),
-              "hook: second chord NOT sounding after 300 blocks (tick 960 needs 304 — half-time)");
-        for (int b = 300; b < 330; b++) hook_mix(hbuf, 256);
-        CHECK(hook_note_on(62) && hook_note_on(65), "hook: second chord (62/65) sounds by block 330");
-        CHECK(!hook_note_on(70) && !hook_note_on(74), "hook: first chord released and faded by block 330");
-        /* a full loop: 15360 ticks / 3.158 ticks per block = 4864 blocks */
-        for (int b = 330; b < 4870; b++) hook_mix(hbuf, 256);
+              "hook: second chord NOT sounding after 100 blocks (tick 960 needs 152 — full speed)");
+        for (int b = 100; b < 160; b++) hook_mix(hbuf, 256);
+        CHECK(hook_note_on(62) && hook_note_on(65), "hook: second chord (62/65) sounds by block 160");
+        CHECK(!hook_note_on(70) && !hook_note_on(74), "hook: first chord released by block 160 (gate ends at tick 960)");
+        /* a full loop: 15360 ticks / 6.317 ticks per block = 2432 blocks */
+        for (int b = 160; b < 2440; b++) hook_mix(hbuf, 256);
         CHECK(hook_loop == 1, "hook: loop count is 1 after a full loop (got %d)", hook_loop);
         CHECK(hook_note_on(70) && hook_note_on(74), "hook: first chord sounds again in loop 2");
         /* deselect: every voice releases, none hangs */
@@ -1017,6 +1209,35 @@ int main(void)
         hook_select(HOOK_OFF);
         for (int b = 0; b < 40; b++) hook_mix(hbuf, 256);
         CHECK(hook_voices_active() == 0, "hook: HELIOSPHAN voices silent after deselect");
+        /* v17: every one of the 24 hooks loads and sounds. The table
+         * is sane (events, pitched notes, artist), and each hook
+         * produces a voice within one full loop (2432 blocks). */
+        CHECK(HOOK_N == 25, "v17 hooks: 24 hooks + OFF = 25 rows (got %d)", HOOK_N);
+        for (int h = 1; h < HOOK_N; h++) {
+            CHECK(hook_defs[h].n > 0 && hook_defs[h].ev != NULL,
+                  "v17 hooks: %s has events (%d)", hook_name(h), hook_defs[h].n);
+            CHECK(hook_pitched_count(h) > 0,
+                  "v17 hooks: %s has pitched notes (%d)", hook_name(h), hook_pitched_count(h));
+            CHECK(hook_artist(h)[0] != 0,
+                  "v17 hooks: %s has an artist (%s)", hook_name(h), hook_artist(h));
+        }
+        {
+            hook_sel = HOOK_OFF;
+            int sounded = 0;
+            for (int h = 1; h < HOOK_N; h++) {
+                hook_select(h);
+                int on = 0;
+                for (int b = 0; b < 2600 && !on; b++) {
+                    hook_mix(hbuf, 256);
+                    if (hook_voices_active() > 0) on = 1;
+                }
+                if (on) sounded++;
+                else { failures++; printf("FAIL: v17 hooks: %s never sounded in a full loop\n", hook_name(h)); }
+                hook_select(HOOK_OFF);
+                for (int b = 0; b < 40; b++) hook_mix(hbuf, 256);
+            }
+            CHECK(sounded == 24, "v17 hooks: all 24 hooks sound within a loop (%d/24)", sounded);
+        }
         /* the mix actually adds samples: a silent buffer gains energy */
         hook_select(HOOK_FLIM);
         memset(hbuf, 0, sizeof hbuf);
@@ -1057,10 +1278,24 @@ int main(void)
     CHECK(hook_sel == HOOK_HELIOSPHAN, "HOOKS: D-pad up selects HELIOSPHAN");
     ev_key(BTN_DPAD_UP, 0);
     ev_key(BTN_DPAD_UP, 1);
+    CHECK(hook_sel == HOOK_ASSASSIN, "HOOKS: D-pad up selects ASSASSIN (the third hook)");
+    ev_key(BTN_DPAD_UP, 0);
+    /* cycle all the way to the last hook: 21 more ups from ASSASSIN */
+    for (int k = 0; k < 21; k++) {
+        ev_key(BTN_DPAD_UP, 1);
+        ev_key(BTN_DPAD_UP, 0);
+    }
+    CHECK(hook_sel == HOOK_THUNDERSTRUCK, "HOOKS: D-pad up reaches the last hook (THUNDERSTRUCK)");
+    CHECK(hooks_scroll == HOOK_N - HOOKS_ROWS_VISIBLE,
+          "HOOKS: window scrolled to the bottom (scroll %d)", hooks_scroll);
+    ev_key(BTN_DPAD_UP, 1);
     CHECK(hook_sel == HOOK_OFF, "HOOKS: D-pad up wraps to OFF");
+    CHECK(hooks_scroll == 0, "HOOKS: window back at the top (scroll %d)", hooks_scroll);
     ev_key(BTN_DPAD_UP, 0);
     ev_key(BTN_DPAD_DOWN, 1);
-    CHECK(hook_sel == HOOK_HELIOSPHAN, "HOOKS: D-pad down wraps to HELIOSPHAN");
+    CHECK(hook_sel == HOOK_THUNDERSTRUCK, "HOOKS: D-pad down wraps to THUNDERSTRUCK");
+    CHECK(hooks_scroll == HOOK_N - HOOKS_ROWS_VISIBLE,
+          "HOOKS: D-pad down scrolls to the bottom (scroll %d)", hooks_scroll);
     ev_key(BTN_DPAD_DOWN, 0);
     ev_key(BTN_DPAD_LEFT, 1);
     CHECK(hooks_active == 0 && vis_active == 1 && hook_sel == HOOK_OFF,
@@ -1093,6 +1328,14 @@ int main(void)
     CHECK(hook_sel == HOOK_FLIM, "HOOKS: script hook:FLIM selects FLIM");
     script_apply(100);
     CHECK(hook_sel == HOOK_OFF, "HOOKS: script hook:OFF deselects");
+    /* v17: a Gen X hook by script name (with a space in it). */
+    n_script_evs = 0; hook_sel = HOOK_OFF;
+    script_parse("0:hook:THUNDERSTRUCK,100:hook:OFF");
+    CHECK(n_script_evs == 2, "HOOKS: script hook:THUNDERSTRUCK parses to 2 events");
+    script_apply(0);
+    CHECK(hook_sel == HOOK_THUNDERSTRUCK, "HOOKS: script hook:THUNDERSTRUCK selects it");
+    script_apply(100);
+    CHECK(hook_sel == HOOK_OFF, "HOOKS: script hook:OFF deselects again");
     /* on HOOKS the left stick drives the selected knob whatever the
      * mode is (in GRID mode it would otherwise move the cursor) */
     hooks_active = 1;
@@ -1105,25 +1348,50 @@ int main(void)
     CHECK(enc_acc[E_K2] == 1 && live_cursor == 0, "HOOKS: left stick X in GRID mode drives selected K2, cursor unmoved");
     ev_abs(ABS_X, 0);
     hooks_active = 0;
-    /* render: the selected row is red, the others are not */
+    /* render: the selected row is red, the others are not. Rows are
+     * 34 px from y 60 (OFF 60, FLIM 94, HELIOSPHAN 128). */
     {
         hooks_active = 1; hook_sel = HOOK_FLIM; hook_loop = 1; hook_bar = 3;
+        hooks_scroll = 0;
         memset(frame640, 0, sizeof frame640);
         render_hooks();
         int red_off = 0, red_flim = 0, red_hel = 0;
-        for (int y = 88; y < 112; y++)
+        for (int y = 60; y < 94; y++)
             for (int x = 0; x < 640; x++)
                 if (frame640[y * 640 + x] == 0xF800u) red_off++;
-        for (int y = 148; y < 172; y++)
+        for (int y = 94; y < 128; y++)
             for (int x = 0; x < 640; x++)
                 if (frame640[y * 640 + x] == 0xF800u) red_flim++;
-        for (int y = 208; y < 232; y++)
+        for (int y = 128; y < 162; y++)
             for (int x = 0; x < 640; x++)
                 if (frame640[y * 640 + x] == 0xF800u) red_hel++;
         CHECK(red_flim > 0, "HOOKS render: selected FLIM row is red (got %d px)", red_flim);
         CHECK(red_off == 0, "HOOKS render: OFF row is not red (got %d px)", red_off);
         CHECK(red_hel == 0, "HOOKS render: HELIOSPHAN row is not red (got %d px)", red_hel);
         hooks_active = 0;
+    }
+    /* render, scrolled: the last hook is the bottom visible row and
+     * it is red; the top visible row is not. */
+    {
+        hooks_active = 1; hook_sel = HOOK_OFF; hooks_scroll = 0;
+        hook_select(HOOK_THUNDERSTRUCK);
+        CHECK(hooks_scroll == HOOK_N - HOOKS_ROWS_VISIBLE,
+              "HOOKS render: selecting THUNDERSTRUCK scrolls to %d", hooks_scroll);
+        hook_loop = 2; hook_bar = 5;
+        memset(frame640, 0, sizeof frame640);
+        render_hooks();
+        int red_top = 0, red_bottom = 0;
+        for (int y = 60; y < 94; y++)
+            for (int x = 0; x < 640; x++)
+                if (frame640[y * 640 + x] == 0xF800u) red_top++;
+        for (int y = 298; y < 332; y++)
+            for (int x = 0; x < 640; x++)
+                if (frame640[y * 640 + x] == 0xF800u) red_bottom++;
+        CHECK(red_bottom > 0, "HOOKS render: scrolled THUNDERSTRUCK row is red (got %d px)", red_bottom);
+        CHECK(red_top == 0, "HOOKS render: top visible row is not red (got %d px)", red_top);
+        hooks_active = 0;
+        hook_sel = HOOK_OFF;
+        hooks_scroll = 0;
     }
 
     printf(failures ? "%d FAILURES\n" : "all tests passed\n", failures);

@@ -1,6 +1,6 @@
 #!/bin/bash
-# WARP for the R36S (KNULLI) — launcher, v15 (NATIVE, visualisation page,
-# WARP splash, real-music hooks). The port was RhinoTiger; the loader
+# WARP for the R36S (KNULLI) — launcher, v17 (NATIVE, visualisation page (thirteen modes,
+# incl. GOOM), WARP splash, real-music hooks at full speed — 24 hooks).
 # now says WARP and the splash is the WARP globe, but the folder and
 # .sh keep the RhinoTiger names (the settings file path and the
 # install steps depend on them).
@@ -162,9 +162,9 @@ scan_holder() {
     done
   done
   # v8: NO fuser here — it is redundant with the /proc scan above
-  # and is itself a stall risk on minimal systems (Ian watched the
-  # v7 preamble scroll, then hang for ages, in exactly this
-  # section). The /proc scan alone is the diagnostic.
+  # and is itself a stall risk on minimal systems (v7 hung for ages
+  # in exactly this section, scrolling the preamble). The /proc scan
+  # alone is the diagnostic.
 }
 : > holder-scan.log 2>/dev/null || true   # fresh file each launch
 if command -v timeout >/dev/null 2>&1; then
@@ -184,7 +184,7 @@ fi
   echo "launcher: $0  (HERE=$HERE)"
   ls -l
   echo "host executable? $(test -x ./rhinotiger-host && echo YES || echo NO)"
-  echo "native build (v15 WARP: no .rfm1 module — the engine is compiled in)"
+  echo "native build (v17 WARP: no .rfm1 module — the engine is compiled in)"
   echo "snd devices:"; ls /dev/snd 2>/dev/null || echo "(no /dev/snd)"
   echo "audio holder scan: backgrounded to holder-scan.log — host starts now (the host log has the primary holder scan)"
   # v8: what audio stack is on this device? PipeWire with
@@ -243,7 +243,7 @@ fi
 sync 2>/dev/null || true
 sync_loop_start
 # v9: PipeWire quantum (OZMA 0.9.5's KNULLI practice, device-proven
-# on this R36S — Ian runs OZMA there). Without this, PipeWire runs
+# on this R36S). Without this, PipeWire runs
 # 64-frame cycles (~1.3 ms) and a slow producer starves constantly;
 # OZMA uses 256/48000 (5.3 ms); we use 512/48000 (10.7 ms) because
 # our producer is slower. PIPEWIRE_LATENCY is honored by the

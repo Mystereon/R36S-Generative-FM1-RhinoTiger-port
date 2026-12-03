@@ -1,4 +1,4 @@
-# tempo-136.patch — v13: pin the tempo at 136 BPM (Ian: all BPMs 136, for performance).
+# tempo-136.patch — v13: pin the tempo at 136 BPM (all BPMs 136, for performance).
 #
 # Against vendored RhinoTiger @ 2405ccf (fm1-base @ 968d570), as bundled
 # under src/rt/. The vendored sources stay pristine in the tree;
@@ -23,7 +23,7 @@
 #    exact mode that is on by default. It still returns 1, so the knob
 #    shows TEMPO 136.
 #
-# Deliberately NOT pinned (a decision for Ian, see src/README.md): the
+# Deliberately NOT pinned (an open decision, see src/README.md): the
 # GROOVE-page tempo knob (P_TEMPO) while AUTO PLAY is OFF still moves the
 # tempo off 136 — that is a manual override, and the brief's proof (tempo
 # 136 across world changes and AUTO PLAY chapters) does not cover it.

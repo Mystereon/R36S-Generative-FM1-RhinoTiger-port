@@ -1,9 +1,8 @@
 /* ------------------------------------------------------------ HOOKS (v15) --- */
-/* Real music in the port — Ian's direction (2026-12-03 04:36): "let's
- * put real music in the port, so it plays things that are familiar".
- * The recognisable hooks (Aphex Twin's FLIM and HELIOSPHAN, from the
- * PERF1 artist kit) play over the generative backing as patterns:
- * the user picks one on the HOOKS page and it loops while selected.
+/* Real music in the port — recognisable hooks that play over the
+ * generative backing as patterns. The hooks (Aphex Twin's FLIM and
+ * HELIOSPHAN, from the PERF1 artist kit) are picked on the HOOKS
+ * page and loop while selected.
  *
  * HOW THE HOOK IS VOICED — the engine cannot take arbitrary notes.
  * I read the firmware first: the only note-injection point is
@@ -26,42 +25,46 @@
  * sees it too. The hook is a dreamy pad/lead over psytrance; the
  * synth is deliberately gentle, not another lead.
  *
- * HALF-TIME — the hooks are slow originals (FLIM ~75 bpm) against
- * the port's pinned 136 BPM. Each hook plays at half-time: one hook
- * quarter note spans 2 engine beats, so the 8-bar hook spans 16
- * engine bars and the effective tempo is 68 BPM. In ticks: the
- * engine has 24 ticks per beat, the hook 480 per quarter, so one
- * engine beat is 240 hook-ticks and one engine tick is 10
- * hook-ticks. (An early note in the brief said "each hook tick = 2
- * engine ticks" — that is backwards: at 2 engine ticks per hook
- * tick the 8-bar hook would span 320 engine bars. The half-time
- * intent — 8 hook bars = 16 engine bars — is what is built here.)
- * The scheduler is driven by rendered frames (not wall time), so
- * the hook stays locked to the engine's audible output: it advances
- * HOOK_TICKS_PER_FRAME per rendered frame, only while the engine
- * is playing (ps_playing); pausing releases the voices instead of
- * cutting them.
+ * FULL SPEED (v17) — device testing of v15 showed the half-speed
+ * hooks sounded awful while the full-speed ones sounded right. The
+ * v15 player played every hook at half-time (one hook quarter = 2
+ * engine beats, effective 68 BPM) — that was a bad call, and it is
+ * gone: hook ticks now map 1:1 onto the engine's 136 BPM grid, so
+ * the 8-bar hook spans 8 engine bars. In ticks: the engine has 24
+ * ticks per beat, the hook 480 per quarter, so one engine beat is
+ * 480 hook-ticks and one engine tick is 20 hook-ticks. Fast motifs
+ * (Thunderstruck's 16ths, Chop Suey's chugs) play fast — at their
+ * real speed; nothing is slowed down. The scheduler is driven by
+ * rendered frames (not wall time), so the hook stays locked to the
+ * engine's audible output: it advances HOOK_TICKS_PER_FRAME per
+ * rendered frame, only while the engine is playing (ps_playing);
+ * pausing releases the voices instead of cutting them.
  *
  * THE DATA — hooks/flim_core.h and hooks/heliosphan_core.h, copied
- * verbatim from the PERF1 kit (Developer/artist-seeds/WARP/*):
- * C arrays of artist_seed_event_t {uint16_t tick, gate; uint8_t
- * note, velocity, role, lane}, PPQ=480, 8 bars = 15360 ticks.
- * Roles: pad=0, bass=1, texture=2, lead=3 (pitched — played) and
- * drums=4 (skipped: the engine already has its own kick/perc, and
- * the hook's drum notes are MIDI drum pitches, not melody). To add
- * a third hook later, drop its *_core.h in src/hooks/ and add one
- * row to hook_defs[] below — see hooks/README.md for the format.
+ * verbatim from the PERF1 kit (Developer/artist-seeds/WARP/*), plus
+ * 22 Gen X hooks cut for v17 (see hooks/README.md): C arrays of
+ * artist_seed_event_t {uint16_t tick, gate; uint8_t note, velocity,
+ * role, lane}, PPQ=480, 8 bars = 15360 ticks. Roles: pad=0, bass=1,
+ * texture=2, lead=3 (pitched — played) and drums=4 (skipped: the
+ * engine already has its own kick/perc, and the hook's drum notes
+ * are MIDI drum pitches, not melody). To add another hook later,
+ * drop its *_core.h in src/hooks/ and add one row to hook_defs[]
+ * below — see hooks/README.md for the format. 24 hooks in total
+ * (FLIM + HELIOSPHAN + 22), so the page is a scrollable list.
  *
  * THE PAGE — HOOKS is a host-owned page in the SELECT cycle, one
  * step past VIS (GLOBAL -> VIS -> HOOKS, following the VIS pattern
  * in part_vis.c): SELECT right from VIS opens it, SELECT left goes
  * back to VIS, any firmware page change (R3 to ECHO, ...) closes
  * it. D-pad U/D on the page cycles the hook OFF -> FLIM ->
- * HELIOSPHAN -> OFF (D-pad U/D anywhere else still drives the
- * PRESET encoder). The selected hook loops while selected and
- * stops cleanly — all voices released, no hanging notes — when
- * deselected or when the page is left. Script action "hook:NAME"
- * selects it for the qemu proof.
+ * HELIOSPHAN -> ... -> THUNDERSTRUCK -> OFF (D-pad U/D anywhere
+ * else still drives the PRESET encoder). With 24 hooks the page is
+ * a scrollable list: 8 rows visible, the selected one in red, the
+ * window follows the selection, and a "ROWS a-b OF 25" readout plus
+ * ^/v markers show where the window sits. The selected hook loops
+ * while selected and stops cleanly — all voices released, no
+ * hanging notes — when deselected or when the page is left. Script
+ * action "hook:NAME" selects it for the qemu proof.
  *
  * COST — a few note events per 256-frame block, at most 8 voices
  * (the hooks peak at 3 simultaneous pitched notes), each a table
@@ -69,24 +72,94 @@
  */
 #include "hooks/flim_core.h"
 #include "hooks/heliosphan_core.h"
+/* v17: the 22 Gen X hooks (hooks-genx/, all passing hooklib check). */
+#include "hooks/assassin_core.h"
+#include "hooks/supremacy_core.h"
+#include "hooks/uprising_core.h"
+#include "hooks/supermassive_core.h"
+#include "hooks/close_to_me_core.h"
+#include "hooks/friday_core.h"
+#include "hooks/alone_with_you_core.h"
+#include "hooks/everything_you_are_core.h"
+#include "hooks/strobe_core.h"
+#include "hooks/summer_core.h"
+#include "hooks/two_rights_core.h"
+#include "hooks/avril_14th_core.h"
+#include "hooks/nineteen_seventy_nine_core.h"
+#include "hooks/tonight_tonight_core.h"
+#include "hooks/chop_suey_core.h"
+#include "hooks/toxicity_core.h"
+#include "hooks/killing_in_the_name_core.h"
+#include "hooks/bulls_on_parade_core.h"
+#include "hooks/she_sells_sanctuary_core.h"
+#include "hooks/fire_woman_core.h"
+#include "hooks/back_in_black_core.h"
+#include "hooks/thunderstruck_core.h"
 
-/* --- the hook table: one row per hook. Adding a hook = one row. --- */
-enum { HOOK_OFF, HOOK_FLIM, HOOK_HELIOSPHAN, HOOK_N };
+/* --- the hook table: one row per hook. Adding a hook = one row.
+ * Order: the v15 pair first, then by artist (Muse, The Cure,
+ * Deadmau5, Mogwai, Aphex Twin, Smashing Pumpkins, System of a
+ * Down, Rage Against the Machine, The Cult, AC/DC). The name is
+ * what the page shows and what the script "hook:NAME" matches
+ * (no commas in a name — the script parser splits on commas). --- */
+enum { HOOK_OFF, HOOK_FLIM, HOOK_HELIOSPHAN,
+       HOOK_ASSASSIN, HOOK_SUPREMACY, HOOK_UPRISING, HOOK_SUPERMASSIVE,
+       HOOK_CLOSE_TO_ME, HOOK_FRIDAY,
+       HOOK_ALONE_WITH_YOU, HOOK_EVERYTHING_YOU_ARE, HOOK_STROBE,
+       HOOK_SUMMER, HOOK_TWO_RIGHTS, HOOK_AVRIL_14TH,
+       HOOK_1979, HOOK_TONIGHT_TONIGHT,
+       HOOK_CHOP_SUEY, HOOK_TOXICITY,
+       HOOK_KILLING_IN_THE_NAME, HOOK_BULLS_ON_PARADE,
+       HOOK_SHE_SELLS_SANCTUARY, HOOK_FIRE_WOMAN,
+       HOOK_BACK_IN_BLACK, HOOK_THUNDERSTRUCK, HOOK_N };
 typedef struct {
-    const char *name;
+    const char *name;     /* page + script name */
+    const char *artist;   /* page detail line */
     const artist_seed_event_t *ev;
     int n;
 } hook_def_t;
+#define HOOK_ROW(nm, art, arr) { nm, art, arr, (int)(sizeof arr / sizeof arr[0]) }
 static const hook_def_t hook_defs[HOOK_N] = {
-    { "OFF", NULL, 0 },
-    { "FLIM", flim_core, (int)(sizeof flim_core / sizeof flim_core[0]) },
-    { "HELIOSPHAN", heliosphan_core, (int)(sizeof heliosphan_core / sizeof heliosphan_core[0]) },
+    { "OFF", "", NULL, 0 },
+    HOOK_ROW("FLIM", "Aphex Twin", flim_core),
+    HOOK_ROW("HELIOSPHAN", "Aphex Twin", heliosphan_core),
+    HOOK_ROW("ASSASSIN", "Muse", assassin_core),
+    HOOK_ROW("SUPREMACY", "Muse", supremacy_core),
+    HOOK_ROW("UPRISING", "Muse", uprising_core),
+    HOOK_ROW("SUPERMASSIVE", "Muse", supermassive_core),
+    HOOK_ROW("CLOSE TO ME", "The Cure", close_to_me_core),
+    HOOK_ROW("FRIDAY", "The Cure", friday_core),
+    HOOK_ROW("ALONE WITH YOU", "Deadmau5", alone_with_you_core),
+    HOOK_ROW("EVERYTHING YOU ARE", "Deadmau5", everything_you_are_core),
+    HOOK_ROW("STROBE", "Deadmau5", strobe_core),
+    HOOK_ROW("SUMMER", "Mogwai", summer_core),
+    HOOK_ROW("TWO RIGHTS", "Mogwai", two_rights_core),
+    HOOK_ROW("AVRIL 14TH", "Aphex Twin", avril_14th_core),
+    HOOK_ROW("1979", "Smashing Pumpkins", nineteen_seventy_nine_core),
+    HOOK_ROW("TONIGHT TONIGHT", "Smashing Pumpkins", tonight_tonight_core),
+    HOOK_ROW("CHOP SUEY!", "System of a Down", chop_suey_core),
+    HOOK_ROW("TOXICITY", "System of a Down", toxicity_core),
+    HOOK_ROW("KILLING IN THE NAME", "Rage Against the Machine", killing_in_the_name_core),
+    HOOK_ROW("BULLS ON PARADE", "Rage Against the Machine", bulls_on_parade_core),
+    HOOK_ROW("SHE SELLS SANCTUARY", "The Cult", she_sells_sanctuary_core),
+    HOOK_ROW("FIRE WOMAN", "The Cult", fire_woman_core),
+    HOOK_ROW("BACK IN BLACK", "AC/DC", back_in_black_core),
+    HOOK_ROW("THUNDERSTRUCK", "AC/DC", thunderstruck_core),
 };
 static const char *hook_name(int h) { return hook_defs[h].name; }
+static const char *hook_artist(int h) { return hook_defs[h].artist; }
 /* pitched (non-drum) events in a hook — what the page shows. */
 static int hook_pitched_count(int h)
 {
-    static int cache[HOOK_N] = { -1, -1, -1 };
+    /* v17: 25 rows — the old `{ -1, -1, -1 }` initializer only
+     * covered the first three and left the rest at 0 (which reads
+     * as "already computed, zero pitched"). Initialise lazily. */
+    static int cache[HOOK_N];
+    static int cache_ready;
+    if (!cache_ready) {
+        for (int i = 0; i < HOOK_N; i++) cache[i] = -1;
+        cache_ready = 1;
+    }
     if (h <= 0 || h >= HOOK_N) return 0;
     if (cache[h] < 0) {
         int n = 0;
@@ -97,11 +170,11 @@ static int hook_pitched_count(int h)
     return cache[h];
 }
 
-/* --- half-time: one engine beat (136 BPM) is 240 hook-ticks. --- */
+/* --- full speed (v17): one engine beat (136 BPM) is 480 hook-ticks. --- */
 #define HOOK_PPQ 480u
 #define HOOK_LOOP_TICKS 15360u      /* 8 bars * 4 quarters * 480 */
 #define HOOK_BAR_TICKS 1920u        /* one bar of the hook */
-#define HOOK_TICKS_PER_FRAME (240.0f * 136.0f / (44100.0f * 60.0f))
+#define HOOK_TICKS_PER_FRAME (480.0f * 136.0f / (44100.0f * 60.0f))
 #define HOOK_VOICE_LEVEL 0.18f      /* per-voice peak (velocity 80) */
 #define HOOK_MAXVOICE 8
 
@@ -202,17 +275,31 @@ static void hook_reset_pos(void)
     hook_loop = 0;
     hook_bar = 1;
 }
+/* --- the list: 8 rows visible, the window follows the selection. --- */
+#define HOOKS_ROWS_VISIBLE 8
+static int hooks_scroll;   /* top visible row (0..HOOK_N-8) */
+static void hooks_scroll_to_sel(void)
+{
+    int max_scroll = HOOK_N - HOOKS_ROWS_VISIBLE;
+    if (max_scroll < 0) max_scroll = 0;
+    if (hook_sel < hooks_scroll) hooks_scroll = hook_sel;
+    if (hook_sel >= hooks_scroll + HOOKS_ROWS_VISIBLE)
+        hooks_scroll = hook_sel - HOOKS_ROWS_VISIBLE + 1;
+    if (hooks_scroll < 0) hooks_scroll = 0;
+    if (hooks_scroll > max_scroll) hooks_scroll = max_scroll;
+}
 static void hook_select(int sel)
 {
     if (sel < 0 || sel >= HOOK_N) return;
     if (sel == hook_sel) return;
     hook_sel = sel;
+    hooks_scroll_to_sel();
     hook_all_release();   /* the old hook's notes end cleanly, never hang */
     hook_reset_pos();
     if (sel == HOOK_OFF)
         logmsg("hook: OFF (all notes off)\n");
     else
-        logmsg("hook: selected %s (looping, half-time, 8 bars = 16 engine bars)\n", hook_name(sel));
+        logmsg("hook: selected %s (looping, full speed, 8 bars = 8 engine bars)\n", hook_name(sel));
 }
 /* one block of hook audio, mixed into pcm (interleaved stereo s16).
  * Called after native_render, before gain_apply, in both main loops
@@ -387,11 +474,11 @@ static int hooks_cycle_enc(int d)
     live_dirty = 1;
     return 1;
 }
-/* --- the page itself: the three hooks, the selected one in red,
- * the loop status, and the shared chrome (world, BPM, AUTO PLAY,
- * selected knob in red — v13's knob-select works here too: the
- * left stick drives the selected knob on HOOKS whatever the
- * GRID/MACRO mode is, like VIS). --- */
+/* --- the page itself: a scrollable list of the 24 hooks (OFF at the
+ * top), the selected one in red, the loop status, and the shared
+ * chrome (world, BPM, AUTO PLAY, selected knob in red — v13's
+ * knob-select works here too: the left stick drives the selected
+ * knob on HOOKS whatever the GRID/MACRO mode is, like VIS). --- */
 static void render_hooks(void)
 {
     frect(0, 0, 640, 480, r36s_vis_part_col(1, 14));
@@ -407,32 +494,49 @@ static void render_hooks(void)
         snprintf(beat, sizeof beat, "BEAT %u", (unsigned)(r36s_beat_tick() / 24u));
         ftext(640 - 8 - ftext_w(beat, 2), 6, 2, C_DIMT, beat);
     }
-    ftext(8, 44, 1, C_DIMT, "REAL MUSIC OVER THE GENERATIVE BACKING — HALF-TIME, LOOPS WHILE SELECTED");
-    /* the three rows: OFF at y 90, FLIM at y 150, HELIOSPHAN at y 210. */
-    static const int hook_row_y[HOOK_N] = { 90, 150, 210 };
-    for (int h = 0; h < HOOK_N; h++) {
-        int y = hook_row_y[h];
+    ftext(8, 44, 1, C_DIMT, "REAL MUSIC OVER THE GENERATIVE BACKING — FULL SPEED, LOOPS WHILE SELECTED");
+    /* the window readout, top right of the subtitle line. */
+    {
+        char rows[32];
+        int lo = hooks_scroll + 1;
+        int hi = hooks_scroll + HOOKS_ROWS_VISIBLE;
+        if (hi > HOOK_N) hi = HOOK_N;
+        snprintf(rows, sizeof rows, "ROWS %d-%d OF %d", lo, hi, HOOK_N);
+        ftext(640 - 8 - ftext_w(rows, 1), 44, 1, C_DIMT, rows);
+    }
+    /* the visible rows: 8 rows, 34 px each, from y 60. Name (size 2)
+     * on the first line, artist + detail (size 1) below it. */
+    for (int i = 0; i < HOOKS_ROWS_VISIBLE; i++) {
+        int h = hooks_scroll + i;
+        if (h >= HOOK_N) break;
+        int y = 60 + i * 34;
         int sel = (h == hook_sel);
         if (sel) ftext(8, y, 2, 0xF800u, ">");
         ftext(32, y, 2, sel ? 0xF800u : C_DIMT, hook_name(h));
         if (h > 0) {
-            char det[48];
-            snprintf(det, sizeof det, "%d pitched notes, 8 bars, half-time (68 BPM)",
-                     hook_pitched_count(h));
-            ftext(32 + ftext_w(hook_name(h), 2) + 16, y + 4, 1, C_DIMT, det);
+            char det[64];
+            snprintf(det, sizeof det, "%s — %d pitched notes, 8 bars, full speed",
+                     hook_artist(h), hook_pitched_count(h));
+            ftext(32, y + 20, 1, C_DIMT, det);
         } else {
-            ftext(32 + ftext_w("OFF", 2) + 16, y + 4, 1, C_DIMT, "generative only");
+            ftext(32, y + 20, 1, C_DIMT, "generative only");
         }
     }
+    /* scroll markers at the right edge: ^ when more above, v when
+     * more below (the ROWS readout above says the same thing). */
+    if (hooks_scroll > 0)
+        ftext(624, 60, 2, C_DIMT, "^");
+    if (hooks_scroll + HOOKS_ROWS_VISIBLE < HOOK_N)
+        ftext(624, 60 + (HOOKS_ROWS_VISIBLE - 1) * 34, 2, C_DIMT, "v");
     /* status: what is playing now. */
     {
-        char st[64];
+        char st[96];
         if (hook_sel == HOOK_OFF)
             snprintf(st, sizeof st, "OFF — generative only");
         else
-            snprintf(st, sizeof st, "%s — looping, loop %d bar %d",
-                     hook_name(hook_sel), hook_loop + 1, hook_bar);
-        ftext(8, 260, 2, C_TEXT, st);
+            snprintf(st, sizeof st, "%s — %s, looping, loop %d bar %d",
+                     hook_name(hook_sel), hook_artist(hook_sel), hook_loop + 1, hook_bar);
+        ftext(8, 336, 2, C_TEXT, st);
     }
     /* info block: BPM, AUTO PLAY, selected knob (red, as v13). */
     {

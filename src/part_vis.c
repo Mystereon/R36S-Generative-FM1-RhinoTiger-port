@@ -1,6 +1,5 @@
 /* ------------------------------------------------------------- VIS page (v14) --- */
-/* The visualisation page — Ian's request (v13: "loving it .. Can we
- * get a Visualisation page?"). A HOST-owned page, like the ECHO live
+/* The visualisation page — added in v14. A HOST-owned page, like the ECHO live
  * layer: the firmware keeps running underneath (audio, AUTO PLAY,
  * knobs), but the frame is ours instead of the firmware's LCD +
  * live panel. Navigation: VIS sits one SELECT step past GLOBAL, the
@@ -11,7 +10,7 @@
  * ...) closes it too (vis_poll, called after every app_frame).
  * R3 still jumps to ECHO.
  *
- * SIX MODES (Ian, 2026-12-03 04:39 — the single spectrum design was
+ * SIX MODES (v14 — the single spectrum design was
  * replaced by a cyclable set). A (the bottom face button) cycles the
  * mode while VIS is on: on VIS, A does NOT play its white-key note,
  * it only changes the mode; off VIS, A behaves as before (white key
@@ -31,6 +30,39 @@
  *     with short fading trails.
  *   5 ORGANIC — four slowly drifting wobbly blobs (sine-warped
  *     discs, fan-filled), morphing with the beat and the level.
+ * SIX MORE (v16 — more custom modes, chosen over Goom and over a
+ * projectM investigation):
+ *   6 TUNNEL — a 3D wireframe tunnel rushing at the viewer; ring
+ *     speed pulses with the beat, rings in the part hues.
+ *   7 STARFIELD — stars flying out from the centre; speed scales
+ *     with the level and bursts on the beat.
+ *   8 KALEIDOSCOPE — a low-res sine field (80x42, like PLASMA),
+ *     mirrored into four quadrants; hue is a positional mosaic
+ *     that slowly flows with time, brightness comes from the field
+ *     + the spectrum bars + the beat.
+ *   9 FIRE — a flame field rising from the bottom (integer heat
+ *     grid 160x84, upscaled 4x, updated bottom-up so the heat
+ *     cascades); the base is seeded with noise scaled by the bass
+ *     level and the beat.
+ *  10 RADIAL — the spectrum as 24 circular bars radiating from a
+ *     pulsing hub (distinct from the linear SPECTRUM bars).
+ *  11 WAVE — an undulating 3D wireframe landscape grid; height
+ *     from the waveform ring and the FFT bands, perspective from
+ *     a low viewpoint, horizon at the top of the content area.
+ * ONE MORE (v17 — after the v16 modes landed, the Goom work
+ * went in too):
+ *  12 GOOM — the real Goom 2k4 visualiser (vendored GStreamer core,
+ *     LGPL-2.0+, src/goom/ — see goom-prep/README.md), rendered at
+ *     320x240 and upscaled 2x into the frame, the same pattern as
+ *     PLASMA. Goom analyses the PCM itself (its own FFT and beat
+ *     detection) and picks its own zoom-filter modes on its beat
+ *     events (forceMode 0 = auto — the authentic behaviour); the
+ *     tentacles, flying stars and fractals are layered by Goom's
+ *     own state machine, not selectable. Goom makes its own colours
+ *     — the picture is Goom's, the chrome (title, beat border, info
+ *     block) stays ours. Cost ~5-6 ms per 30 fps frame under qemu
+ *     (15-18% of one core); a drop-frame rule skips one Goom update
+ *     after an overrun so a spike frame cannot starve the engine.
  * All modes share the beat-pulse frame border and the info block
  * (world name, BPM 136, AUTO PLAY state, selected knob in red —
  * v13's knob-select works on VIS too: the left stick drives the
@@ -185,10 +217,12 @@ static void vis_feed(const int16_t *pcm, uint32_t frames)
 /* --- modes: A cycles them while VIS is on (see ev_key); the script
  * "vmode" action does the same for the qemu proof. Persists for the
  * session. --- */
-enum { VIS_SPECTRUM, VIS_SCOPE, VIS_PLASMA, VIS_VECTOR, VIS_PLANETS, VIS_ORGANIC, VIS_NMODES };
+enum { VIS_SPECTRUM, VIS_SCOPE, VIS_PLASMA, VIS_VECTOR, VIS_PLANETS, VIS_ORGANIC,
+       VIS_TUNNEL, VIS_STARFIELD, VIS_KALEIDOSCOPE, VIS_FIRE, VIS_RADIAL, VIS_WAVE, VIS_GOOM, VIS_NMODES };
 static int vis_mode;
 static const char *vis_mode_names[VIS_NMODES] =
-    { "SPECTRUM", "SCOPE", "PLASMA", "VECTOR", "PLANETS", "ORGANIC" };
+    { "SPECTRUM", "SCOPE", "PLASMA", "VECTOR", "PLANETS", "ORGANIC",
+      "TUNNEL", "STARFIELD", "KALEIDOSCOPE", "FIRE", "RADIAL", "WAVE", "GOOM" };
 static const char *vis_mode_name(void) { return vis_mode_names[vis_mode]; }
 static void vis_mode_cycle(void)
 {
@@ -466,6 +500,324 @@ static void vis_render_organic(float env)
         }
     }
 }
+/* --- v16 modes: six more, same rules —
+ * software-rendered, audio-reactive, firmware part hues only,
+ * cheap enough to keep drift r > 1. --- */
+/* TUNNEL: a 3D wireframe tunnel rushing at the viewer. Ten rings of
+ * 12 points; each ring's depth cycles 1..11 (near rings wrap to the
+ * back), the rush speed pulses with the beat, and the rings slowly
+ * rotate. Nearer rings are brighter; spokes join consecutive rings. */
+static float vis_tunnel_z;
+static void vis_render_tunnel(float env)
+{
+    vis_tunnel_z += 0.05f + env * 0.20f;
+    const int NR = 10, NP = 12;
+    float rot = vis_tunnel_z * 0.15f;
+    int px[NR][NP], py[NR][NP];
+    for (int r = 0; r < NR; r++) {
+        /* depth 1 (at the viewer) .. 11 (far); wraps as it rushes. */
+        float d = 1.0f + fmodf((float)r + vis_tunnel_z, 10.0f);
+        float rad = 560.0f / d;   /* perspective: near rings fill the screen */
+        for (int i = 0; i < NP; i++) {
+            float a = 2.0f * (float)M_PI * (float)i / (float)NP + rot;
+            px[r][i] = 320 + (int)(rad * cosf(a));
+            py[r][i] = 193 + (int)(rad * sinf(a));
+        }
+    }
+    for (int r = 0; r < NR; r++) {
+        int v = 255 - r * 18;   /* far rings dimmer */
+        uint16_t c = r36s_vis_part_col(r % 6, v);
+        for (int i = 0; i < NP; i++) {
+            int j = (i + 1) % NP;
+            vis_line(px[r][i], py[r][i], px[r][j], py[r][j], c);
+            if (r + 1 < NR)
+                vis_line(px[r][i], py[r][i], px[r + 1][i], py[r + 1][i],
+                         r36s_vis_part_col(r % 6, v > 90 ? v - 90 : 30));
+        }
+    }
+}
+/* STARFIELD: stars flying out from the centre. Speed scales with the
+ * level and bursts on the beat; a star that passes the viewer
+ * respawns at the far end. Positions come from a small LCG so the
+ * field is deterministic (the render tests rely on it). */
+#define VIS_STARS 240
+static float vis_star_x[VIS_STARS], vis_star_y[VIS_STARS], vis_star_z[VIS_STARS];
+static uint32_t vis_star_seed = 12345u;
+static int vis_star_init;
+static uint32_t vis_star_rand(void)
+{
+    vis_star_seed = vis_star_seed * 1664525u + 1013904223u;
+    return vis_star_seed >> 8;
+}
+static void vis_render_starfield(float env)
+{
+    float level = 0.0f;
+    for (int b = 0; b < VIS_BARS; b++) level += vis_bar[b];
+    level /= (float)VIS_BARS;
+    float speed = 0.25f + level * 1.5f + env * 1.5f;
+    for (int s = 0; s < VIS_STARS; s++) {
+        if (!vis_star_init) {
+            vis_star_x[s] = (float)(vis_star_rand() % 640) - 320.0f;
+            vis_star_y[s] = (float)(vis_star_rand() % 380) - 190.0f;
+            /* initial depths biased low (u*u), so the first frame is
+             * already spread out instead of a central clump; respawns
+             * (below) start far out and fly in. */
+            float u = (float)(vis_star_rand() % 1000) / 1000.0f;
+            vis_star_z[s] = 0.3f + 5.7f * u * u;
+        }
+        vis_star_z[s] -= speed * 0.15f;
+        if (vis_star_z[s] < 0.2f) {
+            vis_star_x[s] = (float)(vis_star_rand() % 640) - 320.0f;
+            vis_star_y[s] = (float)(vis_star_rand() % 380) - 190.0f;
+            vis_star_z[s] = 5.0f;
+        }
+        int sx = 320 + (int)(vis_star_x[s] / vis_star_z[s]);
+        int sy = 193 + (int)(vis_star_y[s] / vis_star_z[s]);
+        int v = 255 - (int)(vis_star_z[s] * 40.0f);
+        if (v < 40) v = 40;
+        uint16_t c = r36s_vis_part_col(s % 6, v);
+        fpx(sx, sy, c);
+        if (vis_star_z[s] < 1.0f) fpx(sx + 1, sy, c);   /* near stars streak */
+    }
+    vis_star_init = 1;
+}
+/* KALEIDOSCOPE: a low-res sine field (80x42, like PLASMA), mirrored
+ * into four quadrants — flip H, flip V, flip both — so the pattern
+ * is symmetric about both axes. Hue is fixed by position (a stable
+ * mandala); brightness comes from the field + the spectrum bar under
+ * the cell + the beat. Palette precomputed per present (6 hues x 16
+ * brightness steps), so the per-cell cost is one lookup and four
+ * 4x4 block stamps — the same pixel count as PLASMA. */
+#define VIS_KAL_W 80
+#define VIS_KAL_H 42
+static int vis_kal_t;
+static void vis_render_kaleidoscope(float env)
+{
+    vis_kal_t += 2;
+    uint16_t pal[6][16];
+    for (int h = 0; h < 6; h++)
+        for (int i = 0; i < 16; i++) {
+            int v = 40 + i * 14 + (int)(env * 30.0f);
+            if (v > 255) v = 255;
+            pal[h][i] = r36s_vis_part_col(h, v);
+        }
+    int t = vis_kal_t;
+    for (int qy = 0; qy < VIS_KAL_H; qy++) {
+        for (int qx = 0; qx < VIS_KAL_W; qx++) {
+            int v = vis_sin_tab[(qx * 7 + t) & 255]
+                  + vis_sin_tab[(qy * 9 - t) & 255]
+                  + vis_sin_tab[((qx + qy) * 5 + t) & 255];
+            int inten = (v + 384) >> 2;   /* field in [-381,381] -> [0,191] */
+            inten += (int)(vis_bar[qx * VIS_BARS / VIS_KAL_W] * 70.0f);
+            inten += (int)(env * 40.0f);
+            if (inten > 255) inten = 255;
+            if (inten < 0) inten = 0;
+            /* hue is a positional mosaic that slowly flows with time
+             * (one step every 12 presents); brightness follows the
+             * field, so the pattern dances while the colours drift. */
+            int hue = (qx / 10 + qy / 6 + t / 24) % 6;
+            uint16_t col = pal[hue][inten >> 4];
+            /* stamp the 4x4 block into all four quadrants (content
+             * area y 26..362: top half 26..194, bottom half 194..362). */
+            int xs[4] = { qx * 4, 640 - (qx + 1) * 4, qx * 4, 640 - (qx + 1) * 4 };
+            int ys[4] = { 26 + qy * 4, 26 + qy * 4, 194 + (VIS_KAL_H - 1 - qy) * 4, 194 + (VIS_KAL_H - 1 - qy) * 4 };
+            for (int q = 0; q < 4; q++) {
+                uint16_t *p = frame640 + ys[q] * 640 + xs[q];
+                for (int dy = 0; dy < 4; dy++) {
+                    for (int dx = 0; dx < 4; dx++) p[dx] = col;
+                    p += 640;
+                }
+            }
+        }
+    }
+}
+/* FIRE: a flame field rising from the bottom. Integer heat grid
+ * 160x84 (upscaled 4x into the content area); the bottom rows are
+ * seeded with noise scaled by the bass level and the beat, heat
+ * rises one row per present and cools as it climbs. Palette maps
+ * heat to the part hues (magenta base, bright acid tip). */
+#define VIS_FIRE_W 160
+#define VIS_FIRE_H 84
+static uint8_t vis_fire_heat[VIS_FIRE_H][VIS_FIRE_W];
+static uint32_t vis_fire_seed = 999u;
+static void vis_render_fire(float env)
+{
+    float bass = (vis_bar[0] + vis_bar[1] + vis_bar[2]) / 3.0f;
+    int seed = (int)(140.0f + bass * 115.0f + env * 60.0f);
+    if (seed > 255) seed = 255;
+    for (int x = 0; x < VIS_FIRE_W; x++) {
+        vis_fire_seed = vis_fire_seed * 1664525u + 1013904223u;
+        vis_fire_heat[VIS_FIRE_H - 1][x] = (uint8_t)((vis_fire_seed >> 16) % (seed + 1));
+        vis_fire_heat[VIS_FIRE_H - 2][x] = (uint8_t)((vis_fire_seed >> 16) % (seed * 3 / 4 + 1));
+    }
+    for (int y = VIS_FIRE_H - 3; y >= 0; y--) {
+        /* bottom-up, so heat cascades: a row reads the row below as
+         * just updated this pass, and the flame reaches full height
+         * in a couple of presents (in headless runs a PPM capture is
+         * the only present, so a top-down pass would show a 4-row
+         * strip). */
+        for (int x = 0; x < VIS_FIRE_W; x++) {
+            int xm1 = x > 0 ? x - 1 : 0, xp1 = x < VIS_FIRE_W - 1 ? x + 1 : VIS_FIRE_W - 1;
+            int v = (vis_fire_heat[y + 1][xm1] + vis_fire_heat[y + 1][x]
+                   + vis_fire_heat[y + 1][xp1] + vis_fire_heat[y + 2][x]) >> 2;
+            v -= 3;   /* cooling as it climbs — the flame tapers out */
+            if (v < 0) v = 0;
+            vis_fire_heat[y][x] = (uint8_t)v;
+        }
+    }
+    uint16_t pal[64];
+    uint16_t bg = r36s_vis_part_col(1, 14);   /* the frame background */
+    for (int i = 0; i < 64; i++) {
+        int heat = i * 4;
+        if (heat < 8) { pal[i] = bg; continue; }   /* no haze: cold = background */
+        int hue = heat < 85 ? 0 : heat < 170 ? 4 : 3;
+        int v = 60 + heat;
+        if (v > 255) v = 255;
+        pal[i] = r36s_vis_part_col(hue, v);
+    }
+    for (int cy = 0; cy < VIS_FIRE_H; cy++) {
+        uint16_t *row = frame640 + (26 + cy * 4) * 640;
+        for (int cx = 0; cx < VIS_FIRE_W; cx++) {
+            uint16_t col = pal[vis_fire_heat[cy][cx] >> 2];
+            uint16_t *p = row + cx * 4;
+            for (int dy = 0; dy < 4; dy++) {
+                for (int dx = 0; dx < 4; dx++) p[dx] = col;
+                p += 640;
+            }
+        }
+    }
+}
+/* RADIAL: the spectrum as 24 circular bars radiating from a pulsing
+ * hub — the same 24 bands as SPECTRUM, but polar, so the two modes
+ * read completely differently. Bars are 3 lines thick with a bright
+ * tip; the hub ring breathes with the beat. */
+static void vis_render_radial(float env)
+{
+    int cx = 320, cy = 193;
+    int hub = 42 + (int)(env * 8.0f);
+    vis_circle(cx, cy, hub, dim565(r36s_vis_part_col(0, 120)));
+    vis_disc(cx, cy, 6, r36s_vis_part_col(0, 255));
+    for (int b = 0; b < VIS_BARS; b++) {
+        float a = 2.0f * (float)M_PI * (float)b / (float)VIS_BARS - (float)M_PI / 2.0f;
+        float ca = cosf(a), sa = sinf(a);
+        int len = hub + (int)(vis_bar[b] * 130.0f);
+        int x0 = cx + (int)(hub * ca), y0 = cy + (int)(hub * sa);
+        int x1 = cx + (int)(len * ca), y1 = cy + (int)(len * sa);
+        uint16_t c = r36s_vis_part_col(b % 6, 255);
+        int px = (int)(sa * 3.0f), py = (int)(-ca * 3.0f);
+        vis_line(x0, y0, x1, y1, c);
+        vis_line(x0 + px, y0 + py, x1 + px, y1 + py, c);
+        vis_line(x0 - px, y0 - py, x1 - px, y1 - py, c);
+        vis_disc(x1, y1, 3, C_TEXT);   /* bright tip */
+    }
+}
+/* WAVE: an undulating 3D wireframe landscape. A 32x16 grid seen from
+ * a low viewpoint — far rows (top, near the horizon) are compressed,
+ * near rows (bottom) spread wide; height comes from the waveform
+ * ring (along a row) plus the FFT band under the column, scaled by
+ * the beat. Rows and columns are drawn as lines in the part hues. */
+#define VIS_WAVE_COLS 32
+#define VIS_WAVE_ROWS 16
+static void vis_render_wave(float env)
+{
+    int px[VIS_WAVE_ROWS][VIS_WAVE_COLS], py[VIS_WAVE_ROWS][VIS_WAVE_COLS];
+    float amp = 1.0f + env * 0.3f;
+    for (int r = 0; r < VIS_WAVE_ROWS; r++) {
+        /* r=0 far (horizon, top) .. r=15 near (bottom). */
+        float depth = 14.5f - (float)r * 0.9f;
+        float scale = 420.0f / depth;
+        int base_y = 60 + (int)(280.0f / depth);
+        for (int c = 0; c < VIS_WAVE_COLS; c++) {
+            int wi = (vis_wave_wr - VIS_WAVE_N + c * 64 + r * 8) & (VIS_WAVE_N - 1);
+            float h = (float)vis_wave[wi] / 32768.0f;
+            h += vis_bar[(c * VIS_BARS) / VIS_WAVE_COLS] * 0.6f - 0.3f;
+            px[r][c] = 320 + (int)(((float)c - 16.0f) * scale * 0.09f);
+            py[r][c] = base_y - (int)(h * 90.0f * amp / depth);
+        }
+    }
+    for (int r = 0; r < VIS_WAVE_ROWS; r++)
+        for (int c = 0; c < VIS_WAVE_COLS - 1; c++)
+            vis_line(px[r][c], py[r][c], px[r][c + 1], py[r][c + 1],
+                     r36s_vis_part_col(r % 6, 220));
+    for (int c = 0; c < VIS_WAVE_COLS; c++)
+        for (int r = 0; r < VIS_WAVE_ROWS - 1; r++)
+            vis_line(px[r][c], py[r][c], px[r + 1][c], py[r + 1][c],
+                     r36s_vis_part_col(c % 6, 160));
+}
+/* --- v17 GOOM: the real Goom 2k4 visualiser (vendored GStreamer
+ * core, src/goom/, LGPL-2.0+ — see goom-prep/README.md). Lifecycle:
+ * goom_init(320, 240) once, lazily, on the first GOOM present (so
+ * the other twelve modes never pay for it), kept for the session;
+ * one goom_update per VIS frame at 30 fps with forceMode 0 (auto —
+ * Goom changes its own zoom-filter modes on its beat events, which
+ * is the authentic behaviour). The audio feed is the latest 512
+ * stereo samples from the PCM rings (the host renders 256-frame
+ * blocks, so two blocks per Goom frame). Output is 32-bit BGRA on
+ * little-endian; it is converted to RGB565 and upscaled 2x into
+ * the whole frame, and the title/info HUD strips are drawn solid
+ * over it (render_vis draws the text after the mode picture).
+ * Drop-frame rule: a Goom state switch can spike to 50+ ms; one
+ * such stall is absorbed by the ALSA buffer, but if they clustered
+ * the buffer would drain — so an update over 20 ms skips the next
+ * one (the last frame is simply shown again). --- */
+#include "goom/goom.h"
+#define VIS_GOOM_W 320
+#define VIS_GOOM_H 240
+static PluginInfo *vis_goom;      /* kept for the session once inited */
+static uint32_t vis_goom_buf[VIS_GOOM_W * VIS_GOOM_H];   /* Goom renders here */
+static int vis_goom_ready;
+static int vis_goom_skip;         /* drop-frame: skip one update after an overrun */
+static uint32_t vis_goom_us;      /* last goom_update cost, us */
+static uint32_t vis_goom_overruns;   /* overruns this session */
+static void vis_render_goom(void)
+{
+    if (!vis_goom_ready) {
+        vis_goom = goom_init(VIS_GOOM_W, VIS_GOOM_H);
+        if (vis_goom) goom_set_screenbuffer(vis_goom, vis_goom_buf);
+        vis_goom_ready = 1;
+        logmsg("vis: GOOM init %s (320x240, auto mode)\n", vis_goom ? "ok" : "FAILED");
+    }
+    if (vis_goom && !vis_goom_skip) {
+        gint16 data[2][512];
+        for (int i = 0; i < 512; i++) {
+            int idx = (vis_wave_wr - 512 + i) & (VIS_WAVE_N - 1);
+            data[0][i] = vis_wave_l[idx];
+            data[1][i] = vis_wave_r[idx];
+        }
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        goom_update(vis_goom, data, 0, 30.0f);   /* forceMode 0 = auto */
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        vis_goom_us = (uint32_t)((t1.tv_sec - t0.tv_sec) * 1000000u
+                                 + (uint32_t)((t1.tv_nsec - t0.tv_nsec) / 1000));
+        if (vis_goom_us > 20000u) { vis_goom_skip = 1; vis_goom_overruns++; }
+    } else if (vis_goom_skip) {
+        vis_goom_skip = 0;
+    }
+    if (!vis_goom) return;   /* init failed: leave the background */
+    /* BGRA (little-endian) -> RGB565, upscaled 2x into the frame. */
+    for (int y = 0; y < VIS_GOOM_H; y++) {
+        uint16_t *row0 = frame640 + (2 * y) * 640;
+        uint16_t *row1 = row0 + 640;
+        const uint32_t *src = vis_goom_buf + (size_t)y * VIS_GOOM_W;
+        for (int x = 0; x < VIS_GOOM_W; x++) {
+            uint32_t px = src[x];
+            uint16_t c = (uint16_t)((((px >> 19) & 0x1Fu) << 11)
+                                  | (((px >> 10) & 0x3Fu) << 5)
+                                  | ((px >> 3) & 0x1Fu));
+            row0[2 * x] = c; row0[2 * x + 1] = c;
+            row1[2 * x] = c; row1[2 * x + 1] = c;
+        }
+    }
+    /* HUD strips: the title row and info block sit on solid
+     * background over the full-frame picture (render_vis draws the
+     * text after the mode picture). */
+    {
+        uint16_t bg = r36s_vis_part_col(1, 14);
+        frect(0, 0, 640, 26, bg);
+        frect(0, 364, 640, 116, bg);
+    }
+}
 /* --- the frame: 640x480, drawn with the live panel's helpers. --- */
 static void render_vis(void)
 {
@@ -487,8 +839,27 @@ static void render_vis(void)
         vis_bands_update(mag);
         vis_fft_dirty = 0;
     }
+    /* --- the mode's picture (content area y 26..360 — except GOOM,
+     * which fills the whole frame and draws its own HUD strips, so
+     * the title row below is drawn AFTER the picture, on the strips). */
+    switch (vis_mode) {
+    case VIS_SPECTRUM: vis_render_spectrum(); break;
+    case VIS_SCOPE: vis_render_scope(); break;
+    case VIS_PLASMA: vis_render_plasma(env); break;
+    case VIS_VECTOR: vis_render_vector(); break;
+    case VIS_PLANETS: vis_render_planets(env); break;
+    case VIS_ORGANIC: vis_render_organic(env); break;
+    case VIS_TUNNEL: vis_render_tunnel(env); break;
+    case VIS_STARFIELD: vis_render_starfield(env); break;
+    case VIS_KALEIDOSCOPE: vis_render_kaleidoscope(env); break;
+    case VIS_FIRE: vis_render_fire(env); break;
+    case VIS_RADIAL: vis_render_radial(env); break;
+    case VIS_WAVE: vis_render_wave(env); break;
+    case VIS_GOOM: vis_render_goom(); break;
+    }
     /* --- title row: VIS + mode name + the world name in the
-     * firmware's rainbow, beat count at the right. */
+     * firmware's rainbow, beat count at the right. Drawn after the
+     * picture (v17: GOOM's HUD strips would erase it otherwise). */
     ftext(8, 6, 2, C_TEXT, "VIS");
     {
         int mx = 8 + ftext_w("VIS", 2) + 8;
@@ -502,15 +873,6 @@ static void render_vis(void)
         char beat[24];
         snprintf(beat, sizeof beat, "BEAT %u", (unsigned)(tick / 24u));
         ftext(640 - 8 - ftext_w(beat, 2), 6, 2, C_DIMT, beat);
-    }
-    /* --- the mode's picture (content area y 26..360). */
-    switch (vis_mode) {
-    case VIS_SPECTRUM: vis_render_spectrum(); break;
-    case VIS_SCOPE: vis_render_scope(); break;
-    case VIS_PLASMA: vis_render_plasma(env); break;
-    case VIS_VECTOR: vis_render_vector(); break;
-    case VIS_PLANETS: vis_render_planets(env); break;
-    case VIS_ORGANIC: vis_render_organic(env); break;
     }
     /* --- beat pulse: the frame border, bright on the beat and
      * falling away through it (u*u, the firmware's own shape). */

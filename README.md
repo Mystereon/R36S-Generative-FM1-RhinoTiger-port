@@ -1,116 +1,582 @@
-# R36S Generative FM1 — RhinoTiger port
+# RhinoTiger on the R36S (KNULLI port) — v17 (NATIVE, GOOM + 24 hooks at full speed)
 
-A native port of **RhinoTiger** to the **R36S** handheld (KNULLI / PortMaster).
-RhinoTiger v1.2 by [hacha](https://github.com/hacha/rhinotiger) (GPL-3.0) is a
-generative psytrance firmware for the M-VAVE FM-1 — it plays by itself, eight
-worlds, four macros (Energy / Detail / Dark / Drift). This port compiles
-RhinoTiger's own C sources natively for the R36S chip (aarch64). There is no
-emulation: the `.rfm1` WASM module is gone, the engine runs at over twice
-realtime, and the music plays at full speed.
+Generative psytrance firmware **RhinoTiger v1.2** by hacha, running on the
+R36S. It plays by itself — dark psy to hi-tech, 8 worlds, 4 macros — and
+you steer it with the R36S controls.
 
-**This is the Alpha release (v15, "WARP").** Everything before it was beta.
+## What's new in v17 — please read
 
-## What's in v15 Alpha
+v17 is v16 with three new things. Same engine, same sound, same 136 BPM,
+same AUTO PLAY, same knob select — nothing about the music changed.
 
-- **WARP startup splash** — a glowing wireframe globe with WARP across it,
-  full-screen while the port boots (about 2.4 s), then the music starts.
-- **Visualisation page (VIS)** — six audio-reactive modes, D-pad right past
-  GLOBAL: SPECTRUM, SCOPE, PLASMA, VECTOR, PLANETS, ORGANIC. Press **A** on
-  the VIS page to cycle them. All in the world's own colours, with a
-  beat-pulse frame, world name, BPM and AUTO PLAY state.
-- **Real-music hooks** — recognisable melodies playing over the generative
-  backing: **FLIM** and **HELIOSPHAN** (Aphex Twin), selectable on a HOOKS
-  page one step past VIS. D-pad up/down picks OFF / FLIM / HELIOSPHAN; the
-  selected hook loops at half-time so it keeps its slow, dreamy feel.
-- **Performance setup** — all tempos pinned to **136 BPM**; **AUTO PLAY**
-  (the DJ mode) on by default; **L2/R2 select the knob** to adjust
-  (K1–K4 wrap, selected knob's name in red; left stick drives it in MACRO
-  mode, right stick always K3/K4).
-- **Live layer** — ECHO page 4×4 punch-in FX grid (left stick navigates,
-  L3 toggles GRID/MACRO, R3 jumps to ECHO, quick click latches / long press
-  is momentary), START+SELECT quits.
-- **Diagnostics** — per-line fsync logging with a 2 s heartbeat, and
-  `SAFE_VIDEO` / `NO_AUDIO` bisect flags (empty files in the port folder).
+**GOOM.** The VIS page has a thirteenth mode: the real **Goom** visualiser
+(the one from Winamp/XMMS, back in the day) — a glowing crystal ball of
+lines and colour that changes its own patterns as the music plays. Press
+**A** on the VIS page to cycle to it (it's the last mode, after WAVE).
+Goom makes its own colours, so this one picture is Goom's colours rather
+than the world's — the title, beat border and info at the bottom stay
+ours. It costs a bit more CPU than the other modes, but the engine still
+runs at over twice realtime.
 
-## Install (R36S, KNULLI, PortMaster)
+**The hooks play at full speed now.** Device testing of v15 showed
+the half-speed versions sounded awful, so FLIM (and every other
+hook) now plays at its real speed against the 136 BPM backing. If
+a hook sounds fast, that's how it's meant to sound.
 
-1. Download the release zip (`rhinotiger-r36s-port-v15.zip`) from
-   [Releases](https://github.com/Mystereon/R36S-Generative-FM1-RhinoTiger-port/releases).
-2. Delete the old `RhinoTiger` folder and `RhinoTiger.sh` from
-   `roms/ports/` on the SD card. (If you want to keep your settings, copy
-   `rhinotiger.flash` out first and put it back before the first launch.)
-3. Unzip the release into `roms/ports/` and launch **RhinoTiger** from the
-   PortMaster menu. It plays by itself after the logo — no button needed.
+**Twenty-four hooks.** The HOOKS page (one more D-pad right past VIS)
+now has a proper list: FLIM and HELIOSPHAN, plus 22 more — Muse
+(Assassin, Supremacy, Uprising, Supermassive Black Hole), The Cure
+(Close To Me, Friday I'm In Love), Deadmau5 (Alone With You,
+Everything You Are, Strobe), Mogwai (Summer, Two Rights), Aphex Twin
+(Avril 14th), Smashing Pumpkins (1979, Tonight Tonight), System of a
+Down (Chop Suey!, Toxicity), Rage Against the Machine (Killing in the
+Name, Bulls on Parade), The Cult (She Sells Sanctuary, Fire Woman),
+AC/DC (Back in Black, Thunderstruck). **D-pad up/down** moves through
+the list (it scrolls — 8 rows at a time, the selected one in red),
+and the one you pick loops while it's selected. OFF at the top is
+generative only.
+
+## What's new in v14 — please read
+
+v14 is v13 with one new thing: a **Visualisation page**. Same engine,
+same sound, same speed, same 136 BPM, same AUTO PLAY, same knob
+select — nothing about the music changed.
+
+**How to get there.** Keep pressing **D-pad right** past the last page
+(GLOBAL). One more press past GLOBAL opens the visualisation page —
+it takes over the whole screen. **D-pad left** from there takes you
+back to GLOBAL. Any other page change (R3 to ECHO, MENU to GLOBAL,
+D-pad to another page) closes it too. The log shows
+`vis: VIS page on (SELECT right past GLOBAL)`.
+
+**Thirteen pictures, one button.** The page has thirteen visual modes, all
+driven by the music itself — nothing is a fixed picture. Press **A**
+to change mode (on this page A does not play its note; everywhere
+else A works as before):
+
+- **SPECTRUM** — bars that dance with the music (computed from the
+  sound itself) with the scrolling waveform along the top.
+- **SCOPE** — the waveform big, across the whole screen.
+- **PLASMA** — a flowing, glowing field that pulses with the beat.
+- **VECTOR** — a line figure drawn from the left and right sound
+  channels (a vectorscope: the width of the music, side to side).
+- **PLANETS** — six coloured bodies orbiting a pulsing sun, faster
+  on the beat, bigger when their part of the music is loud, with
+  short fading trails.
+- **ORGANIC** — four slowly drifting wobbly blobs that swell with
+  the beat.
+- **TUNNEL** — a wireframe tunnel rushing at you, faster on the beat.
+- **STARFIELD** — stars flying out from the centre, bursting on the
+  beat.
+- **KALEIDOSCOPE** — a mirrored, slowly shifting coloured pattern
+  that dances with the music.
+- **FIRE** — flames rising from the bottom, taller when the bass is
+  loud.
+- **RADIAL** — the spectrum as a sunburst of bars around a pulsing
+  centre.
+- **WAVE** — an undulating 3D landscape grid, its hills following
+  the waveform.
+- **GOOM** — the real Goom visualiser: a glowing crystal ball of lines
+  and colour that changes its own patterns with the music. Goom's own
+  colours; the title, beat border and info stay ours.
+
+The mode's name is shown at the top (`VIS PLASMA`), and it stays
+until you press A again. The beat makes the frame's border flash, in
+time with the music.
+
+**What stays on screen.** The world name (in its rainbow colours),
+**136 BPM**, AUTO PLAY on/off, the beat count, and the selected
+knob's name in red — and the left stick still adjusts the selected
+knob on this page, in either GRID or MACRO mode. L2/R2 still select
+the knob; R3 still jumps to ECHO.
+
+**The colours are the music's own.** The bars, planets and blobs use
+the world's own colours (the same six colours the firmware uses for
+its parts), so they change with the world and drift with the music.
+Nothing is an invented palette.
+
+**Speed.** The pictures are drawn cheaply (the plasma is computed
+small and blown up, the rest is lines and dots), and the log proves
+the engine doesn't slow down: the `drift:` speed ratio stays
+comfortably above 1× in every mode (measured 2.0–2.5× through an
+emulator, which is slower than the real chip — the real R36S should
+do better). If any mode ever dragged, it would show up there first.
+
+The log line to look for is now `v14: gain 1.00x, tempo auto, master
+4096, native (no wasm)`. Everything else in this file is unchanged
+from v13 — install it the same way, and please still wait a full 15
+seconds after launching before switching off.
+
+## What's new in v13 — please read
+
+v13 is v12 with the performance setup you asked for — same engine, same
+sound, same speed, same log-survival and reset-bisect from v12. Three
+changes:
+
+**All tempos are 136 BPM, everywhere.** Every world now runs at 136
+BPM, and AUTO PLAY stays at 136 too — it used to drift up towards 150
+as a set went on. The log proves it: look for `tempo: pinned 136 BPM
+(worlds 136 136 136 136 136 136 136 136)` near the top of
+`rhinotiger-host.log`, and `tempo: t=Ns bpm=136 ...` every 5 seconds
+after that. (The GROOVE page's own TEMPO knob still moves the tempo
+while AUTO PLAY is off — that's a manual override, not the set
+drifting. If you want that locked too, say so.)
+
+**AUTO PLAY is on by default.** The DJ mode that plays a set by
+itself — automatic effects, fills and part changes — now starts on its
+own a moment after the logo finishes, with no button needed. The log
+shows `autoplay: AUTO PLAY on by default` and lists the whole set's
+chapter BPMs (all 136). To turn it off, go to the AUTO page (D-pad
+left/right until AUTO shows) and turn K1 down; turning K1 up starts
+it again. The music itself still starts by itself after the logo, as
+before — this change is only about the DJ mode being on from the
+start.
+
+**L2 / R2 now select the knob — octave +/- is gone.** The rear
+flippers no longer change the octave (they did nothing useful on the
+R36S). Instead, **R2 = next knob, L2 = previous knob**, cycling
+K1 → K2 → K3 → K4 → K1. The knob you have selected is the one the
+**left stick left/right** adjusts — and its name on the screen is
+drawn in **red** so you can see which one it is. Left stick up/down
+is still K2, right stick is still K3/K4. The selection only changes
+what the left stick left/right does; in GRID mode the left stick
+still moves the FX cursor as before. The log shows each change as
+`knob: selected K2 DETAIL`.
+
+The log line to look for is now `v13: gain 1.00x, tempo auto, master
+4096, native (no wasm)`. Everything else in this file is unchanged
+from v12 — install it the same way, and please still wait a full 15
+seconds after launching before switching off.
+
+## What's new in v12 — please read
+
+v12 is v11 with two fixes, nothing else changed: same engine, same
+sound, same controls, same speed. It exists because v11's run **played
+music for a few seconds, then reset the whole handheld** — a full
+reboot, not a bounce back to the menu — and there were **no log files
+at all** in the folder afterwards.
+
+**Why the logs vanished:** when the handheld resets like that, anything
+the programs wrote that hadn't yet been flushed to the SD card is lost
+— the card only gets the data when the system syncs it. The v11 run
+created fresh log files, wrote into them, and the reset hit before
+anything reached the card. That is also why we still don't know what
+caused the reset. v12 fixes the logging first, so the next reset
+cannot take the evidence with it.
+
+**Logs now survive a reset.** The program flushes every log line to the
+card the moment it writes it, and the launcher syncs everything else
+every 5 seconds. There is also a new **heartbeat**: every 2 seconds the
+program writes `alive: t=Ns drift r=... tempo ... xruns ...` into its
+log, so the last line before a reset shows exactly how far the run got
+— how many seconds in, what speed ratio, whether the tape was on, how
+many glitches. If the handheld resets again, the logs WILL be there
+this time: send `launch.log`, `rhinotiger-host.log` and
+`holder-scan.log` as usual, plus any file starting with `pstore-` if
+one appears (the launcher now also rescues the previous kernel panic
+log, if the system kept one).
+
+**Finding the cause, one variable at a time.** The most likely causes
+are the new display setup (the program takes over the screen directly)
+and the sound path. v12 lets you test each on its own, with no other
+change:
+
+- **Run 1 — normal v12.** Install and launch exactly as before. If
+  it plays and keeps playing, the reset is gone and the logs will show
+  the speed ratio and everything else. Send the logs.
+- **Run 2 — safe video (only if run 1 resets again).** In the
+  `RhinoTiger` folder on the card, create an empty file called
+  `SAFE_VIDEO` (on a laptop: new text file, rename it to exactly
+  `SAFE_VIDEO`, no extension). Launch again. The program will skip the
+  display takeover entirely — screen stays as the launcher left it,
+  sound and controls still live. If this run does NOT reset, the reset
+  was in the display setup. Send the logs, then delete the file.
+- **Run 3 — no audio (only if run 2 also resets).** Delete
+  `SAFE_VIDEO`, create an empty file called `NO_AUDIO` instead, and
+  launch. The program will skip sound entirely (the engine still runs,
+  silently). If this run does NOT reset, the reset was in the sound
+  path. Send the logs, then delete the file.
+
+Do the runs one at a time and send the logs after each — that is what
+narrows it down. The log line to look for is now `v12: gain 1.00x,
+tempo auto, master 4096, native (no wasm)`. Everything else in this
+file is unchanged from v11 — install it the same way, and please still
+wait a full 15 seconds after launching before switching off.
+
+## What's new in v11 — please read
+
+v11 is v10 with a diagnostic added, nothing else changed: same engine,
+same sound, same controls, same speed. It exists because v10's first
+run on the handheld **hung** — the launcher text scrolled on screen,
+then froze there, no bounce back to the menu — and left a 0-byte host
+log with nothing in `launch.log` either, so there was no way to tell
+where it stopped.
+
+**Before the program starts, v11 proves it can start.** The launcher
+now runs a quick pre-flight first: it lists the program's libraries
+and runs the program's built-in `--help`, which prints its usage and
+quits without touching sound or video. Both land in `launch.log`.
+
+**The program also speaks up the moment it starts.** Its first log
+lines now appear immediately — `log open, pid ...`, then the
+scheduling line, then `rhinotiger-host v11 native starting` — in both
+logs at once, so even if it is killed a moment later, the lines are
+already written.
+
+**What the next run will tell us:**
+
+- **Pre-flight lines missing or cut off** (`pre-flight: ldd + --help`
+  is there but no `pre-flight done` after it) → the hang is in
+  starting the program itself (the system loader / libraries).
+- **Pre-flight fine, but the host lines stop early** → the hang is
+  in the setup after starting (sound / display / controls), and the
+  last `log open` / `video:` / `alsa:` / `input:` line says exactly
+  where.
+- **Host lines appear and the music plays** → v10's hang was
+  somewhere else, and v11's log will show the speed ratio and
+  everything else as normal.
+
+The log line to look for is now `v11: gain 1.00x, tempo auto, master
+4096, native (no wasm)`. Everything else in this file is unchanged
+from v10 — install it the same way, and please still wait a full 15
+seconds after launching before switching off.
+
+## What's new in v10 — please read
+
+v9's sound worked, but the music ran at about **half speed** — the
+handheld couldn't keep up, so v9 stretched time like a slow tape to
+stop the glitching. v10 fixes the actual cause instead of working
+around it.
+
+**The engine is now compiled straight to ARM code.** Up to v9, the
+synth ran inside a little interpreter (wasm3) that translated the
+firmware's code as it went — roughly 10–50× slower than running it
+directly. That interpreter is gone. v10 compiles RhinoTiger's own
+source code for the R36S chip itself, the same way it is compiled
+for the FM-1 it was written for — no interpreter, no translation,
+no `.rfm1` module file at all. The engine is inside the program now.
+
+**What that should mean:** full tempo, no slow-tape stretching, no
+glitching from a starved sound buffer. The v9 tape workaround is
+still in the program as a safety net, but it should stay off — the
+log will say `tempo: mode full`. If you ever see `tempo: mode tape`
+in the log, that means the chip still can't keep up, and that's the
+number to report.
+
+**The headline number is the speed ratio.** Every few seconds the
+log prints a `drift:` line with the engine speed — `r=2.47` means
+the engine renders 2.47× faster than real time. On the build
+machine (through an emulator, which is slower than the real chip)
+it measured 2.3–3.7×; the real R36S runs the code directly, so it
+should do better — but the log from your handheld is the proof,
+as always. Anything comfortably above 1.00× is full speed.
+
+**Two smaller fixes in v10:**
+
+1. **The colours are correct now.** v9 showed red and blue swapped,
+   so the amber theme came out yellow-green. v10 shows the true
+   colours.
+2. **Volume is the engine's full level, with no boost stage.** v9
+   needed a ×2 volume boost because the master was turned down;
+   v10 runs the master at full (4096, the FM-1's maximum) and no
+   boost, so there is nothing to distort — the 30-second test
+   peaked at 0.808 with zero clipping. It is very slightly quieter
+   than v9's boosted level, but clean. Volume +/− now moves in
+   bigger steps, because the range is 0..4096 instead of 0..1023.
+
+**Your v9 settings can carry over.** If your `rhinotiger.flash`
+from v9 is in the folder when v11 first launches, v11 reads the
+settings (world, etc.) out of it once and saves them as
+`rhinotiger.store0` — then the `.flash` file is ignored from then
+on. See the install steps below for how to keep it; if you don't
+bother, v11 just starts fresh on COLD SIGNAL as before.
+
+**The lines to look for** in `rhinotiger-host.log` are the new
+`v11: gain 1.00x, tempo auto, master 4096, native (no wasm)` line,
+`panel ready: master 4096, world N NAME`, the `drift:` lines (the
+speed ratio — the headline), the `tempo:` lines (should say `mode
+full`), the `gain:` lines (peak, and `clips 0`), and — only if you
+kept your flash file — `store: migrated v9 flash object 0 ...`.
+In `launch.log`, look for `pipewire: PIPEWIRE_LATENCY=512/48000`
+and the `studio:` lines, as in v9. Please still wait a full 15
+seconds after launching before switching off.
+
+**What to listen for:** full tempo (not slow and low like v9's
+tape mode), clean sound with no glitching, and the colours looking
+right — amber, not yellow-green.
+
+## Install (SD card, no SSH) — same layout as v2–v9
+
+This zip has the standard PortMaster layout: the launcher `.sh` sits
+**in `roms/ports/` itself**, with its data folder **beside** it — not
+inside it.
+
+1. **Settings (optional, do this first if you want them kept):**
+   copy `rhinotiger.flash` out of the old `roms/ports/RhinoTiger/`
+   folder somewhere safe. If you skip this, v11 starts fresh.
+2. Delete the old attempt from the card: `roms/ports/RhinoTiger/`
+   and any `roms/ports/rhinotiger.sh` / `RhinoTiger.sh`.
+3. Unzip **this zip directly into `roms/ports/`** — do not unzip it
+   into a new folder first. You should end up with exactly:
+   ```
+   roms/ports/RhinoTiger.sh
+   roms/ports/RhinoTiger/rhinotiger-host
+   roms/ports/RhinoTiger/README.md
+   ```
+   There is no `.rfm1` file any more — the engine is compiled into
+   `rhinotiger-host`.
+4. If you saved `rhinotiger.flash` in step 1, put it back into the
+   new `roms/ports/RhinoTiger/` folder now, before the first launch.
+   It is only read once; after that first launch you can delete it.
+5. Put the card back in the R36S and boot KNULLI.
+6. Start → Game Settings → Update Gamelists (or reboot), then open
+   **Ports** and launch **RhinoTiger**.
+
+The launcher restores the exec bit on `rhinotiger-host` on every launch
+anyway (harmless belt-and-braces — the files on the card are already
+executable), and it writes `launch.log` in the `RhinoTiger/` folder
+even if the harness never starts — so a bounce-back is never silent.
+
+One quirk to know when reading the logs: the R36S clock is wrong (it
+says July 2018), so ignore the timestamps in `launch.log` and
+`rhinotiger-host.log` and go by the order of the lines instead.
+
+No files are written anywhere else. Settings are saved in
+`rhinotiger.store0` / `rhinotiger.store1` in the `RhinoTiger/`
+folder (v9's `rhinotiger.flash` is only read once, for migration);
+the harness log is `rhinotiger-host.log` there, and the launcher log
+is `launch.log`.
+
+## If it still bounces back to the menu — or hangs
+
+Check the card afterwards for these files in `roms/ports/RhinoTiger/`:
+
+- **No `launch.log` at all** → the `.sh` itself never ran (wrong
+  place, or EmulationStation didn't pick it up after the gamelist
+  refresh). Check the layout above, exactly.
+- **`launch.log` exists but no `rhinotiger-host.log`** → the launcher
+  ran, the harness didn't start. Send `launch.log` — it records
+  `pwd`, the file listing, and whether the host was executable.
+- **Both logs exist** → the harness started. Send both logs. How to
+  tell a hang from a crash:
+  - **Hang:** the log just stops — no `FATAL:` line, and no
+    `RhinoTiger exited (code ...)` line in `launch.log`. (v10 hung
+    exactly like this: the launcher text froze on screen and the
+    host log was 0 bytes.) v11's pre-flight lines narrow it down:
+    no `pre-flight done, starting host now` → the hang is in
+    starting the program (loader / libraries); pre-flight done but
+    the host's early lines stop → the last `log open` / `video:` /
+    `alsa:` / `input:` line says where it stopped.
+  - **Crash:** a `FATAL:` line with a fault address and code
+    address, and `launch.log` shows an exit code (139 means
+    segfault).
+  - The log also tells us much more:
+  - the `drm:` lines say whether the display could be taken over
+    (`drm: modeset ok` means the picture should be on screen);
+  - the `fb:` line reports the framebuffer's `smem_len` and virtual
+    resolution;
+  - the `alsa:` lines show the sound outputs tried in order and
+    which one worked (`alsa: libasound default, s16 stereo 44100
+    Hz, period 4096, buffer 65536` when one works);
+  - the `input:` lines list every controller with its type
+    (`gamepad` / `keyboard` / `axes`) and its full button list;
+  - `drift: ... engine ...x realtime` every 5 seconds is the
+    headline — the speed ratio (v9 on this chip: ~0.4x; v11
+    should be comfortably above 1x);
+  - the `quitting after ... (... )` line says how it quit —
+    `START+SELECT`, `ESC key`, `SIGTERM` or `SIGINT`;
+  - a `FATAL:` line prints the fault address and the crashing
+    code's address first, so a real crash is diagnosable.
 
 ## Controls
 
-| Input | Does |
+### Live layer
+
+The screen is the FM-1's 240x240 display, scaled x2 on the left, plus a
+**live panel** on the right: a 4x4 **punch-in FX grid** (the app's ECHO
+page), a one-shot key strip, and the mode. The generative engine keeps
+playing underneath; the live layer is how you play *on top of it*.
+
+- **R3 (right stick click)** jumps to the **ECHO page** — that is where
+  the keys become the FX grid. The panel shows `ECHO` in green when
+  you're there; otherwise the grid is dimmed.
+- **Left stick** moves the **cursor** around the 4x4 grid (one cell per
+  push). The cell under the cursor is outlined in white, and its name is
+  shown under the grid (`07 FLANGE`).
+- **A** punches the cell under the cursor. **B / X / Y** punch cells
+  2 / 3 / 4 directly (the REPEAT row: `1/4T`, `1/8`, `1/8T`).
+- **Quick click TOGGLES the effect: it latches on** (green border)
+  **until clicked again. Long press is MOMENTARY: the effect is on
+  only while you hold the button, and releases when you let go**
+  (amber border while held). A long press always ends with the effect
+  off, even if it was latched. Several FX can be latched at once.
+- The FX are, row by row: **REPEAT** `1/4 1/4T 1/8 1/8T`, **FILTER**
+  `LOW HIGH FLANGE BAND`, **SPACE** `WASH DUB FREEZE REVERSE`,
+  **MOTION** `TAPE RISER STAIRS GATE`.
+- **L3 (left stick click)** toggles the left stick between **GRID**
+  (cursor) and **MACRO** (K1/K2) mode. The right stick is always K3/K4.
+- **L2 / R2** select the knob: **R2 = next knob, L2 = previous knob**
+  (K1 → K2 → K3 → K4 → K1). The selected knob's name is drawn in
+  **red** on the knob row, and the **left stick left/right** adjusts
+  it (in MACRO mode). Left stick up/down is still K2, right stick
+  still K3/K4. The octave buttons are gone — L2/R2 no longer change
+  the octave at all.
+- **A / B / X / Y** are also the one-shot keys F3 / G3 / A3 / B3: off
+  the ECHO page they throw one-shot events into the music; on it they
+  are the FX punches above.
+
+| R36S | FM-1 panel | What it does |
+|---|---|---|
+| START | PLAY | start / stop the sequencer |
+| SELECT | SAVE | break (drop) on most pages; **on the GLOBAL page: saves settings** |
+| A | white key under cursor | punch FX cell (click = latch, hold = momentary). **On the VIS page: cycles the visual mode** (SPECTRUM → SCOPE → PLASMA → VECTOR → PLANETS → ORGANIC → TUNNEL → STARFIELD → KALEIDOSCOPE → FIRE → RADIAL → WAVE → back) and plays no note. |
+| B / X / Y | white keys G3 / A3 / B3 | punch FX cells 2 / 3 / 4 (same click/hold rule) |
+| L1 / R1 | ALGO encoder - / + | kit / type |
+| L2 / R2 | - | **select the knob**: R2 = next knob, L2 = previous knob (K1 → K2 → K3 → K4 → K1). The selected knob's name goes **red**; the left stick left/right adjusts it. Octave +/- is unmapped. |
+| D-pad left / right | SELECT encoder - / + | page — one more right past GLOBAL opens the **VIS page**; left from VIS goes back to GLOBAL |
+| D-pad up / down | PRESET encoder - / + | **world** (COLD SIGNAL, RUBBER CIRCUS, ...) |
+| Left stick | grid cursor / selected knob / K2 | GRID mode: move the FX cursor; MACRO mode: left/right adjusts the **selected knob** (red name), up/down is K2 |
+| Right stick | K3 / K4 macros | DARK / DRIFT |
+| L3 (left stick click) | - | toggle GRID / MACRO mode |
+| R3 (right stick click) | FX | jump to the ECHO page (the FX grid) |
+| MENU | GLO | global page |
+| Volume + / - | MASTER | volume |
+| **START+SELECT** | - | **quit back to the Ports menu** |
+
+## Test steps (first run)
+
+1. Launch it. The RhinoTiger screen should appear within a couple of
+   seconds: `COLD SIGNAL` at the top, **136 BPM**, KICK / BASS / PERC lanes.
+2. The music should be playing at full tempo straight away — not slow
+   and low the way v9's tape mode sounded. (Press **START** if it
+   isn't playing; it plays by itself from boot.)
+3. Press **D-pad up** — the world name at the top should change
+   (e.g. COLD SIGNAL -> RUBBER CIRCUS) and the BPM **stay at 136**.
+   Press it a few more times — every world is 136 now.
+4. Press **D-pad left/right** until the AUTO page shows — AUTO PLAY
+   should read **ON** (it starts by itself now). Leave it on.
+5. Press **R2** — the knob name **DETAIL** should go red on the knob
+   row, and the left stick left/right now moves DETAIL instead of
+   ENERGY. Press **R2** twice more — DARK, then DRIFT, each going red
+   in turn. Press **L2** — back to DARK.
+6. Press **R3** — the LCD switches to the ECHO page and the right-hand
+   panel shows `ECHO` in green.
+7. Move the **left stick** — the white cursor should move around the
+   FX grid on the right.
+8. **Quick-click A** on a cell — it should latch on (green border).
+   Click A again — it unlatches. **Hold A down** — the effect is on
+   only while held (amber border) and stops when you let go.
+9. Press **L3** — the header changes to `LIVE MACRO` and the left
+   stick now moves the selected knob / K2 instead of the cursor.
+10. Press **START+SELECT** — it should quit back to the Ports menu.
+
+## Test steps — the VIS page (v14, thirteen modes since v17)
+
+11. Press **D-pad right** repeatedly until you have gone past GLOBAL
+    — the visualisation page should take over the whole screen
+    (`VIS SPECTRUM` at the top, bars moving with the music). Press
+    **D-pad left** — back to GLOBAL.
+12. On the VIS page, press **A** — the mode should change (SCOPE,
+    then PLASMA, VECTOR, PLANETS, ORGANIC, TUNNEL, STARFIELD,
+    KALEIDOSCOPE, FIRE, RADIAL, WAVE, GOOM, back to SPECTRUM), each one
+    moving with the music, its name at the top. The beat should
+    flash the frame border in time.
+13. On the VIS page, press **R2** — the red knob name should change
+    (K1 → K2 …), and the left stick left/right should still adjust
+    it. Press **R3** — it should jump to the ECHO page, closing VIS.
+
+## Test steps — the HOOKS page (v15, 24 hooks since v17)
+
+14. From the VIS page, press **D-pad right** once more — the HOOKS
+    page should open (a list headed `HOOKS`, OFF at the top, FLIM
+    next). Press **D-pad up** — FLIM should turn red and start
+    playing over the backing (at full speed, not half speed).
+    Press **D-pad up** again — HELIOSPHAN, then the Muse songs,
+    and so on down the list; the list should scroll as you go
+    (the `ROWS a-b OF 25` readout at the top right tells you where
+    you are). Pick **THUNDERSTRUCK** — it should play fast.
+    Press **D-pad left** — back to VIS, and the hook should stop.
+    Press **D-pad right** twice from GLOBAL to get back, pick a
+    hook, then press **R3** — the hook should stop when ECHO opens.
+
+## What to report back
+
+- Does the screen show? (If not: does it stay on the Ports menu, go
+  black, or show something else?)
+- Does it make sound, at full tempo? Through the speakers / headphones?
+  Any stuttering or crackling?
+- Is the tempo 136 in every world (D-pad up/down), and does it stay
+  136 while AUTO PLAY runs?
+- Is AUTO PLAY on by itself on the AUTO page, with no button pressed?
+- Do L2/R2 cycle the knob (K1 → K2 → K3 → K4 → K1), with the selected
+  knob's name in red — and does the left stick left/right adjust it?
+- **VIS page:** does it open (D-pad right past GLOBAL) and close
+  (D-pad left)? Does **A** cycle through all thirteen modes, and does each
+  one move with the music? Does the beat flash the border in time?
+  The speed ratio (`drift:` lines) while a VIS mode is showing —
+  especially PLASMA, ORGANIC, FIRE, KALEIDOSCOPE and GOOM.
+- Do the colours look right now (amber, not yellow-green)?
+- Do the buttons do what the table says? Which ones don't?
+- The speed ratio from the log (`drift:` lines — the `engine ...x
+  realtime` number) and whether any `tempo: mode tape` line appears.
+- If you kept your v9 flash file: did the `store: migrated v9 flash
+  object 0` line appear, and did your world survive?
+- If it quits or crashes, copy `launch.log` and
+  `rhinotiger-host.log` off the card and send them.
+- If a setting doesn't survive a restart (change something, go to the
+  GLOBAL page with MENU, press SELECT to save, quit, relaunch), say so —
+  and whether `rhinotiger.store0` exists in the folder.
+
+## What's in this folder
+
+| File | What it is |
 |---|---|
-| START | Play (also skips the logo wait) |
-| D-pad L/R | Page (SELECT encoder): … GLOBAL → VIS → HOOKS |
-| D-pad U/D | World (PRESET encoder); on the HOOKS page, picks the hook |
-| L1/R1 | Algorithm |
-| L2/R2 | Select the knob to adjust (K1–K4, wraps) |
-| L3 | Toggle GRID / MACRO |
-| R3 | Jump to the ECHO page |
-| Left stick | GRID cursor, or the selected knob (MACRO mode) |
-| Right stick | K3 / K4 always |
-| A (on VIS) | Cycle visualisation mode (plays no note on VIS) |
-| A/B/X/Y | White-key one-shots (off the ECHO page) / FX punches (on it) |
-| START+SELECT | Quit |
+| `../RhinoTiger.sh` | launcher (in `roms/ports/`, beside this folder) |
+| `rhinotiger-host` | the harness + the RhinoTiger engine, aarch64, dynamically linked (needs `libasound.so.2` on the device — KNULLI has it — plus the kernel, `/dev/dri/card0`, `/dev/snd`, evdev) |
+| `README.md` | this file |
+| `LICENSE-RhinoTiger.txt` | GPL-3.0 (RhinoTiger) |
+| `src/host.c`, `src/build.sh` | the harness source, so it can be reviewed and changed |
+| `src/unity_r36s.c`, `src/r36s.h` | the app + graphics, compiled verbatim from RhinoTiger's sources, and the R36S screen definition |
+| `src/part_*.c`, `src/assemble_host.py` | the platform layer (the ~15 functions the app needs, the panel, the store, the virtual clock), the VIS page (`src/part_vis.c`: FFT, thirteen modes incl. GOOM, beat pulse), the HOOKS page (`src/part_hooks.c`: the 24 hooks at full speed, scrollable list) and the script that assembles `host.c` from the parts + the v9 harness pieces |
+| `src/test_evdev.c` | 333 regression tests (run with `./build.sh test`) |
+| `src/hooks/` | the 24 hook melodies (`*_core.h`, PPQ=480, 8 bars each) + `README.md` (how to add another) |
+| `src/goom/` | the vendored Goom 2k4 visualiser core (GStreamer `gst-plugins-good`, LGPL-2.0-or-later) + `COPYING`; `src/goom-shim/` holds the two shim headers standing in for glib/gst |
+| `src/patches/tempo-136.patch` | the v13 tempo pin: all 8 world BPMs → 136, AUTO PLAY's chapter target → 136, and the manual tempo nudge during AUTO PLAY → 136. Applied by `build.sh` at build time; the vendored sources in `src/rt/` stay pristine. See `src/README.md` for the full v13 notes. |
+| `src/rt/` | RhinoTiger's own sources, verbatim: `app/` (app.c, dsp/psy.c, events/fx/line/hands), `base/include` (plat.h, fastmath.h, fm1b_config.h), `base/device` (gfx.c, announce.c), `base/lib` (touch.h), the Barlow fonts + `gen_font.py` |
+| `src/generated/felucca_font.h` | the generated font header (Barlow, plain format, as the device build) |
+| `src/asound-arm64/` | the arm64 sound-library headers + link library the cross build needs, so the port is self-contained — `./build.sh arm64` works from this folder alone (the native build uses the system libasound2-dev instead) |
 
-## Build from source
+## How it works (short version)
 
-Prerequisites: an aarch64 cross toolchain (`gcc-aarch64-linux-gnu`) and,
-for the headless checks, `qemu-aarch64`. Native x86_64 builds need only a
-C compiler + libasound.
+RhinoTiger's own C sources (`app/app.c` + `app/dsp/psy.c`, verbatim
+from https://github.com/hacha/rhinotiger, commit `2405ccf`) are
+compiled for the R36S's ARM chip, together with a small platform
+layer that provides the ~15 functions the app expects (clock,
+buttons, keys, encoders, master volume, lights, MIDI stubs, a
+single-core CPU stub, and the settings store as plain files), the
+240x240 RGB565 screen (the app's own `gfx.c` + Barlow fonts), and
+the panel over evdev. There is no interpreter and no emulator:
+the code that runs on the FM-1's 320 MHz chip runs here as native
+ARM code. Audio is libasound ("default" -> PipeWire on KNULLI,
+with "sysdefault", "pulse" and the raw hardware as fallbacks, and
+direct kernel ALSA ioctls on `/dev/snd/pcmC*D*p` as the last
+resort); video is a DRM modeset on `/dev/dri/card0` (with the
+framebuffer tried first); controls are evdev. The harness was built
+with `aarch64-linux-gnu-gcc` 13.3.0, dynamically linked against the
+toolchain's glibc 2.39 (the device has glibc 2.40 — older runs on
+newer — and the build fails if any GLIBC_2.40+ symbol is required).
+The engine renders in 256-frame blocks, 24-bit, at 44.1 kHz; the
+app's clock is the wall clock (the virtual clock exists only for
+headless testing).
 
-```sh
-cd src
-./build.sh          # native x86_64  -> build/host-x86_64
-./build.sh arm64    # aarch64, DYNAMIC (links libasound.so.2) -> build/host-aarch64
-./build.sh test     # regression tests -> build/test_evdev
-```
+## Credits / licence
 
-The headless check under qemu:
-
-```sh
-qemu-aarch64 build/host-aarch64 --headless 5   # 220,672 frames, ~3x realtime
-```
-
-Notes on the source tree:
-
-- `src/host.c` is assembled from the `part_*.c` files by
-  `assemble_host.py` — never edit `host.c` directly; edit a part file and
-  re-run the assembler.
-- The vendored firmware lives under `src/rt/` and stays pristine; the
-  136 BPM pin is `src/patches/tempo-136.patch`, applied by `build.sh` at
-  build time.
-- `src/hooks/` holds the hook data (`flim_core.h`, `heliosphan_core.h`)
-  and the format a third hook needs.
-- The cross build links libasound from the bundled `src/asound-arm64/`
-  headers; the `libasound.so` binaries themselves are not in this repo —
-  `build.sh` falls back to the cross sysroot
-  (`/usr/aarch64-linux-gnu/lib/libasound.so`, e.g. from the Debian
-  `libasound2-dev:arm64` package) if the bundled copy is absent.
-- The splash and font headers are bundled (`src/generated/`), so the
-  build works without the splash PNG or the Barlow fonts; if they are
-  missing, `build.sh` regenerates them from
-  `warp-logo-indy-640x480.png` (`tools/gen_splash.py`) and the Barlow
-  fonts (`rt/base/tools/gen_font.py`).
-
-`src/README.md` is the detailed build and proof record for this version.
-
-## Credits
-
-- **hacha** — RhinoTiger (GPL-3.0), the engine this port is built on.
-- **Warp Records** — the globe logo; the WARP splash art in this release
-  is an original design in that spirit.
-- Aphex Twin — FLIM and HELIOSPHAN, the first real-music hooks.
-- Goom and projectM (MilkDrop) visualisations are being investigated for
-  later versions; Goom's core has already been proven to fit at 320×240.
-
-## Licence
-
-The RhinoTiger firmware is GPL-3.0 (see `LICENSE-RhinoTiger.txt`). The
-port's host code in `src/` is released under GPL-3.0 as well.
+- **RhinoTiger v1.2** by **hacha** — GPL-3.0-only.
+  Source: https://github.com/hacha/rhinotiger —
+  manual: https://hacha.github.io/rhinotiger/manual/ —
+  try it in a browser: https://hacha.github.io/rhinotiger/emu/
+- **Goom 2k4** by Jean-Christophe Hoelt — LGPL-2.0-or-later, vendored
+  from GStreamer `gst-plugins-good` 1.24.10 (`src/goom/`, with
+  `COPYING`); it powers the GOOM visualisation mode.
+- Harness (`src/host.c`, `src/build.sh`, `src/unity_r36s.c`,
+  `src/part_*.c`) — GPL-3.0-only.

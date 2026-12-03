@@ -23,7 +23,7 @@ static uint32_t audio_prime(int16_t *abuf)
     return PRIME_MS;
 }
 
-/* v13: AUTO PLAY on by default (Ian). The firmware's DJ mode (AUTO page
+/* v13: AUTO PLAY on by default. The firmware's DJ mode (AUTO page
  * K1) is switched on once, right after the logo finishes and play
  * begins — the set starts from where the music is, via the firmware's
  * own au_start() (unity_r36s.c). The user can still turn it off with
@@ -115,11 +115,11 @@ int main(int argc, char **argv)
         }
         else if (!strcmp(argv[i], "--help")) {
             printf("usage: %s [--headless SECONDS] [--wav F] [--ppm F] [--audio DEV] [--fb DEV] [--log F] [--no-log] [--safe-video] [--no-audio] [--test-segfault] [--gain G] [--tempo full|tape|auto] [--master V]\n", argv[0]);
-            printf("v15 WARP native: no .rfm1 module file (the engine is compiled in).\n");
+            printf("v17 WARP native: no .rfm1 module file (the engine is compiled in).\n");
             fflush(stdout);
             return 0;
         } else if (argv[i][0] != '-') {
-            fprintf(stderr, "v15 WARP native: no module file — just run %s (a .rfm1 is not used anymore)\n", argv[0]);
+            fprintf(stderr, "v17 WARP native: no module file — just run %s (a .rfm1 is not used anymore)\n", argv[0]);
             return 2;
         }
         else { fprintf(stderr, "unknown option: %s\n", argv[i]); return 2; }
@@ -133,7 +133,7 @@ int main(int argc, char **argv)
     /* v15: the WARP splash shows while the logo is up; the hooks are
      * off until the user picks one on the HOOKS page. */
     logmsg("warp: splash on (Indy's WARP logo, 640x480) while the logo is up\n");
-    logmsg("hook: HOOKS page off (GLOBAL -> VIS -> HOOKS); D-pad U/D selects OFF/FLIM/HELIOSPHAN\n");
+    logmsg("hook: HOOKS page off (GLOBAL -> VIS -> HOOKS); D-pad U/D selects from 24 hooks, full speed\n");
     if (headless) plat_set_virt_clock(1, 0);
     snprintf(store_dir, sizeof store_dir, "%s", dirbuf);
     if (!log_path && !no_log) {
@@ -184,8 +184,8 @@ int main(int argc, char **argv)
         *(volatile unsigned char *)0xdead0000UL = 0;
         _exit(42);
     }
-    logmsg("WARP host v15 native starting, pid %d\n", (int)getpid());
-    fprintf(stderr, "WARP host v15 native starting, pid %d\n", (int)getpid());
+    logmsg("WARP host v17 native starting, pid %d\n", (int)getpid());
+    fprintf(stderr, "WARP host v17 native starting, pid %d\n", (int)getpid());
     fflush(stderr);
     migrate_v9_flash();
     app_init();
@@ -198,10 +198,10 @@ int main(int argc, char **argv)
     panel_master(master_arg >= 0 ? master_arg : 4096);
     logmsg("panel ready: master %d, world %d %s\n", panel_master_get(),
            ps_world_now(), ps_world_name(ps_world_now()));
-    logmsg("v15: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
+    logmsg("v17: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
            tempo_opt == 0 ? "auto" : tempo_opt == 1 ? "full" : "tape",
            panel_master_get());
-    /* v13: tempo pinned at 136 BPM (Ian: all BPMs 136, for performance).
+    /* v13: tempo pinned at 136 BPM (all BPMs 136, for performance).
      * Confirm at runtime, so the log proves it on the device too (the
      * build already fails if the patch did not apply). */
     {

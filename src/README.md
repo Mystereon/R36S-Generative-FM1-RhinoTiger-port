@@ -1,4 +1,4 @@
-# rhinotiger-host v14 — harness + native engine source
+# rhinotiger-host v17 — harness + native engine source
 
 `host.c` is the whole harness, assembled from the parts by
 `assemble_host.py` — **never edit `host.c` directly**; edit a part
@@ -9,7 +9,7 @@ reproducible). `build.sh` builds it:
 ```
 ./build.sh          # native x86_64  -> build/host-x86_64
 ./build.sh arm64    # aarch64, DYNAMIC (links libasound.so.2) -> build/host-aarch64
-./build.sh test     # 173 regression tests -> build/test_evdev
+./build.sh test     # 333 regression tests -> build/test_evdev
 ```
 
 Needs only a C compiler + libasound (native) or the bundled
@@ -21,7 +21,197 @@ WARP splash header (`generated/warp_splash.h`) is bundled the
 same way; if it is missing, `build.sh` regenerates it with
 `tools/gen_splash.py` from `warp-logo-indy-640x480.png`.
 
-## v15 (2026-12-03) — WARP build: splash + real-music hooks (Ian's direction)
+## v17 (2026-12-03) — GOOM mode, full-speed hooks, 22 Gen X hooks
+
+Three changes on top of v16, and the v15 half-time mistake is fixed.
+
+- **GOOM mode** (`part_vis.c` + `goom/` + `goom-shim/`, no assembler
+  `rep()` changes: the mode list, the cycle and the render switch all
+  live in `part_vis.c`). The real Goom 2k4 visualiser, vendored from
+  GStreamer `gst-plugins-good` 1.24.10 (`src/goom/`, 16 C files +
+  20 headers, verbatim, LGPL-2.0-or-later, `COPYING` kept) with two
+  shim headers (`src/goom-shim/`: `glib.h`, `gst/gst.h`) standing in
+  for glib/gst — see `goom-prep/README.md` for the full integration
+  notes. `goom_init(320, 240)` lazily on the first GOOM present,
+  kept for the session; one `goom_update(info, data, 0, 30.0f)` per
+  VIS frame at 30 fps (forceMode 0 = auto — Goom changes its own
+  zoom-filter modes on its beat events, the authentic behaviour);
+  the feed is the latest 512 stereo samples from the PCM rings;
+  the 32-bit BGRA output is converted to RGB565 and upscaled 2x
+  into the whole frame (the PLASMA pattern), with solid HUD strips
+  behind the title row and info block. Goom makes its own colours
+  — the picture is Goom's, the chrome stays ours. Cost ~5-6 ms per
+  30 fps frame under qemu (present ~1.1 ms/block); a drop-frame
+  rule skips one Goom update after an update over 20 ms, so a
+  state-switch spike cannot starve the engine. **One bug found
+  while proving this:** the title row was drawn before the mode
+  picture, and Goom's full-frame picture + HUD strips erased it —
+  the title row is now drawn after the mode picture (a no-op for
+  the other twelve modes, whose pictures never touch y < 26).
+- **Hooks at full speed** (`part_hooks.c` only). Device testing of
+  v15 showed the half-speed hooks sounded awful while the
+  full-speed ones sounded right. The half-time mapping is gone: hook ticks map 1:1 onto the
+  engine's 136 BPM grid (one engine beat = 480 hook-ticks, the
+  8-bar hook spans 8 engine bars). This applies to FLIM and
+  HELIOSPHAN too, not just the new hooks. The 60 s FLIM loop proof
+  now shows loop 1 bars 2–8, then loop 2 bars 1–8, loop 3, loop 4
+  (31 bar lines in 60 s — a loop every 14.1 s, not 28.2 s).
+  Clipped samples in the 60 s run: 24 in 5.3M (v15: 10) — still
+  inaudible; the hook's note density doubled, so peaks coincide
+  more often.
+- **22 Gen X hooks** (`hooks/` + `part_hooks.c` only — one row each
+  in `hook_defs[]`, which now carries an artist per hook). From
+  `hooks-genx/`: Muse Assassin, Supremacy, Uprising, Supermassive
+  Black Hole; The Cure Close To Me, Friday I'm In Love; Deadmau5
+  Alone With You, Everything You Are, Strobe; Mogwai Summer, Two
+  Rights; Aphex Twin Avril 14th (transcribed from the score);
+  Smashing Pumpkins 1979, Tonight Tonight; System of a Down Chop
+  Suey!, Toxicity; Rage Against the Machine Killing in the Name,
+  Bulls on Parade; The Cult She Sells Sanctuary, Fire Woman; AC/DC
+  Back in Black, Thunderstruck. 1,888 events; every file passes
+  `hooklib.py check`. 24 hooks in total with FLIM + HELIOSPHAN.
+  **The HOOKS page is now a scrollable list** (25 rows: OFF + 24):
+  8 rows visible, the window follows the selection, a "ROWS a-b
+  OF 25" readout plus ^/v markers show where the window sits, and
+  the selected hook's artist shows in the status line. D-pad U/D
+  cycles through all 24 and wraps; the loop behaviour is unchanged.
+  Two latent bugs fixed while adding the table: `hook_pitched_count`
+  had a hardcoded `{ -1, -1, -1 }` cache initializer that would have
+  read "already computed, zero pitched" for every hook past the
+  third (now initialised lazily for all HOOK_N rows).
+
+Proof: **333/333 unit tests** (238 v16 + 95 new: the 13-mode cycle
++ wrap + names, GOOM renders distinctly + animates + title survives,
+A cycles WAVE→GOOM→SPECTRUM, full-speed tick mapping (480/beat),
+FLIM second chord at block 152 and loop wrap at 2432 blocks, all 24
+hooks load and sound within a loop, D-pad cycling through all 24 +
+scroll to the bottom, the scrolled list render, script
+hook:THUNDERSTRUCK);
+qemu-aarch64 `--help` exits 0, `--test-segfault` exits 139;
+headless 5 s = **220,672 frames, peak 0.655, rms 0.1557, r 2.97x —
+identical to v13/v14/v15/v16**; 60 s FLIM loop proof at full speed
+(bpm=136, loop 1 bars 2–8 then loop 2 bars 1–8, 24 clipped samples
+in 5.3M — inaudible); GOOM PPMs viewed (a developed crystal-ball
+sphere, unmistakably Goom, title + info chrome intact; two captures
+2 s apart differ in 136,756 of 307,200 pixels); HOOKS page PPMs
+viewed (top + scrolled to THUNDERSTRUCK, selected row red);
+interactive qemu drift, 30 s each, steady-state windows, all
+thirteen modes + two hook states (first two windows — logo silence
+and qemu warm-up — excluded; r is the engine ratio in the same
+window; GOOM's log also caught the earlier standalone run, so its
+row below is the sweep-only re-parse):
+
+| state | r | present µs/block | xruns |
+|---|---|---|---|
+| SPECTRUM | 2.08–2.18 | 49–54 | 0 |
+| SCOPE | 2.06–2.21 | 46–48 | 0 |
+| PLASMA | 2.04–2.18 | 57–63 | 0 |
+| VECTOR | 2.06–2.14 | 55–73 | 0 |
+| PLANETS | 2.21–2.31 | 89–92 | 0 |
+| ORGANIC | 2.18–2.26 | 190–200 | 0 |
+| TUNNEL | 2.17–2.28 | 90–92 | 0 |
+| STARFIELD | 2.17–2.25 | 50–52 | 0 |
+| KALEIDOSCOPE | 2.16–2.24 | 68–70 | 0 |
+| FIRE | 2.09–2.19 | 79–86 | 0 |
+| RADIAL | 2.20–2.24 | 64–72 | 0 |
+| WAVE | 2.10–2.26 | 103–109 | 0 |
+| GOOM | 2.24–2.32 | 1043–1148 | 0 |
+| hook FLIM playing | 2.08–2.22 | 29–33 | 0 |
+| hook THUNDERSTRUCK playing | 2.16–2.28 | 34–37 | 0 |
+
+**0 xruns everywhere**; bpm=136 throughout, AUTO PLAY on. No mode
+or hook drags the engine under realtime. GOOM is the most expensive
+mode by far (~1.1 ms/block of present, ~6 ms per 30 fps frame), and
+it still holds r > 2.2. Clean-copy build from the packaged tree
+reproduces the identical binary (md5 match).
+
+## v16 (2026-12-03) — six more visualisation modes
+
+More custom modes were chosen over Goom and over a projectM
+investigation. Six new modes on the VIS page, twelve in total — A
+cycles them all (wrap-around), the mode name shows in the title row
+(`VIS TUNNEL`), the mode persists for the session, and the six v14
+modes are untouched (same look, same behaviour).
+
+- **New modes** (`part_vis.c` only — no assembler `rep()` changes:
+  the mode list, the cycle and the render switch all live there,
+  and A / script `vmode` already cycle whatever `VIS_NMODES` is):
+  TUNNEL (3D wireframe tunnel rushing at the viewer; ring speed
+  pulses with the beat, rings in the part hues), STARFIELD (stars
+  flying out from the centre; speed scales with the level and
+  bursts on the beat; 240 stars from a small LCG, initial depths
+  biased low so the first frame is already spread out),
+  KALEIDOSCOPE (a low-res sine field at 80x42, like PLASMA,
+  mirrored into four quadrants; hue is a positional mosaic that
+  slowly flows with time, brightness from the field + the spectrum
+  bars + the beat), FIRE (a flame field rising from the bottom —
+  integer heat grid 160x84, upscaled 4x, updated bottom-up so the
+  heat cascades and the flame reaches full height in a couple of
+  presents; the base is seeded with noise scaled by the bass level
+  and the beat; heat below 8 renders as the background, so there
+  is no low-heat haze), RADIAL (the spectrum as 24 circular bars
+  radiating from a pulsing hub — the same 24 bands as SPECTRUM,
+  but polar, so the two modes read completely differently), WAVE
+  (an undulating 3D wireframe landscape grid; height from the
+  waveform ring and the FFT bands, perspective from a low
+  viewpoint, horizon at the top of the content area). All six use
+  only the firmware's part hues, the rendered PCM / FFT bands /
+  beat / level — nothing invented, nothing static.
+- **Two fixes found while proving this**: (1) FIRE's heat update
+  first ran top-down, so heat climbed one row per present — in
+  headless runs a PPM capture is the only present, so the capture
+  showed a 4-row strip. It now runs bottom-up (the classic fire
+  algorithm), so heat cascades and the flame is full height in a
+  couple of presents. (2) KALEIDOSCOPE's first draft keyed its hue
+  to the field value, which quantised into giant flat bands; it
+  now keys hue to position (flowing slowly with time) and lets
+  the field drive brightness at higher spatial frequency, so the
+  pattern is a fine symmetric mosaic.
+- **Headless note**: the headless loop never presents (only a PPM
+  capture renders a frame), so time-based modes only advance when
+  a PPM is taken — the PPM proof for STARFIELD/FIRE waits for the
+  mode to settle (or relies on the cascade / biased initial
+  depths) rather than assuming wall-time animation. On the device
+  (interactive loop, ~30 Hz presents) all modes animate freely.
+
+Proof: **238/238 unit tests** (220 v15 + 18 new: the 12-mode
+cycle + wrap + names, per-mode render signatures — TUNNEL 200+
+px, STARFIELD 40+ px, KALEIDOSCOPE 100,000+ px, FIRE risen
+(5,000+ px with base and tip hues), RADIAL 300+ px, WAVE 500+
+px — all twelve frames hash-distinct, and the mode persisting
+across renders/polls + A cycling FIRE→RADIAL→WAVE→SPECTRUM);
+qemu-aarch64 `--help` exits 0, `--test-segfault` exits 139;
+headless 5 s = **220,672 frames, peak 0.655, rms 0.1557, r
+3.20x — identical to v13/v14/v15**; scripted headless run
+navigates to VIS and captures one PPM per new mode (all six
+md5-distinct from each other and from the wrap-around SPECTRUM
+capture; TUNNEL/STARFIELD/KALEIDOSCOPE/FIRE/RADIAL/WAVE all
+viewed); two TUNNEL captures 2 s apart differ in **18,518 of
+307,200 pixels**, proving the modes animate with the audio.
+Interactive qemu drift, 30 s each, steady-state windows, all
+twelve modes (present cost per block in parentheses; the first
+two present windows — logo silence and qemu warm-up — are
+excluded; r is the engine ratio in the same window):
+SPECTRUM 2.01–2.32 (47–64 µs), SCOPE 2.16–2.25 (44–47 µs),
+PLASMA 2.09–2.18 (53–59 µs), VECTOR 2.16–2.26 (62–72 µs),
+PLANETS 2.09–2.24 (90–95 µs), ORGANIC 2.16–2.26 (190–201 µs,
+still the heaviest), TUNNEL 2.09–2.19 (81–84 µs), STARFIELD
+2.06–2.20 (46–59 µs), KALEIDOSCOPE 2.22–2.30 (67–71 µs), FIRE
+2.03–2.25 (77–91 µs), RADIAL 1.80–2.26 (62–75 µs — one window
+dipped to 1.80, still comfortably realtime), WAVE 2.14–2.22
+(104–109 µs). **0 xruns everywhere**; bpm=136 throughout,
+AUTO PLAY on. No mode drags the engine under realtime. (Lesson
+learned the hard way: the first drift pass was thrown away —
+a clean-copy build running in parallel stole CPU from qemu and
+dragged PLASMA under 1x. The table above is the clean re-run,
+nothing else running, and the proof now lives under
+`~/workspace/rhinotiger-r36s/v16proof/` in the workspace, not
+`/tmp` — a service restart wiped `/tmp` mid-proof and took the
+first pass's logs, PPMs and the merged qemu sysroot with it.)
+Clean-copy build from the packaged tree reproduces the
+identical binary (md5 match).
+
+## v15 (2026-12-03) — WARP build: splash + real-music hooks
 
 Two features, on top of v14 (VIS page, six modes, untouched).
 
@@ -36,7 +226,7 @@ Two features, on top of v14 (VIS page, six modes, untouched).
   Indy's logo could not be converted cleanly; it converted fine.
   The launcher's log lines now say WARP ("WARP launch", "WARP
   exited"); the folder and `.sh` stay `RhinoTiger` (the settings
-  path and Ian's install steps depend on them).
+  path and the install steps depend on them).
 - **HOOKS page + pattern player** (`part_hooks.c`, `hooks/`).
   FLIM and HELIOSPHAN (Aphex Twin, from the PERF1 artist kit) play
   over the generative backing as looping patterns, at **half-time**
@@ -90,7 +280,7 @@ identical binary (md5 match); deleting `generated/warp_splash.h`
 in the clean copy regenerates it from the PNG and the binary
 still matches.
 
-## v14 (2026-12-03) — visualisation page, six modes (Ian's direction)
+## v14 (2026-12-03) — visualisation page, six modes
 
 One new feature: a host-owned VIS page, one SELECT step past GLOBAL
 (the last firmware page). Everything from v13 is untouched (136 BPM
@@ -173,9 +363,9 @@ mode drags the engine under realtime. (Note: the first interactive
 measured SPECTRUM, not the firmware UI — it was re-run with no
 script, and the numbers above are from the clean run.)
 
-## v13 (2026-12-03) — performance setup (Ian's direction)
+## v13 (2026-12-03) — performance setup
 
-Three changes, all of Ian's: every tempo 136 BPM, AUTO PLAY on by
+Three changes: every tempo 136 BPM, AUTO PLAY on by
 default, L2/R2 select the knob (octave +/- removed). v12's
 diagnostics are untouched (pre-flight, fsync-per-line, 2 s
 heartbeat, pstore check, SAFE_VIDEO/NO_AUDIO flags).
@@ -282,7 +472,7 @@ panicking kernel 4.4.189; the ALSA/PipeWire path; power/thermal under
 the faster native engine at studio-mode max freq (v9 ran 41 s fine at
 the same studio settings but with a much slower engine, so the new
 kernel-touching code is the likelier culprit). v12 does two things:
-make the logs survive a reset, and let Ian bisect the cause.
+make the logs survive a reset, and allow bisecting the cause.
 
 - **Log survival — host** (`logmsg`, via an assembler `rep()` on the
   spliced v9 code): every line is now `fsync(fileno(g_logf))` after
@@ -305,7 +495,7 @@ make the logs survive a reset, and let Ian bisect the cause.
   and `pcm_fd` stays -1, so every `alsa_write` is a no-op and the
   engine renders to null; video + input live). **Launcher**: env
   overrides `RT_SAFE_VIDEO=1` / `RT_NO_AUDIO=1`, or flag files
-  `SAFE_VIDEO` / `NO_AUDIO` in the port folder (easier for Ian: an
+  `SAFE_VIDEO` / `NO_AUDIO` in the port folder (an
   empty file created on the laptop, deleted to go back to normal) —
   passed through as `HOST_ARGS`, logged as `host args: ...`.
 - **Pstore check — launcher**: after the preamble, if
@@ -458,7 +648,7 @@ submodule `968d570`), under `rt/`. No `.rfm1`, no wasm3 anywhere —
   The report's inferred ABI was right in every case that matters;
   the one correction was the settings size (145 → 148), found by
   the migration test.
-- **fm1-emu / FM1-NTT (reference only, supplied by Ian)**: the
+- **fm1-emu / FM1-NTT (reference only)**: the
   fm1-emu Rust workspace (joakimeriksson/fm1-emu, JIT backends
   for x64/AArch64/WASM) and FM1-NTT (joashchee/FM1-NTT, R36S-first
   sandbox over vendored fm1-emu crates) were consulted as
@@ -553,7 +743,7 @@ submodule `968d570`), under `rt/`. No `.rfm1`, no wasm3 anywhere —
   spikes are qemu translation artefacts; the averages are the
   number. **r comfortably > 1 under qemu, and qemu is slower
   than the real chip (it translates every instruction) — the
-  real RK3326 number comes from Ian's device log.**
+  real RK3326 number comes from a device log.**
 - **qemu-aarch64 interactive** (no /dev/snd, no /dev/input, no
   /dev/fb0): fb fails gracefully ("running audio-only"), all
   four libasound devices fail cleanly in their probe children,

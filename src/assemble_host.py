@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemble src/host.c (v15) from new part files + verbatim splices of
+"""Assemble src/host.c (v16) from new part files + verbatim splices of
 the v9 harness (harness-v9/src/host.c). The spliced sections are copied
 byte-for-byte (DRM/fb, ALSA, evdev, script, wav, ppm, crash handler,
 log, gain/tape, live layer); the v10 edits to them are applied by hand
@@ -30,7 +30,20 @@ D-pad/keys/script SELECT turns go through hostpage_select_enc()
 (and still drives PRESET anywhere else), the left stick drives the
 selected knob on HOOKS too, and hook_mix() is called after every
 native_render in both main loops.
+v17 (three changes, no assembler rep() changes): GOOM is the 13th
+VIS mode (part_vis.c only — the vendored core lives in src/goom/,
+the mode list/cycle/render switch all live in part_vis.c); the
+hooks play at FULL speed (part_hooks.c only — the half-time factor
+is gone, 1:1 tick mapping); and 22 Gen X hooks join FLIM/HELIOSPHAN
+(part_hooks.c only — one row each in hook_defs[], and the HOOKS
+page is now a scrollable 8-row list). The script "hook:NAME" action
+already matches any name in hook_defs[], so it needs no change.
 Re-run to regenerate host.c after editing any part file.
+v16 adds six more VIS modes (part_vis.c only — TUNNEL, STARFIELD,
+KALEIDOSCOPE, FIRE, RADIAL, WAVE; twelve cyclable modes in total).
+No assembler rep() changes: the mode list, the cycle and the render
+switch all live in part_vis.c, and A / script "vmode" already cycle
+whatever VIS_NMODES is.
 Usage: python3 assemble_host.py
 """
 import sys
@@ -173,7 +186,7 @@ rep('''        logmsg("fb: all mmap attempts failed, trying DRM modeset...\\n");
         logmsg("fb: all mmap attempts failed, trying DRM modeset...\\n");
         if (fb_drm_modeset() == 0) {''')
 # --- v13 edits to the spliced v9 code ---
-# Change 3 (Ian): L2/R2 no longer octave +/- — they select the knob the
+# Change 3 (v13): L2/R2 no longer octave +/- — they select the knob the
 # left stick adjusts (K1..K4, wraps), and the selected knob's name is
 # drawn in red on the firmware's knob row.
 rep('''static int live_dirty = 1;               /* live panel needs redraw */''',
@@ -207,7 +220,7 @@ rep('''    char lb[16];
     snprintf(lb, sizeof lb, "LATCHED %d", nlat);
     ftext(486, 460, 1, C_DIMT, lb);
     /* v13: the selected knob's name in red on the firmware's knob row
-     * (Ian: the chosen knob's text goes red). The firmware draws each
+     * (the chosen knob's text goes red). The firmware draws each
      * knob's name at LCD (6+i*59, 194) in FONT_XS; the LCD is copied x2
      * into the frame, so the name sits at frame (12+i*118, 388). Erase
      * the firmware's grey label first — its font differs from the live
@@ -305,7 +318,7 @@ rep('''        case 9: live_mode = live_mode == LIVE_GRID ? LIVE_MACRO : LIVE_GR
 rep('''struct script_ev { uint32_t ms; int kind; int a; int b; }; /* kind 0 press btn, 1 release btn, 2 press key, 3 release key, 4 enc, 5 master, 6 punch press, 7 punch release, 8 cursor move, 9 L3, 10 R3 */''',
 '''struct script_ev { uint32_t ms; int kind; int a; int b; }; /* kind 0 press btn, 1 release btn, 2 press key, 3 release key, 4 enc, 5 master, 6 punch press, 7 punch release, 8 cursor move, 9 L3, 10 R3, 11 L2 (knob prev), 12 R2 (knob next) */''')
 # --- v14 edits to the spliced v9 code ---
-# The VIS page (Ian): a host-owned page one SELECT step past GLOBAL,
+# The VIS page: a host-owned page one SELECT step past GLOBAL,
 # the last firmware page. render_frame() hands the whole frame to
 # render_vis() when VIS is on (vis_active + render_vis live in
 # part_vis.c, just below the live layer — the forward declarations
@@ -393,7 +406,7 @@ rep('''    rgb_lut_init();
         /* the R36S: the whole 640x480 composite (LCD + live panel) */
         render_frame();''')
 # --- v15 edits to the spliced v9 code ---
-# The WARP splash + HOOKS page (Ian): render_frame() hands the frame
+# The WARP splash + HOOKS page: render_frame() hands the frame
 # to the splash while the firmware logo is up, and to the HOOKS page
 # while it is on — the same host-page pattern as VIS. Forward
 # declarations first (render_frame sits above both part files).
@@ -468,6 +481,11 @@ rep('''        if (!done && !strcmp(act, "ppm")) { script_add(ms, 13, 0, 0); don
 rep('''        case 14: vis_mode_cycle(); break;   /* v14: script "vmode" */''',
 '''        case 14: vis_mode_cycle(); break;   /* v14: script "vmode" */
         case 15: hook_select(script_evs[i].a); break;   /* v15: script "hook:NAME" */''')
+# --- v17 edits to the spliced v9 code ---
+# The one personal reference in the spliced v9 live-layer comment is
+# dropped here (the v9 source itself is historical and untouched).
+rep('''/* The live-performance layer (Ian's direction): a big 4x4 punch-in FX''',
+    '''/* The live-performance layer: a big 4x4 punch-in FX''')
 # NOTE: the v9 script line "case 6: live_press(a, a == 0 ? live_cursor : a)"
 # is kept VERBATIM on purpose — it matches the hardware: evdev A punches
 # the cursor cell, B/X/Y punch fixed cells 1/2/3 (G3/A3/B3). An earlier

@@ -1,6 +1,7 @@
 #!/bin/bash
-# Build rhinotiger-host v15 (the NATIVE RhinoTiger port for the R36S,
-# WARP build: visualisation page + WARP splash + real-music hooks).
+# Build rhinotiger-host v17 (the NATIVE RhinoTiger port for the R36S,
+# WARP build: visualisation page (thirteen modes, incl. GOOM) + WARP
+# splash + real-music hooks at full speed, 24 hooks).
 #   ./build.sh            native x86_64 build -> build/host-x86_64
 #   ./build.sh arm64      aarch64 cross build -> build/host-aarch64 (DYNAMIC)
 #   ./build.sh test       native regression tests -> build/test_evdev
@@ -45,7 +46,7 @@ if [ ! -f "$GEN/warp_splash.h" ]; then
     python3 "$HERE/tools/gen_splash.py"
 fi
 
-# v13: pin the tempo at 136 BPM (Ian: all BPMs 136, for performance).
+# v13: pin the tempo at 136 BPM (all BPMs 136, for performance).
 # The vendored firmware (src/rt) stays pristine in the tree; the patch
 # src/patches/tempo-136.patch is applied here, at build time, and the
 # build FAILS if the pin does not take. Guarded by a grep for the
@@ -65,9 +66,31 @@ fi
 OUT="$HERE/build"
 TARGET="${1:-native}"
 
+# v17: Goom — the vendored GStreamer goom core (src/goom/, LGPL-2.0+),
+# plain C, no BUILD_MMX (the x86 asm is skipped, the plain C fallback
+# builds). Two shim headers (src/goom-shim/) stand in for glib/gst.
+# The vendored files are NOT modified; see goom-prep/README.md.
+GOOM_SRC="goom/config_param.c goom/convolve_fx.c goom/drawmethods.c \
+  goom/filters.c goom/flying_stars_fx.c goom/goom_core.c goom/goom_tools.c \
+  goom/graphic.c goom/ifs.c goom/lines.c goom/mathtools.c goom/plugin_info.c \
+  goom/sound_tester.c goom/surf3d.c goom/tentacle3d.c goom/v3d.c"
+GOOM_CFLAGS="-O2 -std=gnu11 -Wall -DHAVE_INTTYPES_H -I$HERE/goom -I$HERE/goom-shim"
+GOOM_OBJS=""
+build_goom() {   # $1 = compiler, $2 = extra flags (e.g. -mcpu), $3 = object suffix
+    local cc="$1" extra="$2" suf="$3"
+    GOOM_OBJS=""
+    for f in $GOOM_SRC; do
+        local base
+        base="$(basename "$f" .c)"
+        # shellcheck disable=SC2086
+        $cc $extra $GOOM_CFLAGS -c "$HERE/$f" -o "$OUT/goom-${base}${suf}.o"
+        GOOM_OBJS="$GOOM_OBJS $OUT/goom-${base}${suf}.o"
+    done
+}
+
 # Include paths: src/ (r36s.h) + the bundled repo tree (app, dsp,
 # base/include, base/lib, base/device) + the generated font header.
-INCS="-I$HERE -I$RT/app -I$RT/app/dsp -I$RT/base/include -I$RT/base/lib -I$RT/base/device -I$GEN"
+INCS="-I$HERE -I$RT/app -I$RT/app/dsp -I$RT/base/include -I$RT/base/lib -I$RT/base/device -I$GEN -I$HERE/goom-shim"
 CFLAGS="-O3 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -fno-strict-aliasing $INCS"
 # v10: the engine must never be a wasm module again — fail the build
 # if any wasm3 reference creeps back into the harness sources.
@@ -106,7 +129,9 @@ if [ "$TARGET" = "arm64" ]; then
     $CC $CFLAGS -Wno-unused-function $ASOUND_INC -c "$HERE/unity_r36s.c" -o "$OUT/unity-aarch64.o"
     $CC -O2 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -fno-strict-aliasing $INCS $ASOUND_INC \
         -c "$RT/app/dsp/psy.c" -o "$OUT/psy-aarch64.o"
-    $CC -o "$BIN" "$OUT/host-aarch64.o" "$OUT/unity-aarch64.o" "$OUT/psy-aarch64.o" \
+    build_goom "$CC" "-mcpu=cortex-a35" "-aarch64"
+    # shellcheck disable=SC2086
+    $CC -o "$BIN" "$OUT/host-aarch64.o" "$OUT/unity-aarch64.o" "$OUT/psy-aarch64.o" $GOOM_OBJS \
         $ASOUND_LIB -lasound -lm
     echo "built $BIN"
     file "$BIN"
@@ -140,7 +165,9 @@ elif [ "$TARGET" = "native" ]; then
     $CC $CFLAGS -Wno-unused-function -c "$HERE/unity_r36s.c" -o "$OUT/unity-x86_64.o"
     $CC -O2 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -fno-strict-aliasing $INCS \
         -c "$RT/app/dsp/psy.c" -o "$OUT/psy-x86_64.o"
-    $CC -o "$BIN" "$OUT/host-x86_64.o" "$OUT/unity-x86_64.o" "$OUT/psy-x86_64.o" -lasound -lm
+    build_goom "$CC" "" "-x86_64"
+    # shellcheck disable=SC2086
+    $CC -o "$BIN" "$OUT/host-x86_64.o" "$OUT/unity-x86_64.o" "$OUT/psy-x86_64.o" $GOOM_OBJS -lasound -lm
     echo "built $BIN"
     file "$BIN"
     strip "$BIN" || true
@@ -150,8 +177,9 @@ elif [ "$TARGET" = "test" ]; then
         echo "libasound not linkable: install libasound2-dev (sudo apt install libasound2-dev)" >&2
         exit 1
     fi
+    build_goom "$CC" "" "-test"
     # shellcheck disable=SC2086
-    $CC $CFLAGS -o "$OUT/test_evdev" "$HERE/test_evdev.c" -lasound -lm
+    $CC $CFLAGS -o "$OUT/test_evdev" "$HERE/test_evdev.c" $GOOM_OBJS -lasound -lm
     echo "built $OUT/test_evdev"
     "$OUT/test_evdev"
 else
