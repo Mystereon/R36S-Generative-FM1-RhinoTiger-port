@@ -1,8 +1,78 @@
-# RhinoTiger on the R36S (KNULLI port) — v18 (dark-red border, hook rotation, lush hooks, screensaver, stick + START fixes)
+# RhinoTiger on the R36S (KNULLI port) — v19 (13 more VIS modes, CALIB page, stick remap, global tempo, MIDI clock)
 
 Generative psytrance firmware **RhinoTiger v1.2** by hacha, running on the
 R36S. It plays by itself — dark psy to hi-tech, 8 worlds, 4 macros — and
 you steer it with the R36S controls.
+
+## What's new in v19 — please read
+
+v19 is v18 with five changes. Same engine, same hooks, same AUTO PLAY
+— the music itself is unchanged, but there are thirteen more
+visualisations, a diagnostic page, the sticks work differently, the
+tempo is yours to set, and the port can send MIDI clock.
+
+**Thirteen more VIS modes — 26 in all.** A cycles through all of them
+now: after GOOM come SYNTHWAVE (a striped sun over a grid road),
+RADAR (a phosphor-green scope), INVADERS (the arcade formation, one
+part colour per row), MAZE (a raycast maze with something stalking you
+— it turns red when it gets close), VECTCUBE, HELIX, VORTEX and
+LISSAJOUS (the LED cube's wireframe cube, DNA helix, black-hole vortex
+and Lissajous loop, drawn as plasma balls so the edges merge into
+glowing tubes), WARP and MILKDROP (MilkDrop-style feedback warp and a
+full MilkDrop preset with a waveform ring), WAVEFORM (the classic
+MilkDrop waveform ring), MATRIX (3-D Matrix rain that tumbles in time
+with the music) and CONWAY (Conway's Game of Life, fed by the music).
+The six v14 modes and the six v16 modes are untouched. The engine
+still runs at over twice realtime in the heaviest mode.
+
+**The CALIB page — what the device actually sends.** One more D-pad
+right past HOOKS opens CALIB, a diagnostic page that shows every evdev
+event live on screen — key name + evdev code + PRESS/RELEASE, and axis
+name + raw value + min/max/centre — and logs them all (fsynced) to
+`rhinotiger-host.log`. A clears the list. This is how the START problem
+below gets diagnosed: if START emits something other than BTN_START,
+the log shows it here instead of a silent nothing.
+
+**The sticks are remapped.** The left stick is page-dependent now: on
+the ECHO page (GRID mode) it still moves the FX cursor, exactly as
+before; on the LINE_SEQ page it steps the line's STYLE (the pattern
+slot — AUTO / SPARSE / RIFF); on every other page it punches in FX —
+UP glitch stutter, DOWN reverse, LEFT sweep down, RIGHT sweep up
+(quick flick latches, hold is momentary, same as the ECHO grid). The
+right stick up/down drives the level of the selected knob (the one
+L2/R2 picks); right stick left/right does nothing for now. The left
+stick no longer drives knobs anywhere — that job moved to the right
+stick.
+
+**One global tempo, 50 to 250 BPM.** The v13 pin (136 everywhere) is
+gone: every world and every chapter now uses one global tempo, starting
+at 136, adjustable from 50 to 250 BPM. The control is the GROOVE
+page's TEMPO knob (K1 on GROOVE) — turn it and the whole set follows,
+engine, hooks and the VIS beat pulse together. AUTO PLAY chapter
+changes no longer reset it. The log shows
+`tempo: global 50..250 BPM, default 136 ...` at startup and
+`tempo: t=Ns bpm=...` every 5 seconds.
+
+**USB MIDI clock out — investigated, and the port is ready.** The port
+now sends MIDI clock (0xF8, 24 ppq, with 0xFA on start and 0xFC on
+stop) at the global tempo — but on stock KNULLI there is nowhere to
+send it to: the kernel has no USB MIDI gadget (no
+CONFIG_USB_CONFIGFS_F_MIDI, no g_midi) and no USB-MIDI host support
+(no CONFIG_SND_USB_AUDIO), so no /dev/snd/midi* exists. The port
+probes at startup and logs what it finds (look for `midi: probe:` in
+the log), and records the clock to `midi-clock.bin` in the port folder
+when there is no device — the file is the proof the clock ran. What it
+would take for real clock-out: a kernel rebuild with
+CONFIG_USB_CONFIGFS_F_MIDI=y plus a configfs gadget setup (a script,
+not the port), or a USB MIDI interface plus a snd-usb-audio module
+build.
+
+**START (PLAY) — still under diagnosis.** The v18 latch fix did not
+hold on the device: START still does not reliably stop/start the
+music. The CALIB page above is the diagnostic for it — run it, press
+START, and send the log (the `calib: key START ...` lines and any
+`unmapped EV_KEY` lines say exactly what the button emits). No change
+to START was made in v19 until those logs say what is actually wrong.
 
 ## What's new in v18 — please read
 
@@ -156,10 +226,10 @@ until you press A again. The beat makes the frame's border flash, in
 time with the music.
 
 **What stays on screen.** The world name (in its rainbow colours),
-**136 BPM**, AUTO PLAY on/off, the beat count, and the selected
-knob's name in red — and the left stick still adjusts the selected
-knob on this page, in either GRID or MACRO mode. L2/R2 still select
-the knob; R3 still jumps to ECHO.
+**the current tempo** (136 by default, 50–250), AUTO PLAY on/off, the
+beat count, and the selected knob's name in red — and the **right
+stick up/down** adjusts the selected knob on this page. L2/R2 still
+select the knob; R3 still jumps to ECHO.
 
 **The colours are the music's own.** The bars, planets and blobs use
 the world's own colours (the same six colours the firmware uses for
@@ -189,9 +259,9 @@ BPM, and AUTO PLAY stays at 136 too — it used to drift up towards 150
 as a set went on. The log proves it: look for `tempo: pinned 136 BPM
 (worlds 136 136 136 136 136 136 136 136)` near the top of
 `rhinotiger-host.log`, and `tempo: t=Ns bpm=136 ...` every 5 seconds
-after that. (The GROOVE page's own TEMPO knob still moves the tempo
-while AUTO PLAY is off — that's a manual override, not the set
-drifting. If you want that locked too, say so.)
+after that. (v19: the GROOVE page's TEMPO knob is now the global tempo
+control — 50..250 BPM, default 136 — and it drives the whole set.
+See 'What's new in v19'.)
 
 **AUTO PLAY is on by default.** The DJ mode that plays a set by
 itself — automatic effects, fills and part changes — now starts on its
@@ -472,8 +542,9 @@ playing underneath; the live layer is how you play *on top of it*.
   the keys become the FX grid. The panel shows `ECHO` in green when
   you're there; otherwise the grid is dimmed.
 - **Left stick** moves the **cursor** around the 4x4 grid (one cell per
-  push). The cell under the cursor is outlined in white, and its name is
-  shown under the grid (`07 FLANGE`).
+  push) — on the ECHO page in GRID mode. The cell under the cursor is
+  outlined in white, and its name is shown under the grid (`07 FLANGE`).
+  Off the ECHO page the left stick punches FX instead (see below).
 - **A** punches the cell under the cursor. **B / X / Y** punch cells
   2 / 3 / 4 directly (the REPEAT row: `1/4T`, `1/8`, `1/8T`).
 - **Quick click TOGGLES the effect: it latches on** (green border)
@@ -485,13 +556,20 @@ playing underneath; the live layer is how you play *on top of it*.
   `LOW HIGH FLANGE BAND`, **SPACE** `WASH DUB FREEZE REVERSE`,
   **MOTION** `TAPE RISER STAIRS GATE`.
 - **L3 (left stick click)** toggles the left stick between **GRID**
-  (cursor) and **MACRO** (K1/K2) mode. The right stick is always K3/K4.
+  (cursor) and **MACRO** (punch-ins) mode — on the ECHO page only. Off
+  the ECHO page the left stick always punches; the right stick up/down
+  is the selected knob.
 - **L2 / R2** select the knob: **R2 = next knob, L2 = previous knob**
   (K1 → K2 → K3 → K4 → K1). The selected knob's name is drawn in
-  **red** on the knob row, and the **left stick left/right** adjusts
-  it (in MACRO mode). Left stick up/down is still K2, right stick
-  still K3/K4. The octave buttons are gone — L2/R2 no longer change
-  the octave at all.
+  **red** on the knob row, and the **right stick up/down** adjusts it.
+  The left stick no longer drives knobs anywhere. The octave buttons
+  are gone — L2/R2 no longer change the octave at all.
+- **Left stick punch-ins (every page except ECHO/GRID and LINE_SEQ):**
+  **UP** glitch stutter (STAIRS), **DOWN** reverse (REVERSE),
+  **LEFT** sweep down (TAPE), **RIGHT** sweep up (RISER) — quick flick
+  latches, hold is momentary, same as the ECHO grid. **On LINE_SEQ**
+  the left stick steps the line's STYLE (AUTO / SPARSE / RIFF) instead
+  — left/down previous, right/up next.
 - **A / B / X / Y** are also the one-shot keys F3 / G3 / A3 / B3: off
   the ECHO page they throw one-shot events into the music; on it they
   are the FX punches above.
@@ -500,15 +578,15 @@ playing underneath; the live layer is how you play *on top of it*.
 |---|---|---|
 | START | PLAY | start / stop the sequencer. **Stopping the music also turns AUTO PLAY off**, so it stays stopped (press START again to play; AUTO PLAY stays off until you turn it back on from the AUTO page). |
 | SELECT | SAVE | break (drop) on most pages; **on the GLOBAL page: saves settings** |
-| A | white key under cursor | punch FX cell (click = latch, hold = momentary). **On the VIS page: cycles the visual mode** (SPECTRUM → SCOPE → PLASMA → VECTOR → PLANETS → ORGANIC → TUNNEL → STARFIELD → KALEIDOSCOPE → FIRE → RADIAL → WAVE → back) and plays no note. **On the HOOKS page: toggles ROTATE** (random hook each AUTO PLAY chapter) and plays no note. |
+| A | white key under cursor | punch FX cell (click = latch, hold = momentary). **On the VIS page: cycles the visual mode** (SPECTRUM → SCOPE → PLASMA → VECTOR → PLANETS → ORGANIC → TUNNEL → STARFIELD → KALEIDOSCOPE → FIRE → RADIAL → WAVE → GOOM → SYNTHWAVE → RADAR → INVADERS → MAZE → VECTCUBE → HELIX → VORTEX → LISSAJOUS → WARP → WAVEFORM → MILKDROP → MATRIX → CONWAY → back) and plays no note. **On the HOOKS page: toggles ROTATE** (random hook each AUTO PLAY chapter) and plays no note. **On the CALIB page: clears the event list.** |
 | B / X / Y | white keys G3 / A3 / B3 | punch FX cells 2 / 3 / 4 (same click/hold rule) |
 | L1 / R1 | ALGO encoder - / + | kit / type |
 | L2 / R2 | - | **select the knob**: R2 = next knob, L2 = previous knob (K1 → K2 → K3 → K4 → K1). The selected knob's name goes **red**; the left stick left/right adjusts it. Octave +/- is unmapped. |
-| D-pad left / right | SELECT encoder - / + | page — one more right past GLOBAL opens the **VIS page**; left from VIS goes back to GLOBAL |
+| D-pad left / right | SELECT encoder - / + | page — one more right past GLOBAL opens the **VIS page**, then **HOOKS**, then **CALIB**; left steps back the same way |
 | D-pad up / down | PRESET encoder - / + | **world** (COLD SIGNAL, RUBBER CIRCUS, ...). **On the HOOKS page: selects the hook** (the list scrolls, selected in red). |
-| Left stick | grid cursor / selected knob / K2 | GRID mode: move the FX cursor; MACRO mode: left/right adjusts the **selected knob** (red name), up/down is K2 |
-| Right stick | K3 / K4 macros | DARK / DRIFT |
-| L3 (left stick click) | - | toggle GRID / MACRO mode |
+| Left stick | grid cursor / STYLE / FX punches | **ECHO/GRID:** move the FX cursor. **LINE_SEQ:** step the line's STYLE (AUTO / SPARSE / RIFF). **Everywhere else:** punch FX — UP stutter, DOWN reverse, LEFT sweep down, RIGHT sweep up (click latches, hold is momentary) |
+| Right stick | selected knob level | **up/down** adjusts the level of the selected knob (the one L2/R2 picks). Left/right does nothing for now. |
+| L3 (left stick click) | - | toggle GRID / MACRO mode (ECHO page only — off ECHO the left stick always punches) |
 | R3 (right stick click) | FX | jump to the ECHO page (the FX grid) |
 | MENU | GLO | global page |
 | Volume + / - | MASTER | volume |
@@ -527,7 +605,7 @@ playing underneath; the live layer is how you play *on top of it*.
 4. Press **D-pad left/right** until the AUTO page shows — AUTO PLAY
    should read **ON** (it starts by itself now). Leave it on.
 5. Press **R2** — the knob name **DETAIL** should go red on the knob
-   row, and the left stick left/right now moves DETAIL instead of
+   row, and the right stick up/down now moves DETAIL instead of
    ENERGY. Press **R2** twice more — DARK, then DRIFT, each going red
    in turn. Press **L2** — back to DARK.
 6. Press **R3** — the LCD switches to the ECHO page and the right-hand
@@ -538,10 +616,13 @@ playing underneath; the live layer is how you play *on top of it*.
    Click A again — it unlatches. **Hold A down** — the effect is on
    only while held (amber border) and stops when you let go.
 9. Press **L3** — the header changes to `LIVE MACRO` and the left
-   stick now moves the selected knob / K2 instead of the cursor.
+   stick now punches FX instead of moving the cursor (UP stutter, DOWN
+   reverse, LEFT/RIGHT sweep — quick flick latches, hold is momentary).
+   The selected knob is now the right stick up/down. Press **L3** again
+   — back to `LIVE GRID`, and the left stick moves the cursor again.
 10. Press **START+SELECT** — it should quit back to the Ports menu.
 
-## Test steps — the VIS page (v14, thirteen modes since v17)
+## Test steps — the VIS page (v14, twenty-six modes since v19)
 
 11. Press **D-pad right** repeatedly until you have gone past GLOBAL
     — the visualisation page should take over the whole screen
@@ -549,11 +630,12 @@ playing underneath; the live layer is how you play *on top of it*.
     **D-pad left** — back to GLOBAL.
 12. On the VIS page, press **A** — the mode should change (SCOPE,
     then PLASMA, VECTOR, PLANETS, ORGANIC, TUNNEL, STARFIELD,
-    KALEIDOSCOPE, FIRE, RADIAL, WAVE, GOOM, back to SPECTRUM), each one
-    moving with the music, its name at the top. The beat should
-    flash the frame border in time.
+    KALEIDOSCOPE, FIRE, RADIAL, WAVE, GOOM, SYNTHWAVE, RADAR, INVADERS,
+    MAZE, VECTCUBE, HELIX, VORTEX, LISSAJOUS, WARP, WAVEFORM, MILKDROP,
+    MATRIX, CONWAY, back to SPECTRUM), each one moving with the music,
+    its name at the top. The beat should flash the frame border in time.
 13. On the VIS page, press **R2** — the red knob name should change
-    (K1 → K2 …), and the left stick left/right should still adjust
+    (K1 → K2 …), and the right stick up/down should still adjust
     it. Press **R3** — it should jump to the ECHO page, closing VIS.
 
 ## Test steps — the HOOKS page (v15, 24 hooks since v17)
@@ -570,22 +652,49 @@ playing underneath; the live layer is how you play *on top of it*.
     Press **D-pad right** twice from GLOBAL to get back, pick a
     hook, then press **R3** — the hook should stop when ECHO opens.
 
+## Test steps — v19 (CALIB, tempo, MIDI clock)
+
+15. From the HOOKS page, press **D-pad right** once more — the CALIB
+    page should open (`CALIB` at the top, `BUTTON / AXIS DIAGNOSTIC`).
+    Press **START** — a line with `START` and `PRESS` should appear
+    in the list, and `HELD: START` below it; release — `RELEASE`.
+    Move a stick — an axis line with the raw value and the 0..4095
+    range should appear. Press **A** — the list should clear.
+    Press **D-pad left** — back to HOOKS.
+16. Press **D-pad left/right** until the GROOVE page shows. The first
+    knob is TEMPO (136). Turn it down (K1) — the tempo should fall
+    towards 50; turn it up — towards 250. The VIS beat pulse and the
+    hooks should follow the new tempo. Set it back to 136.
+17. After quitting, `midi-clock.bin` should exist in the port folder
+    (raw MIDI clock bytes: 0xFA, then 0xF8 ticks, then 0xFC) and the
+    log should have `midi: probe:` lines saying what MIDI the device
+    has (expect: no MIDI device on stock KNULLI).
+
 ## What to report back
 
 - Does the screen show? (If not: does it stay on the Ports menu, go
   black, or show something else?)
 - Does it make sound, at full tempo? Through the speakers / headphones?
   Any stuttering or crackling?
-- Is the tempo 136 in every world (D-pad up/down), and does it stay
-  136 while AUTO PLAY runs?
+- Is the tempo 136 by default in every world (D-pad up/down), and
+  does it stay 136 while AUTO PLAY runs? Does the GROOVE page's TEMPO
+  knob move it from 50 to 250, and does the whole set follow?
 - Is AUTO PLAY on by itself on the AUTO page, with no button pressed?
 - Do L2/R2 cycle the knob (K1 → K2 → K3 → K4 → K1), with the selected
-  knob's name in red — and does the left stick left/right adjust it?
+  knob's name in red — and does the right stick up/down adjust it?
+  Does the left stick punch FX off the ECHO page (UP stutter, DOWN
+  reverse, LEFT/RIGHT sweep), and move the cursor on ECHO/GRID?
 - **VIS page:** does it open (D-pad right past GLOBAL) and close
-  (D-pad left)? Does **A** cycle through all thirteen modes, and does each
-  one move with the music? Does the beat flash the border in time?
+  (D-pad left)? Does **A** cycle through all twenty-six modes, and does
+  each one move with the music? Does the beat flash the border in time?
   The speed ratio (`drift:` lines) while a VIS mode is showing —
-  especially PLASMA, ORGANIC, FIRE, KALEIDOSCOPE and GOOM.
+  especially PLASMA, ORGANIC, FIRE, KALEIDOSCOPE, GOOM, VECTCUBE and
+  MATRIX.
+- **CALIB page:** does it open (D-pad right past HOOKS)? Does START
+  show up in the list when you press it — and what does the log say
+  (`calib: key START ...`, any `unmapped EV_KEY` lines)?
+- **MIDI clock:** is `midi-clock.bin` in the folder after a run, and
+  what do the `midi: probe:` lines in the log say?
 - Do the colours look right now (amber, not yellow-green)?
 - Do the buttons do what the table says? Which ones don't?
 - The speed ratio from the log (`drift:` lines — the `engine ...x

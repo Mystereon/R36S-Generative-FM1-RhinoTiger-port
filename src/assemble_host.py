@@ -72,6 +72,8 @@ chunks = [
     ("v15 WARP splash", part("part_splash.c")),
     ("v15 HOOKS page", part("part_hooks.c")),
     ("v18 idle screensaver", part("part_idle.c")),
+    ("v19 button calibration", part("part_calib.c")),
+    ("v19 MIDI clock out", part("part_midi.c")),
     ("v12 native render glue", part("part_glue.c")),
     ("v9 gain + slow-tape (851-991)", splice(851, 991)),
     ("v9 wav (1100-1130)", splice(1100, 1130)),
@@ -700,6 +702,287 @@ rep('''    int axis = -1;
 for needle in ["FX_NAME[", "live_fx_led_off", "mem + panel_off", "mem[live_", "audio_gain = 2.0", "+ 32); break",
                "panel_press_button(B_OCTM)", "panel_press_button(B_OCTP)"]:
     assert needle not in host, f"assemble: leftover v9-ism: {needle}"
+# --- v19 edits to the spliced v9 code ---
+# 13 new VIS modes (part_vis.c only — SYNTHWAVE..CONWAY, 26 modes
+# in all), the CALIB page (part_calib.c), the page-dependent stick
+# remap, the global tempo (patches/tempo-global.patch, not here),
+# and USB MIDI clock out (part_midi.c). The PLAY fix still waits
+# for the v18 device logs — nothing about PLAY changes here.
+rep("""/* v15: WARP splash + HOOKS page (part_splash.c / part_hooks.c, below). */
+static int hooks_active;
+static void render_hooks(void);
+static int warp_splash_on(void);
+static void render_warp_splash(void);""",
+"""/* v15: WARP splash + HOOKS page (part_splash.c / part_hooks.c, below). */
+static int hooks_active;
+static void render_hooks(void);
+static int warp_splash_on(void);
+static void render_warp_splash(void);
+/* v19: button calibration (part_calib.c, below) — the tentative
+ * `static int calib_active;` merges with the definition there,
+ * as vis_active/hooks_active do above. */
+static int calib_active;
+static void render_calib(void);
+static void calib_open(void);
+static void calib_close(void);""")
+rep("""    if (hooks_active) { render_hooks(); return; }""",
+"""    if (hooks_active) { render_hooks(); return; }
+    if (calib_active) { render_calib(); return; }   /* v19: CALIB owns the frame while it is on */""")
+rep("""    if (value == 2) return;
+    /* v18: idle screensaver — any input resets the 60 s timer; while""",
+"""    if (value == 2) return;
+    calib_note_key(code, press);   /* v19: CALIB records every key, even an idle-swallowed one */
+    /* v18: idle screensaver — any input resets the 60 s timer; while""")
+rep("""    case BTN_SOUTH: if (vis_active) { if (press) vis_mode_cycle(); break; } if (hooks_active) { if (press) hooks_rotate_toggle(); break; } if (press) live_press(0, live_cursor); else if (release) live_release(0); break; /* A -> cursor cell (on VIS: cycle the visual mode, on HOOKS: toggle ROTATE, no note) */""",
+"""    case BTN_SOUTH: if (calib_active) { if (press) calib_clear(); break; } if (vis_active) { if (press) vis_mode_cycle(); break; } if (hooks_active) { if (press) hooks_rotate_toggle(); break; } if (press) live_press(0, live_cursor); else if (release) live_release(0); break; /* A -> cursor cell (on CALIB: clear the event list, on VIS: cycle the visual mode, on HOOKS: toggle ROTATE, no note) */""")
+# v19: the stick remap — the left stick is page-dependent now
+# (ECHO GRID: the cursor; LINE_SEQ: the line's STYLE; everywhere
+# else: punch-ins UP/DOWN/LEFT/RIGHT = STAIRS/REVERSE/TAPE/RISER,
+# sources 4..7, quick flick latches, hold is momentary) and the
+# right stick Y drives the selected knob's level. The whole
+# function is replaced (the v14/v15/v18 reps above have already
+# run, so this matches their output exactly).
+rep("""static void ev_abs(int code, int value)
+{
+    /* v18: idle screensaver — a stick move is input too (and it exits
+     * idle, swallowed, like any other non-A input). */
+    if (idle_on_input(code, 1)) return;
+    int axis = -1;
+    switch (code) {
+    case ABS_X: axis = 0; break;
+    case ABS_Y: axis = 1; break;
+    case ABS_RX: axis = 2; break;
+    case ABS_RY: axis = 3; break;
+    case ABS_Z: axis = 2; break;    /* v18: some ADC layouts use Z/RZ for the right stick */
+    case ABS_RZ: axis = 3; break;
+    default:
+        if (code >= 0 && code <= ABS_MAX && !ev_bit(seen_unmapped_abs, code)) {
+            seen_unmapped_abs[code / 64] |= 1UL << (code % 64);
+            logmsg("input: unmapped EV_ABS code 0x%x value %d (%s)\\n",
+                   code, value, ev_names[ev_cur_dev]);
+        }
+        return;
+    }
+    /* v18: normalise the axis to -1..1 around its centre, using the
+     * EVIOCGABS range read at open time (per device, via ev_cur_dev).
+     * The old code assumed a signed -32768..32767 range and waited
+     * for ±20000 — a 61% deadzone — so the R36S's ADC sticks
+     * (0..4095, centre ~2047, never negative, never above 4095)
+     * never crossed it and looked dead. The deadzone is now ~0.3 of
+     * full deflection (30%), or the hardware flat if that is larger.
+     * Without a range (a device that never reported one) the handler
+     * falls back to -32768..32767, the old assumption. */
+    int state = 0;
+    {
+        int dev = ev_cur_dev;
+        int mn = -32768, mx = 32767, fl = 0;
+        if (dev >= 0 && dev < MAX_EVDEV && ev_abs_have[dev][axis]) {
+            mn = ev_abs_min[dev][axis];
+            mx = ev_abs_max[dev][axis];
+            fl = ev_abs_flat[dev][axis];
+        }
+        float centre = (float)(mn + mx) * 0.5f;
+        float half = (float)(mx - mn) * 0.5f;
+        float dz = 0.3f;
+        if (half > 0.0f && fl > 0) {
+            float fdz = (float)fl / half;
+            if (fdz > dz) dz = fdz;
+        }
+        float norm = half > 0.0f ? ((float)value - centre) / half : 0.0f;
+        state = norm > dz ? 1 : norm < -dz ? 2 : 0;
+    }
+    /* left stick in GRID mode navigates the FX grid cursor; everywhere
+     * else (MACRO mode, right stick) the sticks drive the K1..K4 macros */
+    if (axis < 2 && live_mode == LIVE_GRID && !vis_active && !hooks_active) {   /* v15: on VIS/HOOKS the left stick drives the selected knob */
+        if (state != 0 && stick_state[axis] == 0) {
+            live_cursor_move(axis == 0 ? (state == 1 ? +1 : -1) : 0,
+                             axis == 1 ? (state == 1 ? +1 : -1) : 0);
+            stick_state[axis] = state;
+        } else if (state == 0) {
+            stick_state[axis] = 0;
+        }
+        return;
+    }
+    if (state != 0 && stick_state[axis] == 0) {
+        /* v13: left stick X (axis 0) in MACRO mode drives the SELECTED
+         * knob (L2/R2 choose it); the other axes keep their fixed knobs
+         * (left Y = K2, right X/Y = K3/K4). If the selected knob is
+         * K2/K3/K4, both paths drive the same knob — same direction,
+         * no conflict. (In GRID mode the left stick still moves the
+         * cursor; this branch is MACRO mode / right stick only.) */
+        panel_enc(axis == 0 ? E_K1 + knob_sel : stick_role[axis], state == 1 ? +1 : -1);
+        stick_state[axis] = state;
+    } else if (state == 0) {
+        stick_state[axis] = 0;
+    }
+}""",
+"""static void ev_abs(int code, int value)
+{
+    /* v18: idle screensaver — a stick move is input too (and it exits
+     * idle, swallowed, like any other non-A input). */
+    if (idle_on_input(code, 1)) return;
+    int axis = -1;
+    switch (code) {
+    case ABS_X: axis = 0; break;
+    case ABS_Y: axis = 1; break;
+    case ABS_RX: axis = 2; break;
+    case ABS_RY: axis = 3; break;
+    case ABS_Z: axis = 2; break;    /* v18: some ADC layouts use Z/RZ for the right stick */
+    case ABS_RZ: axis = 3; break;
+    default:
+        if (code >= 0 && code <= ABS_MAX && !ev_bit(seen_unmapped_abs, code)) {
+            seen_unmapped_abs[code / 64] |= 1UL << (code % 64);
+            logmsg("input: unmapped EV_ABS code 0x%x value %d (%s)\\n",
+                   code, value, ev_names[ev_cur_dev]);
+        }
+        return;
+    }
+    /* v18: normalise the axis to -1..1 around its centre, using the
+     * EVIOCGABS range read at open time (per device, via ev_cur_dev).
+     * The old code assumed a signed -32768..32767 range and waited
+     * for ±20000 — a 61% deadzone — so the R36S's ADC sticks
+     * (0..4095, centre ~2047, never negative, never above 4095)
+     * never crossed it and looked dead. The deadzone is now ~0.3 of
+     * full deflection (30%), or the hardware flat if that is larger.
+     * Without a range (a device that never reported one) the handler
+     * falls back to -32768..32767, the old assumption. */
+    int state = 0;
+    {
+        int dev = ev_cur_dev;
+        int mn = -32768, mx = 32767, fl = 0;
+        if (dev >= 0 && dev < MAX_EVDEV && ev_abs_have[dev][axis]) {
+            mn = ev_abs_min[dev][axis];
+            mx = ev_abs_max[dev][axis];
+            fl = ev_abs_flat[dev][axis];
+        }
+        float centre = (float)(mn + mx) * 0.5f;
+        float half = (float)(mx - mn) * 0.5f;
+        float dz = 0.3f;
+        if (half > 0.0f && fl > 0) {
+            float fdz = (float)fl / half;
+            if (fdz > dz) dz = fdz;
+        }
+        float norm = half > 0.0f ? ((float)value - centre) / half : 0.0f;
+        state = norm > dz ? 1 : norm < -dz ? 2 : 0;
+    }
+    /* v19: CALIB records every axis event (state changes only — the
+     * live readout is updated on every call). The range is the one
+     * read at open time, so the CALIB page shows what the device
+     * actually reports. */
+    calib_note_abs(code, value, state,
+                   ev_abs_min[ev_cur_dev][axis], ev_abs_max[ev_cur_dev][axis],
+                   ev_abs_flat[ev_cur_dev][axis], ev_abs_have[ev_cur_dev][axis]);
+    /* v19: the left stick is page-dependent now (the 19:47 refinement
+     * of the 19:44 remap):
+     *  - ECHO in GRID mode: the grid cursor, exactly as in v18 (A
+     *    still punches the selected cell). In MACRO mode on ECHO the
+     *    stick punches instead — the cursor is a GRID-mode thing,
+     *    and the old MACRO knob role is gone entirely.
+     *  - LINE_SEQ: the line's STYLE — the pattern slot (the ALGO
+     *    encoder: AUTO / SPARSE / RIFF). There is no numbered
+     *    pattern bank in the firmware; STYLE is the pattern control
+     *    on this page (app.c: the ALGO encoder on LINE_SEQ steps the
+     *    style). Left/down = previous, right/up = next.
+     *  - every other page: punch-ins — UP glitch stutter (STAIRS),
+     *    DOWN reverse (REVERSE), LEFT sweep down (TAPE), RIGHT sweep
+     *    up (RISER); quick flick latches, hold is momentary (the
+     *    ECHO-grid latch rule, sources 4..7 — the face buttons keep
+     *    0..3). On the host pages (VIS/HOOKS/CALIB) the stick also
+     *    punches: the knob is driven by the right stick Y there now.
+     * The right stick Y drives the level of the selected knob (the
+     * one L2/R2 picks); right stick X is unused for now. */
+    if (axis < 2) {
+        /* A direction change without centring (1 -> 2 or 2 -> 1)
+         * counts as a release followed by a new push — a flick
+         * across the stick must not be swallowed. And a punch the
+         * stick was holding ends whenever the stick moves (released,
+         * changed direction, or the page changed under it) — so a
+         * punch started on one page can never stick when the stick
+         * is re-used as the cursor or the STYLE control. */
+        if (state != stick_state[axis] && stick_punch_src[axis] >= 0) {
+            live_release(stick_punch_src[axis]);
+            stick_punch_src[axis] = -1;
+        }
+        if (live_grid_active() && live_mode == LIVE_GRID && !vis_active && !hooks_active && !calib_active) {
+            if (state != 0 && state != stick_state[axis]) {
+                live_cursor_move(axis == 0 ? (state == 1 ? +1 : -1) : 0,
+                                 axis == 1 ? (state == 1 ? +1 : -1) : 0);
+                stick_state[axis] = state;
+            } else if (state == 0) {
+                stick_state[axis] = 0;
+            }
+            return;
+        }
+        if (r36s_page_is_line_seq() && !vis_active && !hooks_active && !calib_active) {
+            if (state != 0 && state != stick_state[axis]) {
+                panel_enc(E_ALGO, state == 1 ? +1 : -1);   /* STYLE -/+ (left/down prev, right/up next) */
+                stick_state[axis] = state;
+            } else if (state == 0) {
+                stick_state[axis] = 0;
+            }
+            return;
+        }
+        {
+            int src = -1, cell = -1;
+            if (axis == 0) { src = state == 1 ? 7 : 6; cell = state == 1 ? 13 : 12; }   /* RIGHT RISER, LEFT TAPE */
+            else { src = state == 1 ? 5 : 4; cell = state == 1 ? 11 : 14; }              /* DOWN REVERSE, UP STAIRS */
+            if (state != 0 && state != stick_state[axis]) {
+                live_press(src, cell);
+                stick_punch_src[axis] = src;
+                stick_state[axis] = state;
+            } else if (state == 0) {
+                stick_state[axis] = 0;
+            }
+        }
+        return;
+    }
+    if (axis == 3) {   /* right stick Y: the selected knob's level */
+        if (state != 0 && state != stick_state[axis]) {
+            panel_enc(E_K1 + knob_sel, state == 1 ? +1 : -1);
+            stick_state[axis] = state;
+        } else if (state == 0) {
+            stick_state[axis] = 0;
+        }
+    }
+    /* axis 2 (right stick X): tracked for the CALIB readout, no action. */
+}
+""")
+rep("""static uint32_t stick_state[4];      /* 0 centre, 1 +, 2 - (per stick axis) */
+static int stick_role[4] = { E_K1, E_K2, E_K3, E_K4 };""",
+"""static uint32_t stick_state[4];      /* 0 centre, 1 +, 2 - (per stick axis) */
+static int stick_punch_src[2] = { -1, -1 };   /* v19: which punch source the left stick holds (axis 0/1), -1 none */""")
+rep("""static uint8_t live_src_active[4];       /* face button (A/B/X/Y) holding a cell */
+static uint8_t live_src_cell[4];
+static uint32_t live_src_ms[4];""",
+"""static uint8_t live_src_active[8];       /* the source holding a cell: 0..3 face buttons (A/B/X/Y), 4..7 stick punches (UP/DOWN/LEFT/RIGHT) */
+static uint8_t live_src_cell[8];
+static uint32_t live_src_ms[8];""")
+rep("""static int live_held(int id)
+{
+    for (int s = 0; s < 4; s++)
+        if (live_src_active[s] && live_src_cell[s] == id) return 1;
+    return 0;
+}""",
+"""static int live_held(int id)
+{
+    for (int s = 0; s < 8; s++)
+        if (live_src_active[s] && live_src_cell[s] == id) return 1;
+    return 0;
+}""")
+rep("""    ftext(486, hy, 2, C_DIMT, live_mode == LIVE_GRID ? "L-STICK MOVE" : "L-STICK K1 K2");
+    ftext(486, hy += 12, 2, C_DIMT, live_mode == LIVE_GRID ? "L3 MACRO" : "L3 GRID");""",
+"""    ftext(486, hy, 2, C_DIMT, live_grid_active() ? (live_mode == LIVE_GRID ? "L-STICK GRID" : "L-STICK PUNCH") : r36s_page_is_line_seq() ? "L-STICK STYLE" : "L-STICK PUNCH");   /* v19: the left stick is page-dependent */
+    ftext(486, hy += 12, 2, C_DIMT, "R-STICK KNOB");   /* v19: right stick Y drives the selected knob */
+    ftext(486, hy += 12, 2, C_DIMT, live_mode == LIVE_GRID ? "L3 MACRO" : "L3 GRID");""")
+rep("""15 hook (select hook by index), 16 rotate (set/toggle ROTATE: a 0/1/2 = off/on/toggle) */""",
+"""15 hook (select hook by index), 16 rotate (set/toggle ROTATE: a 0/1/2 = off/on/toggle), 17 calib (open the CALIB page) */""")
+rep("""        if (!done && !strncmp(act, "rotate:", 7)) {   /* v18: rotate:on/off/toggle */""",
+"""        if (!done && !strcmp(act, "calib")) { script_add(ms, 17, 0, 0); done = 1; }   /* v19: open the CALIB page */
+        if (!done && !strncmp(act, "rotate:", 7)) {   /* v18: rotate:on/off/toggle */""")
+rep("""        case 16: if (script_evs[i].a == 2) hooks_rotate_toggle(); else hooks_rotate_set(script_evs[i].a); break;   /* v18: script "rotate:on/off/toggle" */""",
+"""        case 16: if (script_evs[i].a == 2) hooks_rotate_toggle(); else hooks_rotate_set(script_evs[i].a); break;   /* v18: script "rotate:on/off/toggle" */
+        case 17: calib_open(); break;   /* v19: script "calib" */""")
+
 OUT.write_text(host)
 print(f"wrote {OUT} ({OUT.stat().st_size} bytes)")
 for name, text in chunks:
@@ -707,3 +990,4 @@ for name, text in chunks:
 print()
 print("host.c is reproducible: hand edits live in assemble_host.py,")
 print("never edit host.c directly — edit a part file and re-run this.")
+

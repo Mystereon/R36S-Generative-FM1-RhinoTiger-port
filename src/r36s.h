@@ -22,6 +22,10 @@ void lcd_sync(void);
  * app's own statics — same translation unit, the app itself untouched):
  * is the app on the ECHO page, i.e. is the FX grid live? */
 int r36s_page_is_echo(void);
+/* v19: LINE_SEQ (the left stick drives the line's STYLE there) and
+ * the transport state (the MIDI clock's start/stop). */
+int r36s_page_is_line_seq(void);
+int r36s_playing(void);
 /* v13: AUTO PLAY on by default (r36s_autoplay_start is the firmware's
  * own au_start, the K1-up turn on the AUTO page) and the knob-select
  * red label (the firmware's own knob name for the current page, and

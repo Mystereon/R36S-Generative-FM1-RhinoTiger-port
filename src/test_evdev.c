@@ -22,6 +22,8 @@ uint16_t r36s_lcd[240 * 240];
 uint32_t r36s_lcd_writes;
 static int stub_echo = 0;
 int r36s_page_is_echo(void) { return stub_echo; }
+static int stub_line_seq = 0;   /* v19: the stick remap reads the LINE_SEQ page */
+int r36s_page_is_line_seq(void) { return stub_line_seq; }
 void lcd_fill(int x, int y, int w, int h, uint16_t c) { (void)x; (void)y; (void)w; (void)h; (void)c; }
 void lcd_blit(int x, int y, int w, int h, const uint16_t *px) { (void)x; (void)y; (void)w; (void)h; (void)px; }
 void lcd_sync(void) {}
@@ -38,6 +40,7 @@ void app_render(int32_t *lr, uint32_t n, uint32_t master_q12)
 }
 static int stub_playing = 1;   /* v18: the PLAY test sets the transport state */
 int ps_playing(void) { return stub_playing; }
+int r36s_playing(void) { return stub_playing; }   /* v19: the MIDI clock reads the transport through this */
 int ps_world_now(void) { return 2; }
 const char *ps_world_name(int w) { (void)w; return "COLD SIGNAL"; }
 const char *ps_fx_name(int id)
@@ -572,41 +575,93 @@ int main(void)
     CHECK(knob_sel == 0, "L2 press selects previous knob");
     CHECK((buttons_held & (1u << B_OCTM)) == 0, "L2 no longer presses OCT-");
     ev_key(BTN_TL2, 0);
-    /* left stick X in MACRO mode drives the selected knob; other axes
-     * keep their fixed knobs; in GRID mode the stick moves the cursor */
+    /* --- v19: the stick remap (page-dependent left stick, right
+     * stick Y drives the selected knob). The old roles are gone: the
+     * left stick no longer drives knobs, and the right stick X does
+     * nothing. On MAIN (neither ECHO nor LINE_SEQ) the left stick
+     * punches: UP glitch stutter (STAIRS), DOWN reverse (REVERSE),
+     * LEFT sweep down (TAPE), RIGHT sweep up (RISER) — sources 4..7,
+     * quick flick latches, hold is momentary. --- */
+    idle_active = 0;
+    vis_active = 0; hooks_active = 0; calib_active = 0;
+    stub_echo = 0; stub_line_seq = 0;   /* on MAIN */
     live_mode = LIVE_MACRO;
     memset(enc_acc, 0, sizeof enc_acc);
     memset(stick_state, 0, sizeof stick_state);
+    memset(live_latched, 0, sizeof live_latched);
+    memset(live_key_down, 0, sizeof live_key_down);
     knob_sel = 1;                       /* K2 */
-    ev_abs(ABS_X, 25000);
-    CHECK(enc_acc[E_K2] == 1, "left stick X in MACRO drives selected K2");
-    CHECK(enc_acc[E_K1] == 0, "left stick X no longer fixed to K1");
-    ev_abs(ABS_X, 0);
-    ev_abs(ABS_Y, 25000);
-    CHECK(enc_acc[E_K2] == 2, "left stick Y stays K2 (same knob, same direction)");
-    ev_abs(ABS_Y, 0);
-    knob_sel = 3;                       /* K4 */
-    ev_abs(ABS_X, 25000);
-    CHECK(enc_acc[E_K4] == 1, "left stick X drives selected K4");
-    ev_abs(ABS_X, 0);
-    ev_abs(ABS_RX, -25000);
-    CHECK(enc_acc[E_K3] == -1, "right stick X stays K3");
-    ev_abs(ABS_RX, 0);
-    ev_abs(ABS_RY, 25000);
-    CHECK(enc_acc[E_K4] == 2, "right stick Y stays K4");
-    ev_abs(ABS_RY, 0);
-    live_mode = LIVE_GRID;
-    live_cursor = 0;
+    now_ms = 1000; ev_abs(ABS_Y, -25000);
+    CHECK(live_key_down[14] && live_src_active[4], "v19 sticks: left stick UP punches STAIRS (cell 14, src 4)");
+    now_ms = 1100; ev_abs(ABS_Y, 0);
+    CHECK(live_latched[14] == 1, "v19 sticks: quick UP flick latches STAIRS");
+    now_ms = 1200; ev_abs(ABS_Y, 25000);
+    CHECK(live_key_down[11] && live_src_active[5], "v19 sticks: left stick DOWN punches REVERSE (cell 11, src 5)");
+    now_ms = 1300; ev_abs(ABS_Y, 0);
+    CHECK(live_latched[11] == 1, "v19 sticks: quick DOWN flick latches REVERSE");
+    now_ms = 1400; ev_abs(ABS_X, -25000);
+    CHECK(live_key_down[12] && live_src_active[6], "v19 sticks: left stick LEFT punches TAPE (cell 12, src 6)");
+    now_ms = 1500; ev_abs(ABS_X, 0);
+    CHECK(live_latched[12] == 1, "v19 sticks: quick LEFT flick latches TAPE");
+    now_ms = 1600; ev_abs(ABS_X, 25000);
+    CHECK(live_key_down[13] && live_src_active[7], "v19 sticks: left stick RIGHT punches RISER (cell 13, src 7)");
+    now_ms = 1700; ev_abs(ABS_X, 0);
+    CHECK(live_latched[13] == 1, "v19 sticks: quick RIGHT flick latches RISER");
+    /* a 600 ms hold is momentary (ends off), like the face buttons. */
+    now_ms = 2000; ev_abs(ABS_Y, -25000);
+    now_ms = 2600; ev_abs(ABS_Y, 0);
+    CHECK(live_latched[14] == 0, "v19 sticks: 600 ms UP hold is momentary, STAIRS ends off");
+    /* the left stick drives no knob any more, on any page. */
+    CHECK(enc_acc[E_K1] == 0 && enc_acc[E_K2] == 0, "v19 sticks: left stick punches drive no knob");
+    /* right stick Y drives the selected knob; right stick X is unused. */
     memset(enc_acc, 0, sizeof enc_acc);
+    memset(stick_state, 0, sizeof stick_state);
+    now_ms = 3000; ev_abs(ABS_RY, 25000);
+    CHECK(enc_acc[E_K1 + knob_sel] == 1, "v19 sticks: right stick Y drives the selected knob (K2)");
+    now_ms = 3100; ev_abs(ABS_RY, 0);
+    now_ms = 3200; ev_abs(ABS_RY, -25000);
+    CHECK(enc_acc[E_K1 + knob_sel] == 0, "v19 sticks: right stick Y the other way drives the knob back");
+    now_ms = 3300; ev_abs(ABS_RY, 0);
+    memset(enc_acc, 0, sizeof enc_acc);
+    ev_abs(ABS_RX, 25000);
+    CHECK(enc_acc[E_K3] == 0 && enc_acc[E_K4] == 0, "v19 sticks: right stick X does nothing");
+    ev_abs(ABS_RX, 0);
+    /* ECHO in GRID mode: the left stick is still the grid cursor (the
+     * 19:47 refinement keeps the cursor's home on the ECHO page). */
+    stub_echo = 1; live_mode = LIVE_GRID; live_cursor = 0;
+    memset(enc_acc, 0, sizeof enc_acc);
+    memset(stick_state, 0, sizeof stick_state);
+    memset(live_latched, 0, sizeof live_latched);
     ev_abs(ABS_X, 25000);
-    CHECK(live_cursor == 1 && enc_acc[E_K1] == 0 && enc_acc[E_K2] == 0,
-          "left stick X in GRID mode moves the cursor, drives no knob");
+    CHECK(live_cursor == 1 && enc_acc[E_K1] == 0 && enc_acc[E_K2] == 0 && live_src_active[7] == 0,
+          "v19 sticks: left stick X on ECHO/GRID moves the cursor, punches nothing");
     ev_abs(ABS_X, 0);
-    /* --- v18: sticks — the R36S ADC range (0..4095), the signed range,
-     * the new deadzone, and ABS_Z/ABS_RZ. The old handler waited for
-     * ±20000 on a signed range, so a 0..4095 stick never crossed it
-     * and looked dead. The test calls ev_abs directly, so ev_cur_dev
-     * is 0 — the fake ranges below are device 0's. --- */
+    /* ECHO in MACRO mode: the stick punches (the cursor is a GRID-mode
+     * thing, and the old MACRO knob role is gone). */
+    live_mode = LIVE_MACRO;
+    memset(stick_state, 0, sizeof stick_state);
+    now_ms = 4000; ev_abs(ABS_X, 25000);
+    CHECK(live_key_down[13] && live_cursor == 1, "v19 sticks: left stick X on ECHO/MACRO punches RISER, cursor stays");
+    now_ms = 4100; ev_abs(ABS_X, 0);
+    CHECK(live_latched[13] == 1, "v19 sticks: ECHO/MACRO RISER flick latches");
+    /* LINE_SEQ: the left stick steps the line's STYLE (the pattern
+     * slot) through the ALGO encoder. */
+    stub_echo = 0; stub_line_seq = 1;
+    memset(enc_acc, 0, sizeof enc_acc);
+    memset(stick_state, 0, sizeof stick_state);
+    ev_abs(ABS_X, 25000);
+    CHECK(enc_acc[E_ALGO] == 1 && live_src_active[7] == 0, "v19 sticks: left stick RIGHT on LINE_SEQ steps STYLE +1, punches nothing");
+    ev_abs(ABS_X, 0);
+    ev_abs(ABS_Y, -25000);
+    CHECK(enc_acc[E_ALGO] == 0, "v19 sticks: left stick UP on LINE_SEQ steps STYLE -1");
+    ev_abs(ABS_Y, 0);
+    stub_line_seq = 0;
+    /* --- v18 ADC range / deadzone, re-asserted under the v19 remap:
+     * the normalisation is unchanged (the old ±20000 threshold never
+     * saw a 0..4095 stick), only the ACTION changed — the left stick
+     * punches now, the right stick Y drives the selected knob. Each
+     * flick is a 600 ms hold so it ends momentary (latch off) and the
+     * sub-tests stay independent. --- */
     {
         /* a fake ADC range on device 0: 0..4095, centre ~2047, flat 0. */
         for (int a = 0; a < 4; a++) {
@@ -618,43 +673,54 @@ int main(void)
         live_mode = LIVE_MACRO;
         memset(enc_acc, 0, sizeof enc_acc);
         memset(stick_state, 0, sizeof stick_state);
+        memset(live_latched, 0, sizeof live_latched);
+        memset(live_key_down, 0, sizeof live_key_down);
         knob_sel = 1;   /* K2 */
-        ev_abs(ABS_X, 2047);
-        CHECK(enc_acc[E_K2] == 0, "v18 sticks: ADC centre (2047) is rest");
+        now_ms = 5000; ev_abs(ABS_X, 2047);
+        CHECK(!live_key_down[13] && !live_key_down[12], "v19 sticks: ADC centre (2047) is rest");
         /* full deflection on an ADC stick acts — the old ±20000
          * threshold never saw it (4095 < 20000). */
-        ev_abs(ABS_X, 4095);
-        CHECK(enc_acc[E_K2] == 1, "v18 sticks: ADC full deflection (4095) drives the knob");
-        ev_abs(ABS_X, 2047);
-        ev_abs(ABS_X, 0);
-        CHECK(enc_acc[E_K2] == 0, "v18 sticks: ADC full deflection the other way (0) drives the knob back");
-        ev_abs(ABS_X, 2047);
+        now_ms = 5100; ev_abs(ABS_X, 4095);
+        CHECK(live_key_down[13] && live_src_active[7], "v19 sticks: ADC full deflection (4095) punches RISER");
+        now_ms = 5700; ev_abs(ABS_X, 2047);
+        CHECK(live_latched[13] == 0, "v19 sticks: 600 ms RISER hold is momentary");
+        now_ms = 5800; ev_abs(ABS_X, 0);
+        CHECK(live_key_down[12] && live_src_active[6], "v19 sticks: ADC full deflection the other way (0) punches TAPE");
+        now_ms = 6400; ev_abs(ABS_X, 2047);
+        CHECK(live_latched[12] == 0, "v19 sticks: 600 ms TAPE hold is momentary");
         /* deadzone ~0.3: 2600 is 27% deflection (no movement), 2700
          * is 32% (movement). */
-        ev_abs(ABS_X, 2600);
-        CHECK(enc_acc[E_K2] == 0, "v18 sticks: ADC 2600 (27%%) is inside the deadzone");
-        ev_abs(ABS_X, 2700);
-        CHECK(enc_acc[E_K2] == 1, "v18 sticks: ADC 2700 (32%%) is past the deadzone");
-        ev_abs(ABS_X, 2047);
-        /* ABS_Z / ABS_RZ drive the right stick (K3/K4). */
+        now_ms = 6500; ev_abs(ABS_X, 2600);
+        CHECK(!live_key_down[13] && !live_key_down[12], "v19 sticks: ADC 2600 (27%) is inside the deadzone");
+        now_ms = 6600; ev_abs(ABS_X, 2700);
+        CHECK(live_key_down[13], "v19 sticks: ADC 2700 (32%) is past the deadzone");
+        now_ms = 7200; ev_abs(ABS_X, 2047);
+        /* ABS_Z is the right stick X now: no knob, no punch. ABS_RZ
+         * is the right stick Y: the selected knob (K2 here, not the
+         * old fixed K4). */
         memset(enc_acc, 0, sizeof enc_acc);
         memset(stick_state, 0, sizeof stick_state);
         ev_abs(ABS_Z, 3000);
-        CHECK(enc_acc[E_K3] == 1, "v18 sticks: ABS_Z drives K3 (right stick X)");
+        CHECK(enc_acc[E_K3] == 0 && enc_acc[E_K2] == 0, "v19 sticks: ABS_Z (right stick X) drives nothing");
         ev_abs(ABS_Z, 2047);
         ev_abs(ABS_RZ, 3000);
-        CHECK(enc_acc[E_K4] == 1, "v18 sticks: ABS_RZ drives K4 (right stick Y)");
+        CHECK(enc_acc[E_K2] == 1, "v19 sticks: ABS_RZ drives the selected knob (K2)");
+        ev_abs(ABS_RZ, 2047);
+        ev_abs(ABS_RZ, 1000);
+        CHECK(enc_acc[E_K2] == 0, "v19 sticks: ABS_RZ the other way drives the knob back");
         ev_abs(ABS_RZ, 2047);
         /* the hardware flat widens the deadzone when it is larger
          * than 0.3: flat 1000 on a 0..4095 axis is a 49% deadzone. */
         for (int a = 0; a < 4; a++) ev_abs_flat[0][a] = 1000;
         memset(enc_acc, 0, sizeof enc_acc);
         memset(stick_state, 0, sizeof stick_state);
-        ev_abs(ABS_X, 3000);   /* 46% deflection, inside the 49% flat */
-        CHECK(enc_acc[E_K2] == 0, "v18 sticks: flat 1000 holds 3000 (46%%) inside the deadzone");
-        ev_abs(ABS_X, 3100);   /* 51% deflection, past the 49% flat */
-        CHECK(enc_acc[E_K2] == 1, "v18 sticks: flat 1000 lets 3100 (51%%) through");
-        ev_abs(ABS_X, 2047);
+        memset(live_latched, 0, sizeof live_latched);
+        memset(live_key_down, 0, sizeof live_key_down);
+        now_ms = 8000; ev_abs(ABS_X, 3000);   /* 46% deflection, inside the 49% flat */
+        CHECK(!live_key_down[13], "v19 sticks: flat 1000 holds 3000 (46%) inside the deadzone");
+        now_ms = 8100; ev_abs(ABS_X, 3100);   /* 51% deflection, past the 49% flat */
+        CHECK(live_key_down[13], "v19 sticks: flat 1000 lets 3100 (51%) through");
+        now_ms = 8700; ev_abs(ABS_X, 2047);
         for (int a = 0; a < 4; a++) ev_abs_flat[0][a] = 0;
         /* the signed range still works, with the new 30% deadzone:
          * 12000 (37%) acts where the old ±20000 did not, 9000 (27%)
@@ -665,16 +731,19 @@ int main(void)
         }
         memset(enc_acc, 0, sizeof enc_acc);
         memset(stick_state, 0, sizeof stick_state);
-        ev_abs(ABS_X, 12000);
-        CHECK(enc_acc[E_K2] == 1, "v18 sticks: signed 12000 (37%%) drives the knob (old threshold needed 20000)");
-        ev_abs(ABS_X, 0);
-        ev_abs(ABS_X, 9000);
-        CHECK(enc_acc[E_K2] == 1, "v18 sticks: signed 9000 (27%%) is inside the deadzone");
-        ev_abs(ABS_X, -12000);
-        CHECK(enc_acc[E_K2] == 0, "v18 sticks: signed -12000 drives the knob back");
-        ev_abs(ABS_X, 0);
-        /* no range at all: the old signed assumption (the existing
-         * tests above already cover it — ±25000 acts, 0 rests). */
+        memset(live_latched, 0, sizeof live_latched);
+        memset(live_key_down, 0, sizeof live_key_down);
+        now_ms = 9000; ev_abs(ABS_X, 12000);
+        CHECK(live_key_down[13], "v19 sticks: signed 12000 (37%) punches RISER (old threshold needed 20000)");
+        now_ms = 9600; ev_abs(ABS_X, 0);
+        CHECK(!live_key_down[13] && !live_key_down[12], "v19 sticks: signed 0 is rest after the release");
+        now_ms = 9700; ev_abs(ABS_X, 9000);
+        CHECK(!live_key_down[13], "v19 sticks: signed 9000 (27%) is inside the deadzone");
+        now_ms = 9800; ev_abs(ABS_X, -12000);
+        CHECK(live_key_down[12], "v19 sticks: signed -12000 punches TAPE");
+        now_ms = 10400; ev_abs(ABS_X, 0);
+        /* no range at all: the old signed assumption (the v19 remap
+         * tests above already cover it — ±25000 punches, 0 rests). */
         for (int a = 0; a < 4; a++) ev_abs_have[0][a] = 0;
     }
     /* script l2/r2 */
@@ -823,16 +892,20 @@ int main(void)
         CHECK(hn == 2 && hdr[0] == 'P' && hdr[1] == '6', "VIS: script ppm wrote out-1.ppm (P6)");
         remove("out-1.ppm");
     }
-    /* on VIS the left stick drives the selected knob whatever the
-     * mode is (in GRID mode it would otherwise move the cursor) */
+    /* v19: on VIS the left stick punches (in GRID mode it would
+     * otherwise move the cursor); the knob is the right stick Y now. */
     vis_active = 1;
     live_mode = LIVE_GRID;
     live_cursor = 0;
     knob_sel = 1;                       /* K2 */
+    stub_echo = 0;
     memset(enc_acc, 0, sizeof enc_acc);
     memset(stick_state, 0, sizeof stick_state);
+    memset(live_latched, 0, sizeof live_latched);
+    memset(live_key_down, 0, sizeof live_key_down);
     ev_abs(ABS_X, 25000);
-    CHECK(enc_acc[E_K2] == 1 && live_cursor == 0, "VIS: left stick X in GRID mode drives selected K2, cursor unmoved");
+    CHECK(live_key_down[13] && live_src_active[7] && live_cursor == 0 && enc_acc[E_K2] == 0,
+          "VIS: left stick X on VIS punches RISER, cursor unmoved, knob untouched");
     ev_abs(ABS_X, 0);
     vis_active = 0;
     /* render: feed a sine, draw VIS, and check the frame actually
@@ -944,7 +1017,33 @@ int main(void)
     vis_mode_cycle();
     CHECK(vis_mode == 12 && strcmp(vis_mode_name(), "GOOM") == 0, "modes: cycle 11->12 GOOM");
     vis_mode_cycle();
-    CHECK(vis_mode == 0, "modes: cycle wraps 12->0 SPECTRUM");
+    CHECK(vis_mode == 13 && strcmp(vis_mode_name(), "SYNTHWAVE") == 0, "modes: cycle 12->13 SYNTHWAVE");
+    vis_mode_cycle();
+    CHECK(vis_mode == 14 && strcmp(vis_mode_name(), "RADAR") == 0, "modes: cycle 13->14 RADAR");
+    vis_mode_cycle();
+    CHECK(vis_mode == 15 && strcmp(vis_mode_name(), "INVADERS") == 0, "modes: cycle 14->15 INVADERS");
+    vis_mode_cycle();
+    CHECK(vis_mode == 16 && strcmp(vis_mode_name(), "MAZE") == 0, "modes: cycle 15->16 MAZE");
+    vis_mode_cycle();
+    CHECK(vis_mode == 17 && strcmp(vis_mode_name(), "VECTCUBE") == 0, "modes: cycle 16->17 VECTCUBE");
+    vis_mode_cycle();
+    CHECK(vis_mode == 18 && strcmp(vis_mode_name(), "HELIX") == 0, "modes: cycle 17->18 HELIX");
+    vis_mode_cycle();
+    CHECK(vis_mode == 19 && strcmp(vis_mode_name(), "VORTEX") == 0, "modes: cycle 18->19 VORTEX");
+    vis_mode_cycle();
+    CHECK(vis_mode == 20 && strcmp(vis_mode_name(), "LISSAJOUS") == 0, "modes: cycle 19->20 LISSAJOUS");
+    vis_mode_cycle();
+    CHECK(vis_mode == 21 && strcmp(vis_mode_name(), "WARP") == 0, "modes: cycle 20->21 WARP");
+    vis_mode_cycle();
+    CHECK(vis_mode == 22 && strcmp(vis_mode_name(), "WAVEFORM") == 0, "modes: cycle 21->22 WAVEFORM");
+    vis_mode_cycle();
+    CHECK(vis_mode == 23 && strcmp(vis_mode_name(), "MILKDROP") == 0, "modes: cycle 22->23 MILKDROP");
+    vis_mode_cycle();
+    CHECK(vis_mode == 24 && strcmp(vis_mode_name(), "MATRIX") == 0, "modes: cycle 23->24 MATRIX");
+    vis_mode_cycle();
+    CHECK(vis_mode == 25 && strcmp(vis_mode_name(), "CONWAY") == 0, "modes: cycle 24->25 CONWAY");
+    vis_mode_cycle();
+    CHECK(vis_mode == 0, "modes: cycle wraps 25->0 SPECTRUM");
     /* A on VIS cycles the mode and plays no note; off VIS it does not
      * cycle (it plays its white key as before) */
     vis_active = 1;
@@ -1190,7 +1289,11 @@ int main(void)
         CHECK(vis_mode == 12 && strcmp(vis_mode_name(), "GOOM") == 0, "v17: A on VIS cycles WAVE->GOOM");
         ev_key(BTN_SOUTH, 0);
         ev_key(BTN_SOUTH, 1);
-        CHECK(vis_mode == 0, "v17: A on VIS wraps GOOM->SPECTRUM");
+        CHECK(vis_mode == 13 && strcmp(vis_mode_name(), "SYNTHWAVE") == 0, "v19: A on VIS cycles GOOM->SYNTHWAVE");
+        ev_key(BTN_SOUTH, 0);
+        vis_mode = VIS_CONWAY;
+        ev_key(BTN_SOUTH, 1);
+        CHECK(vis_mode == 0, "v19: A on VIS wraps CONWAY->SPECTRUM");
         ev_key(BTN_SOUTH, 0);
         vis_active = 0;
         vis_mode = 0;
@@ -1361,13 +1464,17 @@ int main(void)
     }
     /* navigation: GLOBAL -> VIS -> HOOKS -> VIS -> GLOBAL, and leaving
      * the page stops the hook. */
-    vis_active = 0; hooks_active = 0; stub_page = 16; hook_sel = HOOK_OFF;
+    vis_active = 0; hooks_active = 0; calib_active = 0; stub_page = 16; hook_sel = HOOK_OFF;
     CHECK(hostpage_select_enc(+1) == 1 && vis_active == 1 && hooks_active == 0,
           "HOOKS: SELECT right past GLOBAL opens VIS");
     CHECK(hostpage_select_enc(+1) == 1 && vis_active == 0 && hooks_active == 1,
           "HOOKS: SELECT right from VIS opens HOOKS");
-    CHECK(hostpage_select_enc(+1) == 1 && hooks_active == 1,
-          "HOOKS: SELECT right on HOOKS stays on HOOKS");
+    CHECK(hostpage_select_enc(+1) == 1 && hooks_active == 0 && calib_active == 1,
+          "CALIB: SELECT right from HOOKS opens CALIB");
+    CHECK(hostpage_select_enc(+1) == 1 && calib_active == 1,
+          "CALIB: SELECT right on CALIB stays on CALIB (end of the cycle)");
+    CHECK(hostpage_select_enc(-1) == 1 && calib_active == 0 && hooks_active == 1,
+          "CALIB: SELECT left from CALIB goes back to HOOKS");
     hook_select(HOOK_FLIM);
     CHECK(hostpage_select_enc(-1) == 1 && hooks_active == 0 && vis_active == 1,
           "HOOKS: SELECT left from HOOKS goes back to VIS");
@@ -1453,10 +1560,14 @@ int main(void)
     live_mode = LIVE_GRID;
     live_cursor = 0;
     knob_sel = 1;                       /* K2 */
+    stub_echo = 0;
     memset(enc_acc, 0, sizeof enc_acc);
     memset(stick_state, 0, sizeof stick_state);
+    memset(live_latched, 0, sizeof live_latched);
+    memset(live_key_down, 0, sizeof live_key_down);
     ev_abs(ABS_X, 25000);
-    CHECK(enc_acc[E_K2] == 1 && live_cursor == 0, "HOOKS: left stick X in GRID mode drives selected K2, cursor unmoved");
+    CHECK(live_key_down[13] && live_src_active[7] && live_cursor == 0 && enc_acc[E_K2] == 0,
+          "HOOKS: left stick X on HOOKS punches RISER, cursor unmoved, knob untouched");
     ev_abs(ABS_X, 0);
     hooks_active = 0;
     /* render: the selected row is red, the others are not. Rows are
@@ -1726,6 +1837,144 @@ int main(void)
         plat_buttons_sync();
         CHECK((buttons_held & (1u << B_PLAY)) == 0, "v18 play: the media-key releases apply after the sample");
         buttons_held = 0; buttons_want = 0;
+    }
+
+
+    /* --- v19: CALIB — the button/axis diagnostic page --- */
+    {
+        idle_active = 0;
+        vis_active = 0; hooks_active = 0; calib_active = 0; stub_page = 16;
+        calib_nev = 0; calib_nheld = 0;
+        /* opening by the page chain, and by the script kind. */
+        hostpage_select_enc(+1); hostpage_select_enc(+1); hostpage_select_enc(+1);
+        CHECK(calib_active == 1, "CALIB: GLOBAL -> VIS -> HOOKS -> CALIB by SELECT right");
+        calib_close();
+        n_script_evs = 0;
+        script_parse("0:calib");
+        CHECK(n_script_evs == 1, "CALIB: script \"calib\" parses to 1 event");
+        script_apply(0);
+        CHECK(calib_active == 1, "CALIB: script \"calib\" opens the page");
+        /* every key is recorded, with its evdev code, and held keys
+         * are tracked — including a key the host does not map. */
+        int n0 = calib_nev;
+        now_ms = 20000;
+        ev_key(BTN_START, 1);
+        CHECK(calib_nev == n0 + 1 && calib_evs[calib_nev - 1].code == BTN_START && calib_evs[calib_nev - 1].value == 1,
+              "CALIB: START press is recorded with its code");
+        CHECK(calib_nheld == 1 && calib_held_code[0] == BTN_START, "CALIB: START shows as held");
+        ev_key(BTN_START, 0);
+        CHECK(calib_nev == n0 + 2 && calib_nheld == 0, "CALIB: START release is recorded and clears the held list");
+        ev_key(0x123, 1);   /* an unmapped key: recorded as 0x123, not dropped */
+        CHECK(calib_nev == n0 + 3 && calib_evs[calib_nev - 1].code == 0x123,
+              "CALIB: an unmapped key (0x123) is recorded, not dropped");
+        ev_key(0x123, 0);
+        /* axes are recorded on state change only, with the range the
+         * handler read — and the live readout follows every event. */
+        for (int a = 0; a < 4; a++) {
+            ev_abs_have[0][a] = 1; ev_abs_min[0][a] = 0; ev_abs_max[0][a] = 4095; ev_abs_flat[0][a] = 0;
+        }
+        int na = calib_nev;
+        ev_abs(ABS_X, 4095);
+        CHECK(calib_nev == na + 1 && calib_evs[calib_nev - 1].is_abs && calib_evs[calib_nev - 1].mn == 0 && calib_evs[calib_nev - 1].mx == 4095,
+              "CALIB: axis state change is recorded with its 0..4095 range");
+        CHECK(calib_ax_val[ABS_X - ABS_X] == 4095 && calib_ax_state[ABS_X - ABS_X] == 1,
+              "CALIB: live axis readout shows LX 4095 (+)");
+        ev_abs(ABS_X, 4095);   /* same state again: no new event */
+        CHECK(calib_nev == na + 1, "CALIB: a held stick does not flood the list");
+        ev_abs(ABS_X, 2047);
+        CHECK(calib_nev == na + 2, "CALIB: returning to rest is recorded");
+        for (int a = 0; a < 4; a++) ev_abs_have[0][a] = 0;
+        /* A on CALIB clears the list; a firmware page change closes it. */
+        ev_key(BTN_SOUTH, 1);
+        CHECK(calib_nev == 0, "CALIB: A clears the event list");
+        ev_key(BTN_SOUTH, 0);
+        stub_page = 15;
+        calib_poll();
+        CHECK(calib_active == 0, "CALIB: firmware page change closes the page");
+        stub_page = 16;
+        /* render: the title and a recorded event both draw. */
+        calib_open();
+        ev_key(BTN_START, 1); ev_key(BTN_START, 0);
+        memset(frame640, 0, sizeof frame640);
+        render_calib();
+        int title_px = 0, list_px = 0;
+        for (int y = 6; y < 26; y++)
+            for (int x = 0; x < 640; x++)
+                if (frame640[y * 640 + x]) title_px++;
+        for (int y = 64; y < 76; y++)
+            for (int x = 0; x < 640; x++)
+                if (frame640[y * 640 + x]) list_px++;
+        CHECK(title_px > 20, "CALIB render: title row drawn (got %d px)", title_px);
+        CHECK(list_px > 20, "CALIB render: recorded event drawn (got %d px)", list_px);
+        calib_close();
+    }
+
+    /* --- v19: USB MIDI clock out — 24 ppq from the beat tick --- */
+    {
+        /* no /dev/snd/midi* on this machine: the probe falls back to
+         * the file, and the clock bytes are read back from it. */
+        midi_probe();
+        int have_file = midi_file != NULL;
+        stub_playing = 1; stub_tick = 0;
+        midi_clock_poll();   /* START: 0xFA, tick seeded, no ticks yet */
+        CHECK(midi_ticks == 0, "midi: first poll sends START, no ticks yet");
+        stub_tick = 24; midi_clock_poll();   /* one beat = 24 ticks */
+        CHECK(midi_ticks == 24, "midi: one beat advances 24 ticks (24 ppq)");
+        stub_tick = 48; midi_clock_poll();
+        CHECK(midi_ticks == 48, "midi: second beat advances 24 more");
+        stub_tick = 248; midi_clock_poll();   /* a 200-tick jump: capped at 96 */
+        CHECK(midi_ticks == 144, "midi: tick jump capped at 96 (no burst-flood)");
+        stub_playing = 0; midi_clock_poll();   /* STOP: 0xFC */
+        midi_clock_close();
+        if (have_file) {
+            FILE *f = fopen("midi-clock.bin", "rb");
+            CHECK(f != NULL, "midi: midi-clock.bin exists to read back");
+            uint8_t buf[512];
+            size_t n = f ? fread(buf, 1, sizeof buf, f) : 0;
+            if (f) fclose(f);
+            int f8 = 0;
+            for (size_t i = 0; i < n; i++) if (buf[i] == 0xF8) f8++;
+            CHECK(n == 146 && buf[0] == 0xFA && buf[n - 1] == 0xFC && f8 == 144,
+                  "midi: file is 0xFA + 144 x 0xF8 + 0xFC (%zu bytes, %d ticks)", n, f8);
+            remove("midi-clock.bin");
+        }
+        stub_playing = 1;
+    }
+
+    /* --- v19: the new modes render (MATRIX + CONWAY, the two that
+     * take the beat; a loud feed so the audio-reactive parts light). --- */
+    {
+        int16_t pcm[512];
+        for (int i = 0; i < 256; i++) {
+            int16_t s = (int16_t)(12000.0f * sinf(2.0f * (float)M_PI * 8.0f * (float)i / 256.0f));
+            pcm[2 * i] = s; pcm[2 * i + 1] = s;
+        }
+        vis_feed(pcm, 256);
+        stub_tick = 0;
+        vis_active = 1;
+        /* the new modes paint the whole frame, so a pixel COUNT
+         * cannot tell them apart — compare the content (a rolling
+         * hash of the frame) instead. */
+        uint32_t hashes[3];
+        int counts[3];
+        for (int m = 0; m < 3; m++) {
+            vis_mode = m == 0 ? VIS_MATRIX : m == 1 ? VIS_CONWAY : VIS_SYNTHWAVE;
+            memset(frame640, 0, sizeof frame640);
+            render_vis();
+            int px = 0;
+            uint32_t h = 2166136261u;
+            for (int i = 0; i < 640 * 480; i++) {
+                if (frame640[i]) px++;
+                h = (h ^ frame640[i]) * 16777619u;
+            }
+            counts[m] = px; hashes[m] = h;
+        }
+        CHECK(counts[0] > 1000, "v19 render: MATRIX draws (got %d px)", counts[0]);
+        CHECK(counts[1] > 1000, "v19 render: CONWAY draws (got %d px)", counts[1]);
+        CHECK(counts[2] > 1000, "v19 render: SYNTHWAVE draws (got %d px)", counts[2]);
+        CHECK(hashes[0] != hashes[1] && hashes[0] != hashes[2] && hashes[1] != hashes[2],
+              "v19 render: the three new modes draw differently (hashes %08x/%08x/%08x)", hashes[0], hashes[1], hashes[2]);
+        vis_active = 0; vis_mode = 0;
     }
 
     printf(failures ? "%d FAILURES\n" : "all tests passed\n", failures);

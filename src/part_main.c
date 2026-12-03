@@ -115,11 +115,11 @@ int main(int argc, char **argv)
         }
         else if (!strcmp(argv[i], "--help")) {
             printf("usage: %s [--headless SECONDS] [--wav F] [--ppm F] [--audio DEV] [--fb DEV] [--log F] [--no-log] [--safe-video] [--no-audio] [--test-segfault] [--gain G] [--tempo full|tape|auto] [--master V]\n", argv[0]);
-            printf("v18 WARP native: no .rfm1 module file (the engine is compiled in).\n");
+            printf("v19 WARP native: no .rfm1 module file (the engine is compiled in).\n");
             fflush(stdout);
             return 0;
         } else if (argv[i][0] != '-') {
-            fprintf(stderr, "v18 WARP native: no module file — just run %s (a .rfm1 is not used anymore)\n", argv[0]);
+            fprintf(stderr, "v19 WARP native: no module file — just run %s (a .rfm1 is not used anymore)\n", argv[0]);
             return 2;
         }
         else { fprintf(stderr, "unknown option: %s\n", argv[i]); return 2; }
@@ -184,8 +184,8 @@ int main(int argc, char **argv)
         *(volatile unsigned char *)0xdead0000UL = 0;
         _exit(42);
     }
-    logmsg("WARP host v18 native starting, pid %d\n", (int)getpid());
-    fprintf(stderr, "WARP host v18 native starting, pid %d\n", (int)getpid());
+    logmsg("WARP host v19 native starting, pid %d\n", (int)getpid());
+    fprintf(stderr, "WARP host v19 native starting, pid %d\n", (int)getpid());
     fflush(stderr);
     /* v18: keep the device awake while the port runs (consoleblank +
      * autosleep off), restored on clean exit. */
@@ -201,19 +201,26 @@ int main(int argc, char **argv)
     panel_master(master_arg >= 0 ? master_arg : 4096);
     logmsg("panel ready: master %d, world %d %s\n", panel_master_get(),
            ps_world_now(), ps_world_name(ps_world_now()));
-logmsg("v18: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
+logmsg("v19: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
            tempo_opt == 0 ? "auto" : tempo_opt == 1 ? "full" : "tape",
            panel_master_get());
-    /* v13: tempo pinned at 136 BPM (all BPMs 136, for performance).
-     * Confirm at runtime, so the log proves it on the device too (the
-     * build already fails if the patch did not apply). */
+    /* v19: ONE global tempo, 50..250 BPM, default 136 (the GROOVE
+     * page's TEMPO knob drives it — the v13 pin is superseded).
+     * Confirm at runtime, so the log proves it on the device too
+     * (the build already fails if the patch did not apply): all
+     * eight world BPMs are 136 (the base) and the tempo reads 136
+     * with the knob at its default (0). */
     {
         int wb[8], bad = 0, w;
         for (w = 0; w < 8; w++) { wb[w] = ps_world_bpm(w); if (wb[w] != 136) bad = 1; }
-        logmsg("tempo: pinned 136 BPM (worlds %d %d %d %d %d %d %d %d)%s\n",
-               wb[0], wb[1], wb[2], wb[3], wb[4], wb[5], wb[6], wb[7],
-               bad ? " WARNING: not all 136" : "");
+        logmsg("tempo: global 50..250 BPM, default 136 (worlds %d %d %d %d %d %d %d %d, P_TEMPO -86..+114, now %d)%s\n",
+               wb[0], wb[1], wb[2], wb[3], wb[4], wb[5], wb[6], wb[7], ps_bpm(),
+               bad ? " WARNING: not all worlds 136" : "");
     }
+    /* v19: MIDI clock out — probe what this device can do, and start
+     * the clock (rawmidi if one exists, else midi-clock.bin). */
+    midi_probe();
+    logmsg("calib: CALIB page is one SELECT right past HOOKS (GLOBAL -> VIS -> HOOKS -> CALIB)\n");
 
     int16_t *abuf = malloc(APP_BLOCK * 2u * sizeof(int16_t));
     if (!abuf) { fprintf(stderr, "out of memory\n"); return 1; }
@@ -236,11 +243,13 @@ logmsg("v18: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
             maybe_autoplay_default();
             vis_poll();   /* v14: a firmware page change closes VIS */
             hooks_poll();   /* v15: a firmware page change closes HOOKS (and stops the hook) */
+            calib_poll();   /* v19: a firmware page change closes CALIB */
             hooks_rotate_poll();   /* v18: a new AUTO PLAY chapter picks a random hook */
             idle_poll(now_ms);   /* v18: 60 s no input -> VIS screensaver */
             /* v13: tempo proof — log the BPM every 5 s of rendered time,
-             * so a long run shows it never leaves 136 across world
-             * changes and AUTO PLAY chapters. */
+             * so a long run shows it holds the set tempo across world
+             * changes and AUTO PLAY chapters (v19: the global tempo,
+             * not the v13 pin). */
             if (now % 5000u == 0) {
                 int au_on = 0, chap = 0;
                 r36s_expect("autoplay", &au_on);
@@ -254,12 +263,14 @@ logmsg("v18: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
                 hook_mix(abuf, got);   /* v15: the hook synth, before gain/tape like the engine audio */
                 gain_apply(abuf, got);
                 vis_feed(abuf, got);   /* v14: VIS waveform + spectrum */
+                midi_clock_poll();   /* v19: MIDI clock out, one 0xF8 per engine tick */
                 wav_write(abuf, got);
                 audio_due += (double)APP_BLOCK * 1000.0 / 44100.0;
             }
         }
         wav_close();
         ppm_write(ppm_path);
+        midi_clock_close();   /* v19: stop the clock, flush the file */
         /* screen: count distinct colours in the LCD (true RGB565 now) */
         uint32_t nonzero = 0;
         static uint8_t seen[65536 / 8];
@@ -373,6 +384,7 @@ logmsg("v18: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
         maybe_autoplay_default();
         vis_poll();   /* v14: a firmware page change closes VIS */
         hooks_poll();   /* v15: a firmware page change closes HOOKS (and stops the hook) */
+        calib_poll();   /* v19: a firmware page change closes CALIB */
         hooks_rotate_poll();   /* v18: a new AUTO PLAY chapter picks a random hook */
         idle_poll(now_ms);   /* v18: 60 s no input -> VIS screensaver */
         t = mono_ns();
@@ -381,6 +393,7 @@ logmsg("v18: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
             hook_mix(abuf, got);   /* v15: the hook synth, before gain/tape like the engine audio */
             gain_apply(abuf, got);
             vis_feed(abuf, got);   /* v14: VIS waveform + spectrum */
+            midi_clock_poll();   /* v19: MIDI clock out, one 0xF8 per engine tick */
             tape_slew();
             if (tape_active) {
                 uint32_t ogot = tape_feed(abuf, got, tape_out, TAPE_OUT_FRAMES);
@@ -469,6 +482,7 @@ logmsg("v18: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
            (unsigned long long)total_output_frames, alsa_xruns,
            tape_active ? "tape" : "full", measured_r, tape_ratio,
            audio_gain, gain_peak, (unsigned long long)gain_clips, cause);
+    midi_clock_close();   /* v19: stop the clock, flush the file */
     app_panic();
     sleep_restore();   /* v18: give the device its sleep back */
     if (pcm_fd >= 0) close(pcm_fd);

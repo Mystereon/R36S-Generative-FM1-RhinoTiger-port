@@ -46,20 +46,23 @@ if [ ! -f "$GEN/warp_splash.h" ]; then
     python3 "$HERE/tools/gen_splash.py"
 fi
 
-# v13: pin the tempo at 136 BPM (all BPMs 136, for performance).
-# The vendored firmware (src/rt) stays pristine in the tree; the patch
-# src/patches/tempo-136.patch is applied here, at build time, and the
-# build FAILS if the pin does not take. Guarded by a grep for the
-# marker, so re-running the build never re-applies it (and never writes
-# .rej files). To restore pristine vendored sources, re-copy rt/ from
-# the repo clone (hacha/rhinotiger @ 2405ccf).
-PATCH="$HERE/patches/tempo-136.patch"
-if [ -f "$PATCH" ] && ! grep -q 'want = 136.0f;' "$RT/app/auto.h"; then
-    echo "applying $PATCH (tempo pinned at 136 BPM)..."
+# v19: ONE global tempo, 50..250 BPM, default 136 (the GROOVE page's
+# TEMPO knob drives it). Supersedes the v13 tempo-136 pin. The
+# vendored firmware (src/rt) stays pristine apart from this patch;
+# the patch src/patches/tempo-global.patch is applied here, at build
+# time, and the build FAILS if the global tempo does not take.
+# Guarded by a grep for the marker, so re-running the build never
+# re-applies it (and never writes .rej files). The tree's rt/ carries
+# the v13 patch already (worlds at 136); this patch is a delta from
+# that state. To restore pristine vendored sources, re-copy rt/ from
+# the repo clone (hacha/rhinotiger @ 2405ccf) and re-apply this patch.
+PATCH="$HERE/patches/tempo-global.patch"
+if [ -f "$PATCH" ] && ! grep -q 'v19: global tempo' "$RT/app/auto.h"; then
+    echo "applying $PATCH (global tempo 50..250 BPM, default 136)..."
     (cd "$RT" && patch -p1 < "$PATCH")
 fi
-if ! grep -q '\.bpm = 136,' "$RT/app/dsp/psy.c" || grep -qE '\.bpm = 1[4-9][0-9],' "$RT/app/dsp/psy.c" || ! grep -q 'want = 136.0f;' "$RT/app/auto.h" || ! grep -q 'au.bpm = 136.0f;' "$RT/app/auto.h"; then
-    echo "ERROR: tempo-136 patch did not apply to $RT/app/dsp/psy.c / $RT/app/auto.h" >&2
+if ! grep -q '"TEMPO", -86, 114' "$RT/app/dsp/psy.c" || grep -q '136\.0f' "$RT/app/auto.h" || ! grep -q 'want = au.base;.*v19: global tempo' "$RT/app/auto.h" || ! grep -q 'au.base = (float)clamp(ps_bpm(), 50, 250)' "$RT/app/auto.h" || ! grep -q 'au.bpm = fm_clampf((float)ps_bpm() + (float)step, 50.0f, 250.0f)' "$RT/app/auto.h"; then
+    echo "ERROR: tempo-global patch did not apply to $RT/app/dsp/psy.c / $RT/app/auto.h" >&2
     exit 1
 fi
 

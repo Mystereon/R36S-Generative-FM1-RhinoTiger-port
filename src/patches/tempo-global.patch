@@ -1,0 +1,89 @@
+# tempo-global.patch — v19: ONE global tempo, 50..250 BPM, default 136.
+#
+# Supersedes the v13 tempo-136 pin (which forced 136 everywhere).
+# The GROOVE page's TEMPO knob is now the global tempo control: it
+# drives the engine, the hooks (full speed, 1:1) and the VIS beat
+# pulse, and AUTO PLAY chapter changes must not reset it. This also
+# resolves the open v13 micro-decision (whether the GROOVE TEMPO
+# knob should be locked while AUTO PLAY is off — it now drives the
+# global tempo instead).
+#
+# Against the v13-patched vendored sources (the tree's rt/ carries
+# the v13 patch: the eight worlds' .bpm are already 136). The
+# vendored sources stay pristine apart from this patch; build.sh
+# applies it at build time (guarded by a grep for the marker, so
+# re-running the build never re-applies it) and fails the build if
+# the global tempo does not take.
+#
+# What it changes, and why:
+#  - app/dsp/psy.c, P_TEMPO's range (-20..+20) -> (-86..+114).
+#    ps_bpm() is the world's BPM (136, all worlds) moved by
+#    P_TEMPO, so the knob now spans 136-86=50 .. 136+114=250 BPM.
+#    m.bpm (mods()) uses the same formula, so the engine follows.
+#  - app/auto.h, au_start(): au.base (the set's tempo, taken from
+#    ps_bpm() when the set starts) is clamped 125..206 -> 50..250,
+#    so a set started at 50 or 250 BPM keeps that tempo.
+#  - app/auto.h, au_plan(): the v13 `want = 136.0f` (every chapter
+#    136) becomes `want = au.base` — every chapter inherits the
+#    set's tempo, which is the global tempo at set start (or as the
+#    hand moved it mid-set, see au_turn). The world picked per
+#    chapter is still chosen by nearness to the tempo — with all
+#    worlds at 136 they are all equally near, so the choice falls
+#    to least-used + random, as in v13.
+#  - app/auto.h, au_turn(): the hand's tempo nudge while AUTO PLAY
+#    is on (GROOVE tempo knob) restores the original formula with
+#    50..250 clamps (au.bpm = ps_bpm() + step), and also moves
+#    au.base — so the new tempo holds for the rest of the set, not
+#    just the current chapter. It still returns 1, so the knob
+#    shows the tempo.
+#
+# Not changed: au_push() already sets P_TEMPO from au.bpm minus
+# the world BPM, clamped to the param range — with the widened
+# range that maps 50..250 exactly (-86..+114). The hooks play at
+# full speed from the engine beat, so they follow the global tempo
+# with no change; the VIS beat pulse reads the same tick.
+#
+--- a/app/dsp/psy.c
++++ b/app/dsp/psy.c
+@@ -158,7 +158,7 @@
+ /* the parameters */
+ static const ps_param_t PAR[P_NPARAMS] = {
+     {"ENERGY", 0, 100, 50}, {"DETAIL", 0, 100, 50}, {"DARK", 0, 100, 50}, {"DRIFT", 0, 100, 50},
+-    {"TEMPO", -20, 20, 0}, {"ROOT", -5, 6, 0}, {"FILLS", 0, 4, 3}, {"SIT OUT", 0, 100, 25},
++    {"TEMPO", -86, 114, 0}, {"ROOT", -5, 6, 0}, {"FILLS", 0, 4, 3}, {"SIT OUT", 0, 100, 25},
+     {"LEVEL", 0, 100, 80}, {"TUNE", -6, 6, 0}, {"DRIVE", 0, 100, 50}, {"PUNCH", 0, 100, 50},
+     {"LEVEL", 0, 100, 80}, {"BITE", 0, 100, 50}, {"LENGTH", 0, 100, 50}, {"DRIVE", 0, 100, 50},
+     {"LEVEL", 0, 100, 80}, {"HATS", 0, 100, 50}, {"TONE", 0, 100, 50}, {"CLAP", 0, 100, 50},
+--- a/app/auto.h
++++ b/app/auto.h
+@@ -157,7 +157,7 @@
+         want = fm_clampf(want, fm_maxf(125.0f, 140.0f + s), fm_minf(206.0f, 190.0f + s));   /* (all the worlds' reach) */
+         if (!i && go_on < 2)
+             want = au.base;              /* (the set begins where it was turned on) */
+-        want = 136.0f;                   /* v13: pinned tempo — every chapter 136 BPM */
++        want = au.base;                  /* v19: global tempo — every chapter inherits the set's tempo */
+         c->bpm = want;
+         if (!i && go_on == 1) {          /* (from where the music is) */
+             c->world = (uint8_t)world;
+@@ -365,7 +365,7 @@
+     au.nset = set.auto_set ? set.auto_set : (uint8_t)(1u + (plat_ms() * 2654435761u >> 16) % 99u);
+     au_fade = 1.0f;
+     au_rested = 0;
+-    au.base = (float)clamp(ps_bpm(), 125, 206);   /* (a clock's tempo too, within the worlds' reach) */
++    au.base = (float)clamp(ps_bpm(), 50, 250);   /* v19: global tempo — the set starts at the hand's tempo */
+     if (!ps_playing() || boot_hold) {
+         au_top();
+         return;
+@@ -421,9 +421,9 @@
+     int v, w = ps_world_now();
+     au.hold[p] = au.bar + AU_HOLD;
+     if (p == P_TEMPO) {
+-        au.bpm = 136.0f;                 /* v13: pinned tempo — the hand's tempo nudge during AUTO PLAY
+-                                          * cannot move the set off 136 BPM (it still returns 1, so the
+-                                          * knob shows TEMPO 136) */
++        au.bpm = fm_clampf((float)ps_bpm() + (float)step, 50.0f, 250.0f);   /* v19: global tempo — the hand's
++                                          * nudge moves the set (and au.base, so later chapters inherit it) */
++        au.base = au.bpm;
+         au_push();
+         return 1;
+     }

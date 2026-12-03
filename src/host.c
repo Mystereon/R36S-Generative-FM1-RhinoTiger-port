@@ -822,9 +822,9 @@ static int live_mode = LIVE_GRID;        /* GRID: left stick moves the cursor */
 static int live_cursor;                  /* FX id 0..15 under the cursor */
 static uint8_t live_latched[16];         /* latched on by a quick click */
 static uint8_t live_key_down[16];        /* panel key currently down, per cell */
-static uint8_t live_src_active[4];       /* face button (A/B/X/Y) holding a cell */
-static uint8_t live_src_cell[4];
-static uint32_t live_src_ms[4];
+static uint8_t live_src_active[8];       /* the source holding a cell: 0..3 face buttons (A/B/X/Y), 4..7 stick punches (UP/DOWN/LEFT/RIGHT) */
+static uint8_t live_src_cell[8];
+static uint32_t live_src_ms[8];
 static int live_dirty = 1;               /* live panel needs redraw */
 /* v13: knob select. The selected knob is the one the left stick's X
  * axis drives in MACRO mode; its name is drawn in red on the
@@ -850,7 +850,7 @@ static void knob_select_prev(void)
 
 static int live_held(int id)
 {
-    for (int s = 0; s < 4; s++)
+    for (int s = 0; s < 8; s++)
         if (live_src_active[s] && live_src_cell[s] == id) return 1;
     return 0;
 }
@@ -1029,7 +1029,8 @@ static void render_live(void)
     }
     /* hints */
     int hy = 266;
-    ftext(486, hy, 2, C_DIMT, live_mode == LIVE_GRID ? "L-STICK MOVE" : "L-STICK K1 K2");
+    ftext(486, hy, 2, C_DIMT, live_grid_active() ? (live_mode == LIVE_GRID ? "L-STICK GRID" : "L-STICK PUNCH") : r36s_page_is_line_seq() ? "L-STICK STYLE" : "L-STICK PUNCH");   /* v19: the left stick is page-dependent */
+    ftext(486, hy += 12, 2, C_DIMT, "R-STICK KNOB");   /* v19: right stick Y drives the selected knob */
     ftext(486, hy += 12, 2, C_DIMT, live_mode == LIVE_GRID ? "L3 MACRO" : "L3 GRID");
     ftext(486, hy += 12, 2, C_DIMT, "R3 ECHO PAGE");
     ftext(486, hy += 12, 2, C_DIMT, "A PUNCH CELL");
@@ -1096,6 +1097,13 @@ static int hooks_active;
 static void render_hooks(void);
 static int warp_splash_on(void);
 static void render_warp_splash(void);
+/* v19: button calibration (part_calib.c, below) — the tentative
+ * `static int calib_active;` merges with the definition there,
+ * as vis_active/hooks_active do above. */
+static int calib_active;
+static void render_calib(void);
+static void calib_open(void);
+static void calib_close(void);
 static void render_frame(void)
 {
     /* v15: the WARP splash owns the frame while the logo is up, and
@@ -1107,6 +1115,7 @@ static void render_frame(void)
      * and the live panel are not drawn. */
     if (vis_active) { render_vis(); return; }
     if (hooks_active) { render_hooks(); return; }
+    if (calib_active) { render_calib(); return; }   /* v19: CALIB owns the frame while it is on */
     /* v10: the LCD is r36s_lcd (true RGB565 — lcd_blit already swapped
      * gfx.c's byte-swapped canvas back). Copy it x2 into the left
      * 480x480 of the frame with no further swap: v9 read the wasm
@@ -1346,15 +1355,362 @@ static void vis_feed(const int16_t *pcm, uint32_t frames)
     }
     vis_fft_dirty = 1;
 }
+/* --- level: the mean of the FFT bands (0..1) — the port's
+ * vis_level(), what the prep harness's simulated-level helper did. The
+ * five new modes that read the level (SYNTHWAVE, WARP, MILKDROP,
+ * MATRIX, CONWAY) use this; the port's vis_bar[] is the real feed. --- */
+static float vis_level(void)
+{
+    float s = 0.0f;
+    for (int b = 0; b < VIS_BARS; b++) s += vis_bar[b];
+    return s / (float)VIS_BARS;
+}
+
+/* --- filled polygon (scanline): used by the car body, the mountain
+ * ridges and the maze Rex. Points are (px[i], py[i]), n >= 3. --- */
+static void vis_polyfill(const int *px, const int *py, int n, uint16_t c)
+{
+    int ymin = 480, ymax = -1;
+    for (int i = 0; i < n; i++) {
+        if (py[i] < ymin) ymin = py[i];
+        if (py[i] > ymax) ymax = py[i];
+    }
+    if (ymin < 0) ymin = 0;
+    if (ymax > 479) ymax = 479;
+    for (int y = ymin; y <= ymax; y++) {
+        int xs[32], k = 0;
+        for (int i = 0; i < n; i++) {
+            int j = (i + 1) % n;
+            int y0 = py[i], y1 = py[j];
+            if ((y0 <= y && y < y1) || (y1 <= y && y < y0)) {
+                int x = px[i] + (y - y0) * (px[j] - px[i]) / (y1 - y0);
+                if (k < 32) xs[k++] = x;
+            }
+        }
+        /* insertion sort (k is small) */
+        for (int i = 1; i < k; i++) {
+            int t = xs[i], j = i - 1;
+            while (j >= 0 && xs[j] > t) { xs[j + 1] = xs[j]; j--; }
+            xs[j + 1] = t;
+        }
+        for (int i = 0; i + 1 < k; i += 2)
+            frect(xs[i], y, xs[i + 1] - xs[i] + 1, 1, c);
+    }
+}
+
+/* vis_plasma.h — plasma-ball stamping for the 3D tumbling modes
+ * (v19 feed, the 2026-12-03 direction: "use plasma balls
+ * so the edges merge").
+ *
+ * Instead of drawing projected 3D points as hard-edged cubes or
+ * dots, each point is stamped as a soft glowing sphere — a radial
+ * gradient, bright at the centre fading to transparent at the edge —
+ * blended ADDITIVELY into the framebuffer. Where two balls overlap
+ * their brightness adds and their edges merge into one continuous
+ * glow (a metaball look): the tumbling shapes read as flowing,
+ * merged plasma rather than a grid of separate blocks.
+ *
+ * The merge only works if the balls overlap: the ball radius must
+ * be at least the spacing between adjacent samples on a curve.
+ * That is why there are three sprite sizes (see below) and why the
+ * modes sample their curves densely — a radius-12 ball cannot
+ * merge samples 35 px apart, so the cube edges and the helix
+ * strands use the radius-20 sprite with ~20 px sample spacing.
+ *
+ * Cost: the falloff is a precomputed sprite; the stamp loop only
+ * visits the nonzero sprite pixels, so a ball is ~450 (medium),
+ * ~110 (small) or ~1100 (large) unpack/add/clamp/repack
+ * operations. The colour of each ball comes from the mode's
+ * palette (the firmware's part hues) — the additive merge works
+ * in the part hues, not just white.
+ *
+ * For the port (v19 builder): paste this helper into part_vis.c
+ * above the new modes (it uses only fpx/frame640, which are already
+ * there). It does NOT apply to SYNTHWAVE, RADAR, INVADERS or MAZE
+ * — those stay line art / phosphor dots / blocky sprites / raycast
+ * walls, as specified.
+ */
+#pragma once
+
+/* --- the sprites: radial falloff (1-(r/R)^2)^2, stored as flat
+ * lists of (dx, dy, value) for the nonzero pixels only, so the
+ * stamp loop never visits a zero pixel.
+ *   SMALL  12x12, radius 6   (~110 px)  — far / small balls
+ *   MEDIUM 24x24, radius 12  (~450 px)  — the default ball
+ *   LARGE  40x40, radius 20  (~1100 px) — near balls, and any
+ *   curve whose samples are ~20 px apart (cube edges, helix
+ *   strands, the lissajous loop): the radius must cover the gap. --- */
+struct vis_pball_px { int8_t dx, dy; uint8_t v; };
+#define VIS_PLASMA_MAXTAB (40 * 40)
+static struct vis_pball_px vis_pball_tab_s[VIS_PLASMA_MAXTAB];
+static struct vis_pball_px vis_pball_tab_m[VIS_PLASMA_MAXTAB];
+static struct vis_pball_px vis_pball_tab_l[VIS_PLASMA_MAXTAB];
+static int vis_pball_ns, vis_pball_nm, vis_pball_nl;
+static int vis_pball_ready;
+
+static int vis_pball_build(struct vis_pball_px *tab, int R)
+{
+    int n = 0;
+    for (int dy = -R; dy < R; dy++)
+        for (int dx = -R; dx < R; dx++) {
+            float r2 = (float)(dx * dx + dy * dy) / (float)(R * R);
+            if (r2 >= 1.0f) continue;
+            float f = 1.0f - r2;
+            int v = (int)(f * f * 255.0f + 0.5f);
+            if (v < 4) continue;
+            tab[n].dx = (int8_t)dx;
+            tab[n].dy = (int8_t)dy;
+            tab[n].v = (uint8_t)v;
+            n++;
+        }
+    return n;
+}
+static void vis_pball_init(void)
+{
+    if (vis_pball_ready) return;
+    vis_pball_ns = vis_pball_build(vis_pball_tab_s, 6);
+    vis_pball_nm = vis_pball_build(vis_pball_tab_m, 12);
+    vis_pball_nl = vis_pball_build(vis_pball_tab_l, 20);
+    vis_pball_ready = 1;
+}
+/* --- additive stamp: add (sprite * colour * gain) into the frame.
+ * col is an RGB565 colour; gain is 0..255 (255 = full). size is
+ * 0 = medium (24x24), 1 = small (12x12), 2 = large (40x40).
+ * Channels are unpacked, added, clamped at 255 and repacked — no
+ * channel bleed. Out-of-frame pixels are clipped. --- */
+static void vis_pball_stamp(int cx, int cy, uint16_t col, int gain, int size)
+{
+    vis_pball_init();
+    const struct vis_pball_px *tab;
+    int n;
+    switch (size) {
+    case 1: tab = vis_pball_tab_s; n = vis_pball_ns; break;
+    case 2: tab = vis_pball_tab_l; n = vis_pball_nl; break;
+    default: tab = vis_pball_tab_m; n = vis_pball_nm; break;
+    }
+    int cr = (col >> 11) & 31, cg = (col >> 5) & 63, cb = col & 31;
+    /* per-channel 8-bit targets (0..255) for this ball */
+    int tr = cr * 255 / 31, tg = cg * 255 / 63, tb = cb * 255 / 31;
+    for (int i = 0; i < n; i++) {
+        int x = cx + tab[i].dx, y = cy + tab[i].dy;
+        if ((unsigned)x >= 640u || (unsigned)y >= 480u) continue;
+        int a = (tab[i].v * gain) >> 8;   /* 0..255 */
+        if (a < 2) continue;
+        uint16_t px = frame640[y * 640 + x];
+        int r = ((px >> 11) & 31) * 255 / 31 + (tr * a >> 8);
+        int g = ((px >> 5) & 63) * 255 / 63 + (tg * a >> 8);
+        int b = (px & 31) * 255 / 31 + (tb * a >> 8);
+        if (r > 255) r = 255;
+        if (g > 255) g = 255;
+        if (b > 255) b = 255;
+        frame640[y * 640 + x] = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+    }
+}
+
+/* Forward declarations: vis_line/vis_disc/vis_circle are defined
+ * below (with the v14 modes); the pasted v19 helpers use them. */
+static void vis_line(int x0, int y0, int x1, int y1, uint16_t c);
+static void vis_disc(int cx, int cy, int r, uint16_t c);
+static void vis_circle(int cx, int cy, int r, uint16_t c);
+
+/* vis_warp.h — MilkDrop-style feedback warp helper (v19 feed).
+ *
+ * The signature MilkDrop effect: keep a low-res buffer, draw the
+ * spectrum into it as coloured shapes, then warp the buffer (zoom
+ * toward the centre + a slight rotation) and feed it back, so the
+ * picture flows and tunnels. Used by WARP (160x120) and MILKDROP
+ * (80x60, as the background layer under the waveform ring and the
+ * rotating triangle).
+ *
+ * How it works, per frame:
+ *   1. vis_warp_step() resamples src into dst with a rotation
+ *      (rot, radians) and a zoom (>1 = the picture grows toward
+ *      the viewer). The resample is fixed-point (one cosf/sinf
+ *      per frame, then integer math per pixel) and samples a 2x2
+ *      average, which blurs the feedback — the MilkDrop softness
+ *      — and fades it by decay (0..255, ~242 = a half-life of
+ *      ~12 frames). Out-of-range samples read as black, so the
+ *      picture zooms in from black edges.
+ *   2. vis_warp_inject() draws the spectrum into dst: one small
+ *      additive disc per band, placed on a slowly rotating ring,
+ *      radius and brightness from the band level, in the band's
+ *      part hue (offset by hue_off for MILKDROP's colour cycling).
+ *      The injected blobs are warped in the following frames, so
+ *      they flow outward into the tunnel.
+ *   3. vis_warp_upscale() copies the low-res buffer to the full
+ *      640x480 frame, nearest neighbour (the same retro upscale
+ *      PLASMA and KALEIDOSCOPE use in the port).
+ *
+ * For the port (v19 builder): paste this helper into part_vis.c
+ * above the new modes (it uses only frame640, vis_bar[] and
+ * r36s_vis_part_col(), which are already there).
+ */
+#pragma once
+
+/* --- the warp: fixed-point resample with 2x2 average + decay --- */
+static void vis_warp_step(const uint16_t *src, uint16_t *dst, int w, int h,
+                          float zoom, float rot, int decay)
+{
+    int cx = w / 2, cy = h / 2;
+    int icos = (int)(cosf(rot) * 65536.0f);
+    int isin = (int)(sinf(rot) * 65536.0f);
+    int invz = (int)(65536.0f / zoom);   /* 1/zoom, 16.16 fixed */
+    for (int y = 0; y < h; y++) {
+        int dy = y - cy;
+        for (int x = 0; x < w; x++) {
+            int dx = x - cx;
+            /* rotated offset, 16.16 fixed (dx,dy are pixels, icos/isin are 16.16) */
+            int64_t t1 = (int64_t)dx * icos + (int64_t)dy * isin;
+            int64_t t2 = (int64_t)dy * icos - (int64_t)dx * isin;
+            /* divide by the zoom: (t * invz) >> 16 stays 16.16 */
+            int sx16 = (cx << 16) + (int)((t1 * invz) >> 16);
+            int sy16 = (cy << 16) + (int)((t2 * invz) >> 16);
+            int sx = sx16 >> 16, sy = sy16 >> 16;
+            /* 2x2 average, unpacked to 8-bit via shifts (no divides) */
+            int r = 0, g = 0, b = 0;
+            for (int oy = 0; oy < 2; oy++) {
+                int yy = sy + oy;
+                if (yy < 0 || yy >= h) continue;
+                for (int ox = 0; ox < 2; ox++) {
+                    int xx = sx + ox;
+                    if (xx < 0 || xx >= w) continue;
+                    uint16_t p = src[yy * w + xx];
+                    r += (p >> 8) & 0xF8;
+                    g += (p >> 3) & 0xFC;
+                    b += (p << 3) & 0xF8;
+                }
+            }
+            r = ((r >> 2) * decay) >> 8;
+            g = ((g >> 2) * decay) >> 8;
+            b = ((b >> 2) * decay) >> 8;
+            dst[y * w + x] = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+        }
+    }
+}
+
+/* --- one small additive disc in a low-res buffer --- */
+static void vis_warp_disc(uint16_t *buf, int w, int h, int cx, int cy,
+                          int rad, uint16_t col, int gain)
+{
+    int cr = (col >> 8) & 0xF8, cg = (col >> 3) & 0xFC, cb = (col << 3) & 0xF8;
+    for (int dy = -rad; dy <= rad; dy++)
+        for (int dx = -rad; dx <= rad; dx++) {
+            if (dx * dx + dy * dy > rad * rad) continue;
+            int xx = cx + dx, yy = cy + dy;
+            if (xx < 0 || xx >= w || yy < 0 || yy >= h) continue;
+            uint16_t p = buf[yy * w + xx];
+            int r = ((p >> 8) & 0xF8) + ((cr * gain) >> 8);
+            int g = ((p >> 3) & 0xFC) + ((cg * gain) >> 8);
+            int b = ((p << 3) & 0xF8) + ((cb * gain) >> 8);
+            if (r > 255) r = 255;
+            if (g > 255) g = 255;
+            if (b > 255) b = 255;
+            buf[yy * w + xx] = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+        }
+}
+
+/* --- inject the spectrum: one disc per band on a rotating ring --- */
+static void vis_warp_inject(uint16_t *buf, int w, int h, float ang, int hue_off)
+{
+    int cx = w / 2, cy = h / 2;
+    for (int b = 0; b < VIS_BARS; b++) {
+        float lv = vis_bar[b];
+        if (lv < 0.08f) continue;
+        float a = ang + (float)b * 2.0f * (float)M_PI / (float)VIS_BARS;
+        float rr = (float)(w / 6) + lv * (float)(w / 4);
+        int x = cx + (int)(rr * cosf(a));
+        int y = cy + (int)(rr * sinf(a) * (float)h / (float)w);
+        uint16_t col = r36s_vis_part_col((b + hue_off) % 6, 200);
+        int rad = 2 + (int)(lv * 3.0f);
+        int gain = 60 + (int)(lv * 195.0f);
+        vis_warp_disc(buf, w, h, x, y, rad, col, gain);
+    }
+}
+
+/* --- upscale a low-res buffer to the full 640x480 frame --- */
+static void vis_warp_upscale(const uint16_t *src, int sw, int sh, int scale)
+{
+    for (int y = 0; y < sh; y++) {
+        const uint16_t *row = &src[y * sw];
+        for (int sy = 0; sy < scale; sy++) {
+            uint16_t *dst = &frame640[(y * scale + sy) * 640];
+            for (int x = 0; x < sw; x++) {
+                uint16_t p = row[x];
+                for (int sx = 0; sx < scale; sx++) dst[x * scale + sx] = p;
+            }
+        }
+    }
+}
+
+/* vis_ring.h — radial waveform ring helper (v19 feed).
+ *
+ * The classic MilkDrop waveform shape: the audio waveform drawn
+ * as a glowing closed ring that pulses and morphs with the beat.
+ * Used by WAVEFORM (the ring on its own) and MILKDROP (the ring
+ * on top of the warp background).
+ *
+ * The ring reads vis_wave[]/vis_wave_wr exactly like the port's
+ * SCOPE does (the last 1280 samples, stride 10, giving n samples
+ * around the ring). In the harness vis_wave[] is synthesised from
+ * vis_bar (see vis_common.h); in the port it is the real PCM ring
+ * fed by vis_feed().
+ *
+ * Vertex i sits at angle rot + i/n * 2pi, radius r0 + sample*55
+ * + a star modulation (16 * sin(angle * lobes) * (0.4 + env*0.6))
+ * — the lobes (3..8) are stepped on the beat by the caller, so
+ * the star shape morphs in time with the music. The ring breathes
+ * with env (the caller folds that into r0) and rotates slowly
+ * (the caller advances rot). The colour cycles around the ring by
+ * part hue, offset by hue_rot. The ring is drawn as dim discs at
+ * each vertex (the glow) with bright segments between them.
+ *
+ * For the port (v19 builder): paste this helper into part_vis.c
+ * above the new modes (it uses only vis_wave[]/vis_wave_wr,
+ * vis_disc/vis_line and r36s_vis_part_col(), which are already
+ * there). n must be <= 160.
+ */
+#pragma once
+
+static void vis_ring_draw(int cx, int cy, int r0, int n, float rot,
+                          int lobes, float env, int hue_rot)
+{
+    int px[160], py[160];
+    if (n > 160) n = 160;
+    for (int i = 0; i < n; i++) {
+        int idx = (vis_wave_wr - 1280 + i * 10) & 2047;
+        float s = (float)vis_wave[idx] / 32768.0f;
+        float th = rot + (float)i * 2.0f * (float)M_PI / (float)n;
+        float r = (float)r0 + s * 55.0f
+                + 16.0f * sinf(th * (float)lobes) * (0.4f + env * 0.6f);
+        px[i] = cx + (int)(r * cosf(th));
+        py[i] = cy + (int)(r * sinf(th));
+    }
+    /* glow: dim discs at each vertex */
+    for (int i = 0; i < n; i++) {
+        uint16_t c = r36s_vis_part_col((i * 6 / n + hue_rot) % 6, 120);
+        vis_disc(px[i], py[i], 2, c);
+    }
+    /* bright core: segments between the vertices */
+    for (int i = 0; i < n; i++) {
+        int j = (i + 1) % n;
+        uint16_t c = r36s_vis_part_col((i * 6 / n + hue_rot) % 6, 255);
+        vis_line(px[i], py[i], px[j], py[j], c);
+    }
+}
+
 /* --- modes: A cycles them while VIS is on (see ev_key); the script
  * "vmode" action does the same for the qemu proof. Persists for the
  * session. --- */
 enum { VIS_SPECTRUM, VIS_SCOPE, VIS_PLASMA, VIS_VECTOR, VIS_PLANETS, VIS_ORGANIC,
-       VIS_TUNNEL, VIS_STARFIELD, VIS_KALEIDOSCOPE, VIS_FIRE, VIS_RADIAL, VIS_WAVE, VIS_GOOM, VIS_NMODES };
+       VIS_TUNNEL, VIS_STARFIELD, VIS_KALEIDOSCOPE, VIS_FIRE, VIS_RADIAL, VIS_WAVE, VIS_GOOM,
+       VIS_SYNTHWAVE, VIS_RADAR, VIS_INVADERS, VIS_MAZE, VIS_VECTCUBE, VIS_HELIX, VIS_VORTEX, VIS_LISSAJOUS,
+       VIS_WARP, VIS_WAVEFORM, VIS_MILKDROP, VIS_MATRIX, VIS_CONWAY, VIS_NMODES };
 static int vis_mode;
 static const char *vis_mode_names[VIS_NMODES] =
     { "SPECTRUM", "SCOPE", "PLASMA", "VECTOR", "PLANETS", "ORGANIC",
-      "TUNNEL", "STARFIELD", "KALEIDOSCOPE", "FIRE", "RADIAL", "WAVE", "GOOM" };
+      "TUNNEL", "STARFIELD", "KALEIDOSCOPE", "FIRE", "RADIAL", "WAVE", "GOOM",
+      "SYNTHWAVE", "RADAR", "INVADERS", "MAZE", "VECTCUBE", "HELIX", "VORTEX", "LISSAJOUS",
+      "WARP", "WAVEFORM", "MILKDROP", "MATRIX", "CONWAY" };
 static const char *vis_mode_name(void) { return vis_mode_names[vis_mode]; }
 static void vis_mode_cycle(void)
 {
@@ -1951,6 +2307,1510 @@ static void vis_render_goom(void)
     }
 }
 /* --- the frame: 640x480, drawn with the live panel's helpers. --- */
+/* vis_synthwave.c — SYNTHWAVE mode (v19 feed).
+ * The classic synthwave meme: a car on a scrolling road.
+ *
+ * Picture (content area y 26..360, horizon at y 200):
+ *   - a striped synthwave sun on the horizon (magenta fading to
+ *     gold, with horizontal stripe gaps that widen toward the
+ *     bottom — the classic look), pulsing gently with the beat;
+ *   - two mountain ridgelines (dim violet far, dim blue near) along
+ *     the horizon, drawn as filled polygons from a fixed peak table;
+ *   - a perspective road grid on the ground: depth rows that rush
+ *     toward the viewer (scroll speed follows the beat and the
+ *     level) and vertical lines fanning from the vanishing point,
+ *     in cyan; the two road edges are highlighted in acid;
+ *   - a simple car silhouette at the bottom centre (line art:
+ *     body, cabin, wheels, tail lights), bouncing a few pixels on
+ *     the beat.
+ * Palette: the firmware's part hues + the synthwave pink/gold sun.
+ * All line/polygon drawing — cheap (a few hundred line/span writes
+ * plus the sun's ~6k span pixels).
+ *
+ * Port integration (v19 builder): function signature
+ *   static void vis_render_synthwave(float env)
+ * env is the port's beat envelope (1 just after the beat, falling
+ * as u*u). Slots into the A-cycle after GOOM as mode 13, with the
+ * name "SYNTHWAVE" in vis_mode_names[]. Uses only names already in
+ * part_vis.c (fpx/frect/vis_line/vis_polyfill — vis_polyfill must
+ * be added to part_vis.c too, or the car/mountain polygons drawn
+ * with the existing helpers; the harness provides it in
+ * vis_common.h).
+ */
+static float vis_synth_scroll;
+static const int vis_synth_peaks[16] = { 14, 26, 10, 22, 30, 12, 20, 28, 8, 24, 16, 30, 12, 22, 10, 18 };
+
+static void vis_render_synthwave(float env)
+{
+    const int HY = 200;   /* horizon */
+    float level = vis_level();
+    /* --- sun: centre (320,148), R 58. Magenta above the centre,
+     * gold below; stripe gaps below the centre widen downwards. --- */
+    {
+        int scx = 320, scy = 148, R = 58 + (int)(env * 4.0f);
+        for (int y = scy - R; y <= scy + R; y++) {
+            if (y < 26 || y > HY) continue;
+            int dy = y - scy;
+            int hw = (int)sqrtf((float)(R * R - dy * dy));
+            if (hw <= 0) continue;
+            if (dy > 0) {
+                /* stripe gaps: period grows with depth below centre */
+                int per = 8 + dy / 5;
+                if ((dy % per) < 3) continue;
+            }
+            uint16_t c = dy < 0 ? r36s_vis_part_col(0, 255)   /* magenta top */
+                                : r36s_vis_part_col(4, 255);  /* gold bottom */
+            frect(scx - hw, y, 2 * hw + 1, 1, c);
+        }
+    }
+    /* --- mountains: two ridgelines, filled to the horizon. --- */
+    {
+        for (int ridge = 0; ridge < 2; ridge++) {
+            int base_h = ridge == 0 ? 30 : 16;
+            uint16_t c = r36s_vis_part_col(ridge == 0 ? 1 : 5, ridge == 0 ? 110 : 70);
+            int prev_x = 0, prev_y = HY;
+            for (int x = 0; x <= 640; x += 40) {
+                int pk = vis_synth_peaks[(x / 40 + ridge * 5) % 16];
+                int h = base_h * pk / 30;
+                int y = HY - h;
+                /* fill the triangle-ish span between the previous
+                 * peak and this one down to the horizon */
+                int xs[4] = { prev_x, x, x, prev_x };
+                int ys[4] = { prev_y, y, HY, HY };
+                vis_polyfill(xs, ys, 4, c);
+                prev_x = x; prev_y = y;
+            }
+        }
+        frect(0, HY, 640, 1, dim565(r36s_vis_part_col(2, 160)));
+    }
+    /* --- road grid: scroll rushes with the beat + level. --- */
+    vis_synth_scroll += 0.05f + env * 0.22f + level * 0.06f;
+    if (vis_synth_scroll >= 9.0f) vis_synth_scroll -= 9.0f;
+    {
+        /* depth rows: d in [0,9) wraps as it rushes; y accelerates
+         * toward the viewer (perspective). */
+        for (int i = 0; i < 9; i++) {
+            float d = fmodf((float)i + vis_synth_scroll, 9.0f);
+            float f = 1.0f - 1.0f / (d + 1.0f);   /* 0 at horizon .. 0.9 near */
+            int y = HY + (int)((360 - HY) * f);
+            int v = 60 + (int)(d * 20.0f);
+            if (v > 255) v = 255;
+            frect(0, y, 640, 1, r36s_vis_part_col(2, v));
+        }
+        /* vertical lines fanning from the vanishing point */
+        for (int k = -6; k <= 6; k++) {
+            int xb = 320 + k * 110;
+            uint16_t c = (k == -2 || k == 2)
+                ? r36s_vis_part_col(3, 255)   /* road edges, acid */
+                : r36s_vis_part_col(2, 150);  /* grid, cyan */
+            vis_line(320 + k * 6, HY, xb, 360, c);
+        }
+    }
+    /* --- car: rear view, bottom centre, bounces on the beat. --- */
+    {
+        int bounce = (int)(env * 5.0f);
+        int by = 330 - bounce;   /* body top */
+        uint16_t edge = C_TEXT, fill = r36s_vis_part_col(5, 40);
+        /* body */
+        int bx[4] = { 272, 368, 368, 272 };
+        int byy[4] = { by, by, by + 22, by + 22 };
+        vis_polyfill(bx, byy, 4, fill);
+        vis_line(272, by, 368, by, edge);
+        vis_line(272, by + 22, 368, by + 22, edge);
+        vis_line(272, by, 272, by + 22, edge);
+        vis_line(368, by, 368, by + 22, edge);
+        /* cabin */
+        int cx[4] = { 292, 348, 340, 300 };
+        int cy[4] = { by, by, by - 18, by - 18 };
+        vis_polyfill(cx, cy, 4, fill);
+        vis_line(292, by, 300, by - 18, edge);
+        vis_line(348, by, 340, by - 18, edge);
+        vis_line(300, by - 18, 340, by - 18, edge);
+        /* wheels */
+        vis_disc(292, by + 22, 7, r36s_vis_part_col(1, 60));
+        vis_disc(348, by + 22, 7, r36s_vis_part_col(1, 60));
+        vis_circle(292, by + 22, 7, edge);
+        vis_circle(348, by + 22, 7, edge);
+        /* tail lights (red, bright on the beat) */
+        uint16_t tl = r36s_vis_part_col(0, 150 + (int)(env * 105.0f));
+        vis_disc(282, by + 8, 3, tl);
+        vis_disc(358, by + 8, 3, tl);
+    }
+}
+
+/* vis_radar.c — RADAR mode (v19 feed).
+ * A WW2 phosphor-green radar scope.
+ *
+ * Picture: a circular scope centred (320,193), radius 155, with
+ * range rings, a crosshair and bearing ticks — all phosphor green.
+ * A radial sweep line rotates (one full rotation per 6 beats, so
+ * the sweep speed is tied to the tempo); a short afterglow wedge
+ * trails behind it. Targets (blips) spawn ON THE BEAT at a random
+ * bearing and range and fade with phosphor persistence; when the
+ * sweep passes over a blip it flashes bright again, then decays —
+ * the classic radar behaviour.
+ *
+ * Basis: the cube library's renderPhosphorRadar (CubeFXWeb) — a
+ * diagonal sweep (x+y == sweep) on a 5x5 layer, Manhattan range
+ * rings (distance 2 and 3), a bright centre and a fixed blinking
+ * blip at (4,1). This mode is the same idea scaled up to a real
+ * scope: a true rotating radial sweep, circular range rings, and
+ * beat-spawned blips with phosphor decay instead of one fixed blip.
+ * The phosphor colour is P1 green (a touch of yellow in the green),
+ * monochrome — the only monochrome mode, which is the point: it
+ * reads as a radar, not as another part-hue picture.
+ *
+ * Cost: trivial — a 128-point circle, 3 rings, a crosshair, ~6
+ * sweep lines and up to 12 small discs per frame.
+ *
+ * Port integration (v19 builder): function signature
+ *   static void vis_render_radar(float env, int beat)
+ * env is the port's beat envelope; beat is 1 on the frame the beat
+ * index advances (the return value of vis_beat_update() — render_vis
+ * currently discards it, so capture it and pass it to the modes
+ * that need it). Slots into the A-cycle after SYNTHWAVE as mode 14,
+ * name "RADAR". Uses only names already in part_vis.c.
+ */
+static float vis_radar_ang;
+#define VIS_RADAR_MAXBLIPS 12
+static float vis_radar_blip_ang[VIS_RADAR_MAXBLIPS];
+static float vis_radar_blip_r[VIS_RADAR_MAXBLIPS];
+static float vis_radar_blip_b[VIS_RADAR_MAXBLIPS];
+static int vis_radar_nblips;
+static uint32_t vis_radar_seed = 777u;
+static uint32_t vis_radar_rand(void)
+{
+    vis_radar_seed = vis_radar_seed * 1664525u + 1013904223u;
+    return vis_radar_seed >> 8;
+}
+/* P1 phosphor green: green with a touch of yellow. v 0..255. */
+static uint16_t vis_radar_phos(int v)
+{
+    if (v < 0) v = 0;
+    if (v > 255) v = 255;
+    int r = v * 11 / 255, g = v * 63 / 255;
+    return (uint16_t)((r << 11) | (g << 5));
+}
+
+static void vis_render_radar(float env, int beat)
+{
+    const int cx = 320, cy = 193, R = 155;
+    (void)env;
+    /* --- scope furniture: rings, crosshair, bearing ticks. --- */
+    vis_circle(cx, cy, R, vis_radar_phos(200));
+    vis_circle(cx, cy, R / 3, vis_radar_phos(70));
+    vis_circle(cx, cy, 2 * R / 3, vis_radar_phos(70));
+    vis_line(cx - R, cy, cx + R, cy, vis_radar_phos(60));
+    vis_line(cx, cy - R, cx, cy + R, vis_radar_phos(60));
+    for (int i = 0; i < 12; i++) {
+        float a = 2.0f * (float)M_PI * (float)i / 12.0f;
+        int x0 = cx + (int)((R - 8) * cosf(a)), y0 = cy + (int)((R - 8) * sinf(a));
+        int x1 = cx + (int)(R * cosf(a)), y1 = cy + (int)(R * sinf(a));
+        vis_line(x0, y0, x1, y1, vis_radar_phos(140));
+    }
+    /* --- sweep: one rotation per 6 beats (tempo-tied). At 136 BPM
+     * a beat is 13.24 frames at 30 fps, so one rotation is ~79
+     * frames (~2.6 s). --- */
+    vis_radar_ang += 2.0f * (float)M_PI / (6.0f * 30.0f * 60.0f / 136.0f);
+    if (vis_radar_ang > 2.0f * (float)M_PI) vis_radar_ang -= 2.0f * (float)M_PI;
+    /* afterglow wedge: 5 trailing lines, fading */
+    for (int k = 5; k >= 1; k--) {
+        float a = vis_radar_ang - k * 0.07f;
+        int x1 = cx + (int)(R * cosf(a)), y1 = cy + (int)(R * sinf(a));
+        vis_line(cx, cy, x1, y1, vis_radar_phos(30 + (6 - k) * 14));
+    }
+    {
+        int x1 = cx + (int)(R * cosf(vis_radar_ang));
+        int y1 = cy + (int)(R * sinf(vis_radar_ang));
+        vis_line(cx, cy, x1, y1, vis_radar_phos(255));
+    }
+    vis_disc(cx, cy, 4, vis_radar_phos(255));
+    /* --- blips: spawn on the beat, decay with phosphor
+     * persistence; the sweep repaints a blip when it passes it. --- */
+    if (beat) {
+        for (int s = 0; s < 2; s++) {
+            if (vis_radar_nblips < VIS_RADAR_MAXBLIPS) {
+                int i = vis_radar_nblips++;
+                vis_radar_blip_ang[i] = (float)(vis_radar_rand() % 6283) / 1000.0f;
+                vis_radar_blip_r[i] = 20.0f + (float)(vis_radar_rand() % 130);
+                vis_radar_blip_b[i] = 255.0f;
+            }
+        }
+    }
+    for (int i = 0; i < vis_radar_nblips; i++) {
+        /* sweep repaint: angular difference to the sweep line */
+        float d = vis_radar_ang - vis_radar_blip_ang[i];
+        while (d > (float)M_PI) d -= 2.0f * (float)M_PI;
+        while (d < -(float)M_PI) d += 2.0f * (float)M_PI;
+        if (d > 0.0f && d < 0.12f) vis_radar_blip_b[i] = 255.0f;
+        vis_radar_blip_b[i] *= 0.982f;   /* phosphor decay (~2-3 s) */
+        int bx = cx + (int)(vis_radar_blip_r[i] * cosf(vis_radar_blip_ang[i]));
+        int by = cy + (int)(vis_radar_blip_r[i] * sinf(vis_radar_blip_ang[i]));
+        int b = (int)vis_radar_blip_b[i];
+        if (b > 8) {
+            vis_disc(bx, by, 5, vis_radar_phos(b / 4));   /* halo */
+            vis_disc(bx, by, 3, vis_radar_phos(b));
+        }
+    }
+    /* drop dead blips */
+    int w = 0;
+    for (int i = 0; i < vis_radar_nblips; i++) {
+        if (vis_radar_blip_b[i] > 8.0f) {
+            vis_radar_blip_ang[w] = vis_radar_blip_ang[i];
+            vis_radar_blip_r[w] = vis_radar_blip_r[i];
+            vis_radar_blip_b[w] = vis_radar_blip_b[i];
+            w++;
+        }
+    }
+    vis_radar_nblips = w;
+}
+
+/* vis_invaders.c — INVADERS mode (v19 feed).
+ * Space Invaders to the beat.
+ *
+ * Picture: the classic 5x11 formation (squid on top, crabs in the
+ * middle, octopuses at the bottom), drawn as blocky pixel sprites
+ * scaled 2x, one part hue per row. The formation STEPS on every
+ * beat — sideways, and down a row + reversing when it hits the
+ * edge, exactly like the arcade game. The invaders flash bright on
+ * the beat and animate their legs (two frames, alternating per
+ * beat). A player ship at the bottom sways with the bass and fires
+ * a laser bolt every 4th beat; a hit flashes the invader white
+ * with a small explosion.
+ *
+ * Basis: the cube library's pattern 18 (renderInvaders) — two
+ * 6-voxel invaders stepping every 360 ms, reversing at the edges
+ * and stepping one layer deeper (invaderDepth), with a red laser
+ * voxel cycling up. This mode is the same march logic with the
+ * BEAT as the step clock and a full 5x11 arcade formation instead
+ * of two voxels. The invaders use the part hues (one per row)
+ * rather than the cube's green: green would collide with RADAR's
+ * monochrome phosphor green, and the part hues tie the formation
+ * to the port's palette.
+ *
+ * Cost: 55 sprites x ~40 lit pixels x 2x2 stamps ≈ 9k pixel writes
+ * per frame — cheap.
+ *
+ * Port integration (v19 builder): function signature
+ *   static void vis_render_invaders(float env, int beat)
+ * beat is 1 on the frame the beat index advances (the return value
+ * of vis_beat_update()). Slots into the A-cycle after RADAR as
+ * mode 15, name "INVADERS". Uses only names already in part_vis.c.
+ */
+static const char *vis_inv_squid_a[8] = {
+    "...XX...", "..XXXX..", ".XXXXXX.", "XX.XX.XX",
+    "XXXXXXXX", "..X..X..", ".X.XX.X.", "X.X..X.X" };
+static const char *vis_inv_squid_b[8] = {
+    "...XX...", "..XXXX..", ".XXXXXX.", "XX.XX.XX",
+    "XXXXXXXX", "..X..X..", "X.XX.XX.", ".X....X." };
+static const char *vis_inv_crab_a[8] = {
+    "..X.....X..", "...X...X...", "..XXXXXXX..", ".XX.XXX.XX.",
+    "XXXXXXXXXXX", "X.XXXXXXX.X", "X.X.....X.X", "...XX.XX..." };
+static const char *vis_inv_crab_b[8] = {
+    "..X.....X..", "X..X...X..X", "X.XXXXXXX.X", ".XX.XXX.XX.",
+    "XXXXXXXXXXX", ".XXXXXXX.X.", "..X.....X..", ".X.......X." };
+static const char *vis_inv_oct_a[8] = {
+    "....XXXX....", ".XXXXXXXXXX.", "XXXXXXXXXXXX", "XXX..XX..XXX",
+    "XXXXXXXXXXXX", "...X.XX.X...", "..X..XX..X..", ".X...XX...X." };
+static const char *vis_inv_oct_b[8] = {
+    "....XXXX....", ".XXXXXXXXXX.", "XXXXXXXXXXXX", "XXX..XX..XXX",
+    "XXXXXXXXXXXX", "....X..X....", "...X.XX.X...", "..X......X.." };
+
+static int vis_inv_fx = 158;   /* formation left edge */
+static int vis_inv_fy = 60;    /* formation top edge */
+static int vis_inv_dir = 1;
+static int vis_inv_frame;      /* leg animation frame, toggles per beat */
+static int vis_inv_beat_n;
+static int vis_inv_hit_r = -1, vis_inv_hit_c = -1, vis_inv_hit_ttl;
+static int vis_inv_bolt_y = -1;   /* -1 = no bolt in flight */
+
+static void vis_inv_draw_sprite(const char **bmp, int w, int x, int y, uint16_t c)
+{
+    for (int r = 0; r < 8; r++)
+        for (int col = 0; col < w; col++)
+            if (bmp[r][col] == 'X')
+                frect(x + col * 2, y + r * 2, 2, 2, c);
+}
+
+static void vis_render_invaders(float env, int beat)
+{
+    const int PITCH_X = 30, PITCH_Y = 26;
+    const int FORM_W = 10 * PITCH_X + 24;   /* 324 */
+    /* --- march: one step per beat; reverse + descend at the edge. --- */
+    if (beat) {
+        vis_inv_beat_n++;
+        vis_inv_frame ^= 1;
+        int nx = vis_inv_fx + vis_inv_dir * 10;
+        if (nx < 36 || nx + FORM_W > 604) {
+            vis_inv_dir = -vis_inv_dir;
+            vis_inv_fy += 18;
+            if (vis_inv_fy > 260) vis_inv_fy = 60;   /* reached the bottom: reset */
+        } else {
+            vis_inv_fx = nx;
+        }
+        if (vis_inv_beat_n % 4 == 0 && vis_inv_bolt_y < 0)
+            vis_inv_bolt_y = 336;   /* fire the laser from the ship */
+    }
+    int v = 190 + (int)(env * 65.0f);
+    for (int r = 0; r < 5; r++) {
+        const char **bmp;
+        int w;
+        if (r == 0) { bmp = vis_inv_frame ? vis_inv_squid_b : vis_inv_squid_a; w = 8; }
+        else if (r < 3) { bmp = vis_inv_frame ? vis_inv_crab_b : vis_inv_crab_a; w = 11; }
+        else { bmp = vis_inv_frame ? vis_inv_oct_b : vis_inv_oct_a; w = 12; }
+        uint16_t c = r36s_vis_part_col(r, v);
+        for (int col = 0; col < 11; col++) {
+            int x = vis_inv_fx + col * PITCH_X + (24 - w * 2) / 2;
+            int y = vis_inv_fy + r * PITCH_Y;
+            if (r == vis_inv_hit_r && col == vis_inv_hit_c && vis_inv_hit_ttl > 0)
+                vis_inv_draw_sprite(bmp, w, x, y, C_TEXT);   /* hit: flash white */
+            else
+                vis_inv_draw_sprite(bmp, w, x, y, c);
+        }
+    }
+    if (vis_inv_hit_ttl > 0) {
+        vis_inv_hit_ttl--;
+        if (vis_inv_hit_r >= 0 && vis_inv_hit_c >= 0) {
+            int ex = vis_inv_fx + vis_inv_hit_c * PITCH_X + 12;
+            int ey = vis_inv_fy + vis_inv_hit_r * PITCH_Y + 8;
+            vis_disc(ex, ey, 7, r36s_vis_part_col(4, 255));
+            vis_disc(ex, ey, 3, C_TEXT);
+        }
+        if (vis_inv_hit_ttl == 0) { vis_inv_hit_r = -1; vis_inv_hit_c = -1; }
+    }
+    /* --- player ship: sways with the bass. --- */
+    {
+        int sx = 320 + (int)((vis_bar[0] - 0.5f) * 30.0f);
+        int sy = 345;
+        int px[6] = { sx - 18, sx + 18, sx + 18, sx + 8, sx - 8, sx - 18 };
+        int py[6] = { sy, sy, sy - 8, sy - 8, sy - 16, sy - 8 };
+        /* (a simple ship: base bar + cabin) */
+        frect(sx - 18, sy - 8, 36, 8, C_TEXT);
+        vis_line(sx - 8, sy - 8, sx, sy - 16, C_TEXT);
+        vis_line(sx + 8, sy - 8, sx, sy - 16, C_TEXT);
+        vis_line(sx - 8, sy - 16, sx + 8, sy - 16, C_TEXT);
+        (void)px; (void)py;
+    }
+    /* --- laser bolt: flies up, hits the lowest invader in its column. --- */
+    if (vis_inv_bolt_y >= 0) {
+        int bx = 320 + (int)((vis_bar[0] - 0.5f) * 30.0f);
+        vis_inv_bolt_y -= 14;
+        frect(bx - 1, vis_inv_bolt_y, 2, 14, r36s_vis_part_col(3, 255));
+        if (vis_inv_bolt_y <= vis_inv_fy + 4 * PITCH_Y + 16) {
+            int col = (bx - vis_inv_fx) / PITCH_X;
+            if (col >= 0 && col < 11) {
+                int r = (vis_inv_bolt_y - vis_inv_fy) / PITCH_Y;
+                if (r < 0) r = 0;
+                if (r > 4) r = 4;
+                vis_inv_hit_r = r; vis_inv_hit_c = col; vis_inv_hit_ttl = 8;
+            }
+            vis_inv_bolt_y = -1;
+        }
+        if (vis_inv_bolt_y < 26) vis_inv_bolt_y = -1;
+    }
+}
+
+/* vis_maze.c — MAZE mode (v19 feed).
+ * 3D Monster Maze (the ZX Spectrum classic), first-person.
+ *
+ * Picture: a raycast maze at low internal resolution — 160 columns
+ * (one ray per column, 4 px wide each), FOV 60 deg, DDA through a
+ * fixed 16x16 map. The viewer auto-walks forward (faster on the
+ * beat); at a junction it picks a random open direction and turns
+ * smoothly. Wall slices are shaded by distance in the firmware's
+ * part hues (hue by cell, brightness falling with distance), so the
+ * corridors read as coloured neon walls.
+ *
+ * The T-Rex: a monster silhouette stands at the end of the corridor
+ * ahead (drawn as a filled polygon, scaled by its distance). It
+ * stalks closer on every beat; when it is close (under ~1.5 cells)
+ * it turns bright red and swells — the warning. If the player turns
+ * away or the corridor changes, the Rex falls back to the far end
+ * of the new corridor.
+ *
+ * Cost: 160 rays x DDA (a handful of steps each) + 160 slice rects
+ * + one polygon fill — a few thousand operations per frame.
+ *
+ * Port integration (v19 builder): function signature
+ *   static void vis_render_maze(float env, int beat)
+ * env is the port's beat envelope; beat is 1 on the frame the beat
+ * index advances. Slots into the A-cycle after INVADERS as mode 16,
+ * name "MAZE". Uses only names already in part_vis.c, plus
+ * vis_polyfill (add it to part_vis.c with the mode, or draw the Rex
+ * with the existing helpers).
+ */
+#define VIS_MAZE_N 16
+static const char *vis_maze_map[VIS_MAZE_N] = {
+    "1111111111111111",
+    "1000001000000001",
+    "1011101011111101",
+    "1010001000000101",
+    "1010111110100101",
+    "1000100000100001",
+    "1110101110111101",
+    "1000101000000101",
+    "1011101011100101",
+    "1010000010100001",
+    "1010111010111101",
+    "1000100000100001",
+    "1110101110101111",
+    "1000001000000001",
+    "1011111111111101",
+    "1111111111111111",
+};
+static float vis_maze_px = 1.5f, vis_maze_py = 1.5f;   /* player, cell units */
+static float vis_maze_ang;        /* heading, radians */
+static float vis_maze_tang;       /* target heading (turns smoothly) */
+static float vis_maze_rex = 6.0f; /* Rex distance ahead, cells */
+static uint32_t vis_maze_seed = 4242u;
+static uint32_t vis_maze_rand(void)
+{
+    vis_maze_seed = vis_maze_seed * 1664525u + 1013904223u;
+    return vis_maze_seed >> 8;
+}
+static int vis_maze_wall(int cx, int cy)
+{
+    if (cx < 0 || cy < 0 || cx >= VIS_MAZE_N || cy >= VIS_MAZE_N) return 1;
+    return vis_maze_map[cy][cx] == '1';
+}
+/* T-Rex silhouette, facing left, in a 100x100 box. Classic Monster
+ * Maze Rex: big head with an open jaw, body, two legs, tail. */
+static const int vis_maze_rex_px[18] = { 4, 14, 26, 34, 30, 44, 58, 74, 96, 82, 66, 60, 54, 50, 38, 30, 16, 8 };
+static const int vis_maze_rex_py[18] = { 22, 10, 8, 16, 26, 30, 18, 12, 4, 22, 34, 52, 96, 96, 96, 78, 60, 40 };
+
+static void vis_render_maze(float env, int beat)
+{
+    /* --- auto-walk: forward, faster on the beat; turn at walls. --- */
+    float speed = 0.030f + env * 0.045f;
+    /* ease the heading toward the target */
+    float da = vis_maze_tang - vis_maze_ang;
+    while (da > (float)M_PI) da -= 2.0f * (float)M_PI;
+    while (da < -(float)M_PI) da += 2.0f * (float)M_PI;
+    vis_maze_ang += da * 0.12f;
+    float nx = vis_maze_px + cosf(vis_maze_ang) * speed;
+    float ny = vis_maze_py + sinf(vis_maze_ang) * speed;
+    if (!vis_maze_wall((int)nx, (int)vis_maze_py)) vis_maze_px = nx;
+    if (!vis_maze_wall((int)vis_maze_px, (int)ny)) vis_maze_py = ny;
+    /* if the cell ahead is a wall, pick a random open direction */
+    {
+        int ax = (int)(vis_maze_px + cosf(vis_maze_ang) * 0.6f);
+        int ay = (int)(vis_maze_py + sinf(vis_maze_ang) * 0.6f);
+        if (vis_maze_wall(ax, ay)) {
+            /* try left, right, back — in a random order */
+            float opts[3] = { vis_maze_ang + (float)M_PI / 2.0f,
+                              vis_maze_ang - (float)M_PI / 2.0f,
+                              vis_maze_ang + (float)M_PI };
+            int start = vis_maze_rand() % 3;
+            for (int k = 0; k < 3; k++) {
+                float a = opts[(start + k) % 3];
+                int tx = (int)(vis_maze_px + cosf(a) * 0.6f);
+                int ty = (int)(vis_maze_py + sinf(a) * 0.6f);
+                if (!vis_maze_wall(tx, ty)) { vis_maze_tang = a; break; }
+            }
+        }
+    }
+    /* --- the Rex stalks closer on every beat. --- */
+    if (beat) vis_maze_rex -= 0.15f;
+    if (vis_maze_rex < 0.8f) vis_maze_rex = 0.8f;
+    /* --- raycast: 160 columns, FOV 60 deg. --- */
+    int rex_screen_x = -1, rex_h = 0;
+    for (int col = 0; col < 160; col++) {
+        float ca = vis_maze_ang + ((float)col / 159.0f - 0.5f) * (float)M_PI / 3.0f;
+        float dx = cosf(ca), dy = sinf(ca);
+        /* DDA */
+        int mapx = (int)vis_maze_px, mapy = (int)vis_maze_py;
+        float ddx = dx == 0.0f ? 1e9f : fabsf(1.0f / dx);
+        float ddy = dy == 0.0f ? 1e9f : fabsf(1.0f / dy);
+        int stepx = dx < 0 ? -1 : 1, stepy = dy < 0 ? -1 : 1;
+        float sdx = dx < 0 ? (vis_maze_px - mapx) * ddx : (mapx + 1.0f - vis_maze_px) * ddx;
+        float sdy = dy < 0 ? (vis_maze_py - mapy) * ddy : (mapy + 1.0f - vis_maze_py) * ddy;
+        int side = 0, hit = 0;
+        float dist = 0.0f;
+        for (int i = 0; i < 32 && !hit; i++) {
+            if (sdx < sdy) { sdx += ddx; mapx += stepx; side = 0; dist = sdx - ddx; }
+            else { sdy += ddy; mapy += stepy; side = 1; dist = sdy - ddy; }
+            if (vis_maze_wall(mapx, mapy)) hit = 1;
+        }
+        if (!hit) dist = 32.0f;
+        dist *= cosf(ca - vis_maze_ang);   /* fish-eye correction */
+        if (dist < 0.05f) dist = 0.05f;
+        int h = (int)(240.0f / dist);
+        if (h > 334) h = 334;
+        int y0 = 193 - h / 2, y1 = 193 + h / 2;
+        if (y0 < 26) y0 = 26;
+        if (y1 > 360) y1 = 360;
+        int v = 255 - (int)(dist * 16.0f);
+        if (v < 40) v = 40;
+        uint16_t c = r36s_vis_part_col((mapx + mapy) % 6, v);
+        if (side) c = dim565(c);   /* E/W walls darker than N/S */
+        frect(col * 4, y0, 4, y1 - y0 + 1, c);
+        /* the centre column is the corridor ahead — the Rex stands there */
+        if (col == 80) {
+            rex_screen_x = col * 4 + 2;
+            rex_h = h;
+            /* the Rex's distance is the centre-ray distance, clamped
+             * by how close it has stalked */
+            if (dist < vis_maze_rex) vis_maze_rex = dist;
+        }
+    }
+    /* --- the Rex: silhouette at the end of the corridor ahead,
+     * scaled by its stalked distance; red + swollen when close. --- */
+    {
+        float d = vis_maze_rex;
+        int h = (int)(170.0f / d);
+        if (h > 300) h = 300;
+        int w = h * 100 / 100;
+        int cx = rex_screen_x >= 0 ? rex_screen_x : 320;
+        int top = 193 + 60 - h;   /* feet near the bottom of the view */
+        if (top < 26) top = 26;
+        int px[18], py[18];
+        for (int i = 0; i < 18; i++) {
+            px[i] = cx - w / 2 + vis_maze_rex_px[i] * w / 100;
+            py[i] = top + vis_maze_rex_py[i] * h / 100;
+        }
+        int close = d < 1.5f;
+        uint16_t rc = close ? r36s_vis_part_col(0, 255)   /* warning red */
+                            : r36s_vis_part_col(1, 90);   /* dim violet silhouette */
+        /* a dark body with a bright rim reads better than a flat fill */
+        vis_polyfill(px, py, 18, r36s_vis_part_col(1, 30));
+        for (int i = 0; i < 18; i++) {
+            int j = (i + 1) % 18;
+            vis_line(px[i], py[i], px[j], py[j], rc);
+        }
+        /* glowing eyes */
+        int ex = cx - w / 2 + (int)(18.0f * w / 100.0f);
+        int ey = top + (int)(16.0f * h / 100.0f);
+        vis_disc(ex, ey, 2, close ? C_TEXT : r36s_vis_part_col(4, 255));
+        if (close) {
+            /* warning flash: a red bar across the top of the picture */
+            frect(0, 26, 640, 3, r36s_vis_part_col(0, 255));
+            frect(0, 357, 640, 3, r36s_vis_part_col(0, 255));
+        }
+        (void)rex_h;
+    }
+}
+
+/* vis_vectcube.c — VECTCUBE mode (v19 feed).
+ * Cube pattern 01, Red Vector Cube, as a flat plasma projection.
+ *
+ * The cube library's renderRedVectorCube rotates a 3x3x3 wireframe
+ * (rotateInverse over the 5x5x5 voxel grid, lighting the voxels
+ * near the cube's edges) and tumbles it on three axes. This mode is
+ * the same shape at 640x480: the 12 edges of a cube, sampled at 13
+ * points each (156 balls), rotated on three axes and perspective-
+ * projected. Each point is stamped as a plasma ball (vis_plasma.h),
+ * so where the edges cross the balls merge into glowing tubes —
+ * the wireframe reads as a flowing plasma cube, not a grid of dots.
+ *
+ * Beat: the rotation speeds up on the beat and the whole cube
+ * breathes (its scale pulses with env) — the Pulse Cube (pattern
+ * 24) idea folded in, so the cube is not just tumbling but
+ * pounding. Each edge takes one part hue, so the tumbling cube
+ * reads as a rainbow wireframe and overlapping balls of different
+ * hues merge additively into new colours.
+ *
+ * Cost: 12 edges x 13 samples = 156 balls (large sprite near,
+ * medium far) — ~150k additive operations per frame. See the README
+ * cost table.
+ *
+ * Port integration (v19 builder): function signature
+ *   static void vis_render_vectcube(float env)
+ * env is the port's beat envelope. vis_plasma.h's helper must be
+ * pasted into part_vis.c above the new modes (it uses only
+ * fpx/frame640). Slots into the A-cycle after MAZE as mode 17,
+ * name "VECTCUBE". Uses only names already in part_vis.c, plus
+ * vis_pball_stamp().
+ */
+
+static float vis_vc_ax, vis_vc_ay, vis_vc_az;
+/* the 8 vertices, half-size 1 */
+static const float vis_vc_v[8][3] = {
+    { -1, -1, -1 }, { 1, -1, -1 }, { 1, 1, -1 }, { -1, 1, -1 },
+    { -1, -1, 1 }, { 1, -1, 1 }, { 1, 1, 1 }, { -1, 1, 1 },
+};
+/* the 12 edges, as vertex pairs */
+static const int vis_vc_e[12][2] = {
+    { 0, 1 }, { 1, 2 }, { 2, 3 }, { 3, 0 },
+    { 4, 5 }, { 5, 6 }, { 6, 7 }, { 7, 4 },
+    { 0, 4 }, { 1, 5 }, { 2, 6 }, { 3, 7 },
+};
+
+static void vis_render_vectcube(float env)
+{
+    vis_vc_ax += 0.011f + env * 0.020f;
+    vis_vc_ay += 0.017f + env * 0.020f;
+    vis_vc_az += 0.006f;
+    float cx = cosf(vis_vc_ax), sx = sinf(vis_vc_ax);
+    float cy = cosf(vis_vc_ay), sy = sinf(vis_vc_ay);
+    float cz = cosf(vis_vc_az), sz = sinf(vis_vc_az);
+    float breath = 1.0f + env * 0.12f;   /* the cube breathes on the beat */
+    /* rotate + project each vertex once, then sample the edges */
+    float pv[8][3];
+    for (int i = 0; i < 8; i++) {
+        float x = vis_vc_v[i][0], y = vis_vc_v[i][1], z = vis_vc_v[i][2];
+        /* rotY, rotX, rotZ (same order as the cube's rotateForward) */
+        float x1 = x * cy - z * sy, z1 = x * sy + z * cy;
+        float y2 = y * cx - z1 * sx, z2 = y * sx + z1 * cx;
+        float x3 = x1 * cz - y2 * sz, y3 = x1 * sz + y2 * cz;
+        pv[i][0] = x3; pv[i][1] = y3; pv[i][2] = z2;
+    }
+    int gain = 170 + (int)(env * 85.0f);
+    for (int e = 0; e < 12; e++) {
+        uint16_t col = r36s_vis_part_col(e % 6, 255);
+        /* 13 samples per edge: the front-face edges are ~260 px, so
+         * samples sit ~22 px apart — the large sprite (radius 20)
+         * overlaps them into a continuous glowing tube. */
+        for (int s = 0; s <= 12; s++) {
+            float t = (float)s / 12.0f;
+            float x = pv[vis_vc_e[e][0]][0] + (pv[vis_vc_e[e][1]][0] - pv[vis_vc_e[e][0]][0]) * t;
+            float y = pv[vis_vc_e[e][0]][1] + (pv[vis_vc_e[e][1]][1] - pv[vis_vc_e[e][0]][1]) * t;
+            float z = pv[vis_vc_e[e][0]][2] + (pv[vis_vc_e[e][1]][2] - pv[vis_vc_e[e][0]][2]) * t;
+            float sc = 380.0f / (4.2f + z) * breath;
+            int sxp = 320 + (int)(x * sc);
+            int syp = 193 + (int)(y * sc);
+            /* near balls are bigger and brighter */
+            int size = (z < 0.0f) ? 2 : 0;
+            vis_pball_stamp(sxp, syp, col, gain, size);
+        }
+    }
+}
+
+/* vis_helix.c — HELIX mode (v19 feed).
+ * Cube pattern 15, DNA Helix, as a flat plasma projection.
+ *
+ * The cube library's renderDNAHelix draws two strands winding
+ * around the vertical axis (phase = millis>>4; per layer z, angle
+ * a = phase + z*50, one strand at (sin a, sin(a+64)), the other
+ * opposite, aqua and magenta, with a dim rung at every even layer).
+ * This mode is the same helix at 640x480: 50 levels, two strands
+ * of plasma balls (cyan and magenta) winding around a tilted
+ * vertical axis, with dim violet rungs, the whole helix slowly
+ * winding. Where the strands cross in projection the balls merge
+ * into a single glow — the plasma look.
+ *
+ * Beat: the helix's phase advances faster on the beat (the strands
+ * wind faster when the kick lands) and the balls brighten with env.
+ *
+ * Cost: 50 levels x 2 strands + 25 rungs = 125 balls, the strands
+ * stamped with the large sprite — ~140k additive operations per
+ * frame, the most expensive of the eight. See the README cost table.
+ *
+ * Port integration (v19 builder): function signature
+ *   static void vis_render_helix(float env)
+ * env is the port's beat envelope. vis_plasma.h's helper must be
+ * pasted into part_vis.c above the new modes. Slots into the
+ * A-cycle after VECTCUBE as mode 18, name "HELIX". Uses only names
+ * already in part_vis.c, plus vis_pball_stamp().
+ */
+
+static float vis_helix_phase;
+static const float vis_helix_tilt = 0.35f;   /* radians, about the X axis */
+
+static void vis_render_helix(float env)
+{
+    vis_helix_phase += 0.030f + env * 0.060f;
+    float ct = cosf(vis_helix_tilt), st = sinf(vis_helix_tilt);
+    int gain = 170 + (int)(env * 85.0f);
+    /* 50 levels: adjacent strand samples sit ~20 px apart on screen,
+     * so the large sprite (radius 20) merges them into continuous
+     * ribbons instead of separate dots. */
+    for (int z = 0; z < 50; z++) {
+        float a = vis_helix_phase + (float)z * 0.275f;
+        float zz = ((float)z - 24.5f) * 0.175f;   /* height along the axis, -4.3..4.3 */
+        for (int s = 0; s < 2; s++) {
+            float aa = a + (float)s * (float)M_PI;
+            float x = cosf(aa), y = sinf(aa);
+            /* tilt about X so the helix reads in 3D, not side-on */
+            float z1 = y * st + zz * ct;
+            int sxp = 320 + (int)(x * 130.0f);
+            int syp = 193 - (int)(z1 * 30.0f);
+            uint16_t col = s == 0 ? r36s_vis_part_col(2, 255)   /* cyan strand */
+                                 : r36s_vis_part_col(0, 255);  /* magenta strand */
+            vis_pball_stamp(sxp, syp, col, gain, 2);
+        }
+        /* rungs: dim violet balls on the axis, every 2nd level */
+        if ((z & 1) == 0) {
+            float z1 = zz * ct;
+            int sxp = 320;
+            int syp = 193 - (int)(z1 * 30.0f);
+            vis_pball_stamp(sxp, syp, r36s_vis_part_col(1, 140), gain / 2, 1);
+        }
+    }
+}
+
+/* vis_vortex.c — VORTEX mode (v19 feed).
+ * Cube pattern 49, Black Hole Vortex, as a flat plasma projection.
+ *
+ * The cube library's renderBlackHoleVortex samples the 5x5x5
+ * volume and lights the voxels on a spiral ribbon
+ * (ribbon = sin(atan2(dy,dx) + t*1.2 + r*2.7 + dz*0.8)) — a
+ * swirling accretion disc around a dark centre. This mode is the
+ * same disc at 640x480: three spiral arms of plasma balls winding
+ * into a dark centre, the whole disc rotating, each ball spiralling
+ * slowly inward and respawning at the rim when it reaches the
+ * centre. The balls merge into a glowing disc with a dark hole —
+ * the plasma look. Colours heat up toward the centre (gold rim,
+ * acid mid, magenta core).
+ *
+ * Beat: the disc's rotation and the inward spiral speed pulse with
+ * env, and the rim flares (brightens) on the beat.
+ *
+ * Cost: 72 balls (large outer, medium mid, small inner) — ~60k
+ * additive operations per frame. See the README cost table.
+ *
+ * Port integration (v19 builder): function signature
+ *   static void vis_render_vortex(float env)
+ * env is the port's beat envelope. vis_plasma.h's helper must be
+ * pasted into part_vis.c above the new modes. Slots into the
+ * A-cycle after HELIX as mode 19, name "VORTEX". Uses only names
+ * already in part_vis.c, plus vis_pball_stamp().
+ */
+
+#define VIS_VORTEX_ARMS 3
+#define VIS_VORTEX_PER 24
+static float vis_vortex_r[VIS_VORTEX_ARMS][VIS_VORTEX_PER];
+static float vis_vortex_a0;
+static int vis_vortex_init;
+
+static void vis_render_vortex(float env)
+{
+    if (!vis_vortex_init) {
+        for (int a = 0; a < VIS_VORTEX_ARMS; a++)
+            for (int i = 0; i < VIS_VORTEX_PER; i++)
+                vis_vortex_r[a][i] = 0.2f + 0.8f * (float)i / (float)(VIS_VORTEX_PER - 1);
+        vis_vortex_init = 1;
+    }
+    vis_vortex_a0 += 0.020f + env * 0.050f;
+    float in_speed = 0.0016f + env * 0.004f;   /* inward spiral per frame */
+    /* dark hole at the centre */
+    vis_disc(320, 193, 20, 0x0000u);
+    vis_circle(320, 193, 20, r36s_vis_part_col(0, 150 + (int)(env * 105.0f)));
+    for (int a = 0; a < VIS_VORTEX_ARMS; a++) {
+        for (int i = 0; i < VIS_VORTEX_PER; i++) {
+            float r = vis_vortex_r[a][i];
+            /* spiral: angle winds tighter toward the centre */
+            float ang = vis_vortex_a0 + (float)a * 2.0f * (float)M_PI / (float)VIS_VORTEX_ARMS
+                      + (1.0f - r) * 5.0f;
+            float x = r * cosf(ang), y = r * sinf(ang);
+            int sxp = 320 + (int)(x * 150.0f);
+            int syp = 193 + (int)(y * 150.0f * 0.62f);   /* squashed: a disc seen at an angle */
+            /* colour heats up toward the centre */
+            int part = r > 0.66f ? 4 : r > 0.33f ? 3 : 0;   /* gold -> acid -> magenta */
+            int gain = 150 + (int)(env * 90.0f) + (int)((1.0f - r) * 40.0f);
+            if (gain > 255) gain = 255;
+            /* outer balls are large (their spacing is widest), inner
+             * balls small — the disc merges at every radius */
+            int size = r > 0.66f ? 2 : r < 0.4f ? 1 : 0;
+            vis_pball_stamp(sxp, syp, r36s_vis_part_col(part, 255), gain, size);
+            /* spiral inward; respawn at the rim */
+            r -= in_speed;
+            if (r < 0.18f) r = 1.0f;
+            vis_vortex_r[a][i] = r;
+        }
+    }
+}
+
+/* vis_lissajous.c — LISSAJOUS mode (v19 feed).
+ * Cube pattern 55, Lissajous Ripple, as a flat plasma projection.
+ *
+ * The cube library's renderLissajousRipple draws 20 samples of a
+ * 3:2 Lissajous curve (x = 2 + 1.78 sin(3a), y = 2 + 1.78
+ * sin(2a + 1.05), with a travelling ripple lifting z on the
+ * crests), each sample in a hue that cycles along the curve. This
+ * mode is the same curve at 640x480: 24 samples of the 3:2
+ * Lissajous loop, tilted in 3D so it reads as a flowing ring, the
+ * ripple lifting balls toward the viewer (bigger, brighter) on the
+ * crests. The hue cycles along the curve (one part hue per sample
+ * step), and where the curve crosses itself the balls merge into
+ * one glow — the plasma look.
+ *
+ * Beat: the curve's phase advances faster on the beat and the
+ * balls brighten with env.
+ *
+ * Cost: 48 balls stamped with the large sprite — ~53k additive
+ * operations per frame. See the README cost table.
+ *
+ * Port integration (v19 builder): function signature
+ *   static void vis_render_lissajous(float env)
+ * env is the port's beat envelope. vis_plasma.h's helper must be
+ * pasted into part_vis.c above the new modes. Slots into the
+ * A-cycle after VORTEX as mode 20, name "LISSAJOUS". Uses only
+ * names already in part_vis.c, plus vis_pball_stamp().
+ */
+
+static float vis_lis_t;
+static const float vis_lis_tilt = 0.5f;   /* radians, about the X axis */
+
+static void vis_render_lissajous(float env)
+{
+    vis_lis_t += 0.020f + env * 0.050f;
+    float ct = cosf(vis_lis_tilt), st = sinf(vis_lis_tilt);
+    int gain = 170 + (int)(env * 85.0f);
+    /* 48 samples: the loop is ~900 px, so samples sit ~19 px apart
+     * — the large sprite (radius 20) merges them into a continuous
+     * glowing ring. */
+    for (int i = 0; i < 48; i++) {
+        float a = 2.0f * (float)M_PI * (float)i / 48.0f + vis_lis_t * 0.82f;
+        float x = sinf(3.0f * a);
+        float y = sinf(2.0f * a + 1.05f);
+        /* travelling ripple: lifts the point toward the viewer on crests */
+        float rip = sinf(2.0f * a - vis_lis_t * 3.6f);
+        float z = rip * 0.55f;
+        /* tilt about X for a 3D read */
+        float y1 = y * ct - z * st;
+        int sxp = 320 + (int)(x * 150.0f);
+        int syp = 193 - (int)(y1 * 120.0f);
+        int part = i % 6;
+        /* crests are bigger and brighter */
+        int g = gain + (int)(rip * 50.0f);
+        if (g > 255) g = 255;
+        if (g < 40) g = 40;
+        vis_pball_stamp(sxp, syp, r36s_vis_part_col(part, 255), g, 2);
+    }
+}
+
+/* vis_warp.c — WARP mode (v19 feed).
+ * The signature MilkDrop feedback warp, hand-built (not projectM —
+ * projectM is still gated on the EGL probe (not yet run)).
+ *
+ * Picture: a low-res 160x120 buffer holds the picture. Each frame
+ * it is warped (zoom toward the centre + a slight rotation) and
+ * fed back, so the picture flows and tunnels; the spectrum is
+ * drawn into the buffer as coloured blobs (one per band, on a
+ * slowly rotating ring), so the blobs stream outward into the
+ * tunnel. The buffer is upscaled 4x to the screen (the same retro
+ * upscale PLASMA uses). The warp reads as the classic MilkDrop
+ * zoom/rotation tunnel: the picture never sits still, old content
+ * flows out and fades, new content is born at the centre.
+ *
+ * Beat: the zoom grows with env (1.012 + level*0.02 + env*0.03,
+ * so the tunnel rushes on the beat) and the rotation speeds up
+ * with env (0.006 + env*0.018 rad/frame); the centre glows
+ * brighter on the beat. The injection blobs' radius and
+ * brightness follow their band level.
+ *
+ * Cost: one 160x120 fixed-point warp (19,200 px, 2x2 average +
+ * decay) + 24 tiny injection discs + a 4x upscale. See the
+ * README cost table.
+ *
+ * Port integration (v19 builder): function signature
+ *   static void vis_render_warp(float env)
+ * env is the port's beat envelope. vis_warp.h's helpers must be
+ * pasted into part_vis.c above the new modes. Slots into the
+ * A-cycle after LISSAJOUS as mode 21, name "WARP". Uses only
+ * names already in part_vis.c, plus vis_warp_step() /
+ * vis_warp_inject() / vis_warp_upscale() / vis_warp_disc().
+ */
+
+#define VIS_WARP_W 160
+#define VIS_WARP_H 120
+static uint16_t vis_warp_a[VIS_WARP_W * VIS_WARP_H];
+static uint16_t vis_warp_b[VIS_WARP_W * VIS_WARP_H];
+static uint16_t *vis_warp_src = vis_warp_a;
+static uint16_t *vis_warp_dst = vis_warp_b;
+static float vis_warp_rot;
+static float vis_warp_inj_ang;
+
+static void vis_render_warp(float env)
+{
+    float level = vis_level();
+    float zoom = 1.012f + level * 0.020f + env * 0.030f;
+    vis_warp_rot += 0.006f + env * 0.018f;
+    vis_warp_inj_ang += 0.010f;
+    /* warp the previous frame into dst, fading it (decay 242) */
+    vis_warp_step(vis_warp_src, vis_warp_dst, VIS_WARP_W, VIS_WARP_H,
+                  zoom, vis_warp_rot, 242);
+    /* spectrum blobs into the warped buffer, so they flow outward */
+    vis_warp_inject(vis_warp_dst, VIS_WARP_W, VIS_WARP_H, vis_warp_inj_ang, 0);
+    /* centre glow, brighter on the beat */
+    vis_warp_disc(vis_warp_dst, VIS_WARP_W, VIS_WARP_H,
+                  VIS_WARP_W / 2, VIS_WARP_H / 2, 3 + (int)(env * 4.0f),
+                  r36s_vis_part_col(0, 255), 100 + (int)(env * 155.0f));
+    /* ping-pong: the frame just rendered becomes next frame's source */
+    {
+        uint16_t *tmp = vis_warp_src;
+        vis_warp_src = vis_warp_dst;
+        vis_warp_dst = tmp;
+    }
+    vis_warp_upscale(vis_warp_src, VIS_WARP_W, VIS_WARP_H, 4);
+}
+
+/* vis_waveform.c — WAVEFORM mode (v19 feed).
+ * The classic MilkDrop waveform shape, hand-built.
+ *
+ * Picture: the audio waveform drawn as a glowing closed ring —
+ * 128 vertices, radius = base + waveform sample, with a star
+ * modulation (3..8 lobes) that steps on the beat, so the ring
+ * morphs from a circle into a star and back in time with the
+ * music. The ring breathes with the beat envelope (base radius
+ * 100 + env*28), rotates slowly (faster on the beat), and its
+ * colours cycle around the ring by part hue (one hue step per
+ * beat). A small pulsing disc beats at the centre — the heart
+ * of the ring.
+ *
+ * The waveform comes from vis_wave[]/vis_wave_wr, read exactly
+ * like the port's SCOPE does (the last 1280 samples, stride 10).
+ * In the harness vis_wave[] is synthesised from vis_bar (see
+ * vis_common.h); in the port it is the real PCM ring fed by
+ * vis_feed() — the v19 builder wires nothing new.
+ *
+ * Distinct from SCOPE (a flat scrolling line across the page)
+ * and VECTOR (a Lissajous/vector scope): this is a closed,
+ * rotating, star-morphing ring in the part hues.
+ *
+ * Beat: the ring breathes and the rotation speeds up with env;
+ * the lobes and the hue step change on the beat.
+ *
+ * Cost: 128 vertices (one vis_wave read + sin/cos each) + 128
+ * glow discs + 128 short segments. See the README cost table.
+ *
+ * Port integration (v19 builder): function signature
+ *   static void vis_render_waveform(float env, int beat)
+ * env is the port's beat envelope; beat is 1 on the frame the
+ * beat index advances (the return value of vis_beat_update() —
+ * render_vis currently discards it, so capture it and pass it
+ * to the modes that need it). vis_ring.h's helper must be pasted
+ * into part_vis.c above the new modes. Slots into the A-cycle
+ * after WARP as mode 22, name "WAVEFORM". Uses only names
+ * already in part_vis.c, plus vis_ring_draw().
+ */
+
+static float vis_waveform_rot;
+static int vis_waveform_lobes = 3;
+static int vis_waveform_hue;
+
+static void vis_render_waveform(float env, int beat)
+{
+    float bass = (vis_bar[0] + vis_bar[1] + vis_bar[2]) / 3.0f;
+    if (beat) {
+        /* the star shape steps on the beat: 3..8 lobes from the bass */
+        vis_waveform_lobes = 3 + (int)(bass * 5.99f);
+        vis_waveform_hue = (vis_waveform_hue + 1) % 6;
+    }
+    vis_waveform_rot += 0.004f + env * 0.012f;
+    /* the heart of the ring, pulsing with the beat */
+    vis_disc(320, 193, 4 + (int)(env * 6.0f),
+             r36s_vis_part_col(vis_waveform_hue, 150));
+    vis_ring_draw(320, 193, 100 + (int)(env * 28.0f), 128,
+                  vis_waveform_rot, vis_waveform_lobes, env, vis_waveform_hue);
+}
+
+/* vis_milkdrop.c — MILKDROP mode (v19 feed).
+ * The full MilkDrop preset feel in one mode, hand-built (not
+ * projectM — projectM is still gated on the EGL probe (not yet run)).
+ *
+ * Picture: three layers at once —
+ *   1. a warp background (the WARP feedback tunnel at 80x60,
+ *      even softer than WARP's 160x120, upscaled 8x),
+ *   2. the radial waveform ring on top of it (96 vertices, the
+ *      same ring WAVEFORM draws, smaller and brighter),
+ *   3. a rotating triangle (with an inner inverted triangle)
+ *      spinning at the centre, stepping on the beat.
+ * And the whole palette hue-cycles: the warp injection blobs
+ * and the ring step one part hue every 4 frames, so the colours
+ * drift around the wheel while the picture tunnels and spins.
+ *
+ * Distinct from WARP and WAVEFORM: WARP is the tunnel on its
+ * own (no foreground, no shape); WAVEFORM is the ring on its
+ * own on a black field (no warp background). MILKDROP is all of
+ * it at once — a busy, layered preset — and it reads as a
+ * different picture from either parent: a soft tunnelling
+ * background with a crisp glowing ring and a spinning triangle
+ * on top, the colours cycling.
+ *
+ * Beat: the warp zoom/rotation and the ring breathe with env;
+ * the triangle steps on the beat (0.05 rad per beat on top of
+ * its continuous spin); the hue cycles continuously.
+ *
+ * Cost: one 80x60 warp (4,800 px) + an 8x upscale + the ring
+ * (96 vertices) + two triangles. See the README cost table.
+ *
+ * Port integration (v19 builder): function signature
+ *   static void vis_render_milkdrop(float env, int beat)
+ * env is the port's beat envelope; beat is 1 on the frame the
+ * beat index advances (the return value of vis_beat_update()).
+ * vis_warp.h's and vis_ring.h's helpers must be pasted into
+ * part_vis.c above the new modes. Slots into the A-cycle after
+ * WAVEFORM as mode 23, name "MILKDROP". Uses only names already
+ * in part_vis.c, plus vis_warp_step() / vis_warp_inject() /
+ * vis_warp_upscale() / vis_ring_draw().
+ */
+
+#define VIS_MILK_W 80
+#define VIS_MILK_H 60
+static uint16_t vis_milk_a[VIS_MILK_W * VIS_MILK_H];
+static uint16_t vis_milk_b[VIS_MILK_W * VIS_MILK_H];
+static uint16_t *vis_milk_src = vis_milk_a;
+static uint16_t *vis_milk_dst = vis_milk_b;
+static float vis_milk_rot;
+static float vis_milk_inj_ang;
+static float vis_milk_ring_rot;
+static float vis_milk_tri;
+static int vis_milk_hue;
+static int vis_milk_frame;
+
+static void vis_render_milkdrop(float env, int beat)
+{
+    float level = vis_level();
+    float zoom = 1.020f + level * 0.030f + env * 0.040f;
+    vis_milk_rot += 0.010f + env * 0.025f;
+    vis_milk_inj_ang += 0.012f;
+    if ((++vis_milk_frame & 3) == 0) vis_milk_hue = (vis_milk_hue + 1) % 6;
+    /* layer 1: the warp background, softer than WARP's (80x60) */
+    vis_warp_step(vis_milk_src, vis_milk_dst, VIS_MILK_W, VIS_MILK_H,
+                  zoom, vis_milk_rot, 238);
+    vis_warp_inject(vis_milk_dst, VIS_MILK_W, VIS_MILK_H,
+                    vis_milk_inj_ang, vis_milk_hue);
+    {
+        uint16_t *tmp = vis_milk_src;
+        vis_milk_src = vis_milk_dst;
+        vis_milk_dst = tmp;
+    }
+    vis_warp_upscale(vis_milk_src, VIS_MILK_W, VIS_MILK_H, 8);
+    /* layer 2: the waveform ring on top */
+    vis_milk_ring_rot += 0.006f + env * 0.014f;
+    vis_ring_draw(320, 193, 72 + (int)(env * 20.0f), 96,
+                  vis_milk_ring_rot, 5, env, vis_milk_hue);
+    /* layer 3: the rotating triangle (+ inner inverted triangle) */
+    vis_milk_tri += 0.020f + env * 0.050f;
+    if (beat) vis_milk_tri += 0.05f;
+    {
+        int px[3], py[3], qx[3], qy[3];
+        for (int k = 0; k < 3; k++) {
+            float a = vis_milk_tri + (float)k * 2.0f * (float)M_PI / 3.0f;
+            px[k] = 320 + (int)(55.0f * cosf(a));
+            py[k] = 193 + (int)(55.0f * sinf(a));
+            float b = a + (float)M_PI;
+            qx[k] = 320 + (int)(30.0f * cosf(b));
+            qy[k] = 193 + (int)(30.0f * sinf(b));
+        }
+        for (int k = 0; k < 3; k++) {
+            int j = (k + 1) % 3;
+            vis_line(px[k], py[k], px[j], py[j], C_TEXT);
+            vis_line(qx[k], qy[k], qx[j], qy[j],
+                     r36s_vis_part_col(vis_milk_hue, 255));
+        }
+    }
+}
+
+/* vis_matrix.c — MATRIX mode (v19 feed).
+ * The Matrix digital rain, in 3-D — and audio reactive, and
+ * tumbling in time with the music (the 2026-12-03 directions
+ * 07:32–07:34).
+ *
+ * Picture: 48 glyph streams live in a 3-D volume (x ±1.6,
+ * y ±1.2, z ±1.2) and are projected onto the screen with a
+ * perspective divide, so the rain has depth — streams near the
+ * viewer are big, fast and bright; streams far away are small,
+ * slow and dim; the whole thing reads as flying through the
+ * rain. The depth (z) drives the glyph size, the fall speed and
+ * the brightness. Each stream has a bright head and a fading
+ * trail (the cube's four levels: head, 150, 72, 26, then
+ * fainter).
+ *
+ * The entire field also tumbles around all three axes (pitch,
+ * yaw, roll) — a slow continuous turn of the whole volume,
+ * like the tumbling cube — and the tumble is in time with the
+ * music: the rotation advances with the beat envelope and steps
+ * on every beat, so the field turns in time rather than drifting
+ * at a fixed rate. The rain still falls through the tumbling
+ * volume (the streams fall in the field's own frame while the
+ * field itself rotates), so the glyphs sweep around the screen
+ * as the field turns.
+ *
+ * Audio reactive (the spectrum/level drives it in real time,
+ * not just a beat pulse):
+ *   - level (mean of vis_bar) -> fall speed (x0.45 quiet to
+ *     x2.3 loud) and overall brightness;
+ *   - each stream is bound to one spectrum band (stream % 24):
+ *     the band's level is that stream's brightness, and a band
+ *     below 0.12 leaves its stream dormant (faint, slow);
+ *   - the beat flashes the heads and respawns a burst of
+ *     streams, so a loud moment visibly thickens the rain.
+ *
+ * Basis: the cube library's pattern 09, Matrix Rain
+ * (renderMatrixRain) — dense green 3-D streams in a 5x5x5
+ * volume, a head per column stepping down (phase-gated), a
+ * bright head with three green trail levels above it, the whole
+ * frame faded each step. This mode is the same logic scaled up
+ * to a real 3-D field: 48 streams (not 25 columns), each with
+ * its own head, phase, speed and spectrum band, falling through
+ * the volume and projected flat with a perspective divide.
+ * The cube's streams fall in the cube's own frame; here they
+ * fall in the field's frame while the field tumbles.
+ *
+ * Glyphs are simple blocks/dots, not the firmware font: the
+ * cube's rain is voxel-based (no characters), hundreds of font
+ * glyphs per frame would blow the budget, and at 3–14 px the
+ * blocks read as glyphs anyway. Green, the classic Matrix
+ * green, with the bright head + fading trail.
+ *
+ * Cost: 48 streams, one 3-axis rotation of the head point each
+ * (the fall direction is rotated once per frame, shared) +
+ * up to 8 projected glyphs per stream (~384 glyphs, small
+ * rects). See the README cost table.
+ *
+ * Port integration (v19 builder): function signature
+ *   static void vis_render_matrix(float env, int beat)
+ * env is the port's beat envelope; beat is 1 on the frame the
+ * beat index advances (the return value of vis_beat_update()).
+ * Slots into the A-cycle after MILKDROP as mode 24, name
+ * "MATRIX". Uses only names already in part_vis.c (vis_bar[],
+ * vis_level(), frect, r36s_vis_part_col() is not needed —
+ * the greens are built here).
+ */
+#define VIS_MAT_STREAMS 48
+#define VIS_MAT_MAXLEN 8
+#define VIS_MAT_CAM 3.5f      /* camera distance from the field centre */
+#define VIS_MAT_FOCAL 420.0f  /* perspective focal length, px — the field
+                               * spans ~380 px wide at the camera plane */
+
+struct vis_mat_stream {
+    float x, y, z;      /* head position in the field */
+    float speed;        /* world units per frame at level 1 */
+    int band;           /* spectrum band 0..23 */
+    int len;            /* trail length in glyphs, 4..8 */
+};
+static struct vis_mat_stream vis_mat_s[VIS_MAT_STREAMS];
+static int vis_mat_init;
+static float vis_mat_yaw, vis_mat_pitch, vis_mat_roll;
+static uint32_t vis_mat_seed = 31337u;
+static uint32_t vis_mat_rand(void)
+{
+    vis_mat_seed = vis_mat_seed * 1664525u + 1013904223u;
+    return vis_mat_seed >> 8;
+}
+
+static void vis_mat_respawn(int i)
+{
+    vis_mat_s[i].x = (float)(vis_mat_rand() % 3200) / 1000.0f - 1.6f;
+    vis_mat_s[i].z = (float)(vis_mat_rand() % 2400) / 1000.0f - 1.2f;
+    vis_mat_s[i].y = 1.2f;
+    vis_mat_s[i].speed = 0.015f + (float)(vis_mat_rand() % 1000) / 1000.0f * 0.030f;
+    vis_mat_s[i].band = (int)(vis_mat_rand() % VIS_BARS);
+    vis_mat_s[i].len = 4 + (int)(vis_mat_rand() % 5);
+}
+/* Matrix green from a brightness 0..255 (pure green, a touch of
+ * blue for depth). */
+static uint16_t vis_mat_green(int v)
+{
+    if (v < 0) v = 0;
+    if (v > 255) v = 255;
+    return (uint16_t)(((v * 63 / 255) << 5) | (v * 8 / 255));
+}
+/* bright head: near-white green, the cube's (140,255,160). */
+static uint16_t vis_mat_head(int v)
+{
+    if (v < 0) v = 0;
+    if (v > 255) v = 255;
+    int r = v * 140 / 255, g = v, b = v * 160 / 255;
+    return (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+}
+
+static void vis_render_matrix(float env, int beat)
+{
+    int i, k;
+    float level, cy, sy, cp, sp, cr, sr;
+    /* fall direction (0,-1,0) rotated once per frame (shared by
+     * all streams — the trail runs along it, behind the head). */
+    float dxr, dyr, dzr;
+
+    if (!vis_mat_init) {
+        for (i = 0; i < VIS_MAT_STREAMS; i++) {
+            vis_mat_respawn(i);
+            /* spread the heads through the volume at first sight,
+             * so the rain is already falling on frame 0 */
+            vis_mat_s[i].y = 1.2f - (float)(vis_mat_rand() % 2400) / 1000.0f;
+        }
+        vis_mat_init = 1;
+    }
+    level = vis_level();
+    /* --- tumble: slow continuous turn, stepping on the beat.
+     * In 6 s the yaw turns ~1 rad (~60 deg) — clearly visible
+     * in the PPMs — while staying a gentle tumble, not a spin. --- */
+    vis_mat_yaw += 0.0020f + env * 0.005f;
+    vis_mat_pitch += 0.0015f + env * 0.004f;
+    vis_mat_roll += 0.0012f + env * 0.003f;
+    if (beat) {
+        vis_mat_yaw += 0.030f;
+        vis_mat_pitch += 0.020f;
+        vis_mat_roll += 0.015f;
+    }
+    cy = cosf(vis_mat_yaw); sy = sinf(vis_mat_yaw);
+    cp = cosf(vis_mat_pitch); sp = sinf(vis_mat_pitch);
+    cr = cosf(vis_mat_roll); sr = sinf(vis_mat_roll);
+    /* (0,-1,0) through yaw (unchanged), pitch, roll */
+    dxr = cp * sr;
+    dyr = -cp * cr;
+    dzr = -sp;
+
+    /* a burst on the beat: three streams respawn at the top */
+    if (beat)
+        for (i = 0; i < 3; i++)
+            vis_mat_respawn((int)(vis_mat_rand() % VIS_MAT_STREAMS));
+
+    for (i = 0; i < VIS_MAT_STREAMS; i++) {
+        struct vis_mat_stream *s = &vis_mat_s[i];
+        float bl = vis_bar[s->band];
+        float bright, fall_mul;
+        /* the band drives this stream: quiet band -> dormant */
+        if (bl < 0.12f) { bright = 0.25f; fall_mul = 0.3f; }
+        else { bright = 0.35f + bl; fall_mul = 1.0f; }
+        /* fall, faster when loud (x0.45 quiet to x2.3 loud) */
+        s->y -= s->speed * (0.45f + level * 1.6f + env * 0.5f) * fall_mul;
+        if (s->y < -1.2f) vis_mat_respawn(i);
+        /* rotate the head: yaw (Y), then pitch (X), then roll (Z) */
+        {
+            float x1 = s->x * cy + s->z * sy;
+            float z1 = -s->x * sy + s->z * cy;
+            float y2 = s->y * cp - z1 * sp;
+            float z2 = s->y * sp + z1 * cp;
+            float x3 = x1 * cr - y2 * sr;
+            float y3 = x1 * sr + y2 * cr;
+            float z3 = z2;
+            /* trail: head - dir * k * 0.09 (behind the head, up
+             * the fall direction), projected per glyph */
+            for (k = 0; k < s->len; k++) {
+                float gx = x3 - dxr * (float)k * 0.09f;
+                float gy = y3 - dyr * (float)k * 0.09f;
+                float gz = z3 - dzr * (float)k * 0.09f + VIS_MAT_CAM;
+                int sx, sy2, size, v;
+                if (gz < 0.4f) continue;
+                sx = 320 + (int)(gx * VIS_MAT_FOCAL / gz);
+                sy2 = 193 + (int)(gy * VIS_MAT_FOCAL / gz);
+                /* depth drives size and brightness: near is big
+                 * and bright, far is small and dim */
+                size = (int)(42.0f / gz);
+                if (size < 3) size = 3;
+                if (size > 14) size = 14;
+                v = (int)(bright * (2.2f / gz) * 255.0f);
+                if (beat && k == 0) v = v * 3 / 2;   /* head flash */
+                if (v < 8) continue;
+                if (k == 0) {
+                    frect(sx - size / 2, sy2 - size / 2, size, size,
+                          vis_mat_head(v));
+                } else {
+                    /* the cube's trail levels: 150, 72, 26, then faint */
+                    int tv = k == 1 ? v * 150 / 255 : k == 2 ? v * 72 / 255
+                             : k == 3 ? v * 26 / 255 : v * 12 / 255;
+                    if (tv < 6) continue;
+                    frect(sx - size / 2, sy2 - size / 2, size, size,
+                          vis_mat_green(tv));
+                }
+            }
+        }
+    }
+}
+
+/* vis_conway.c — CONWAY mode (v19 feed).
+ * Conway's Game of Life, audio reactive (the 2026-12-03 ask
+ * 07:33: "maybe a conways?").
+ *
+ * Picture: a 2-D Life on an 80x60 grid, each cell an 8x8 block
+ * on the 640x480 screen — gliders, blinkers and still lifes
+ * evolving in the firmware's part hues, newborn cells bright
+ * white, older cells dimming through the hue cycle as they age.
+ *
+ * 2-D, not the cube's 3-D: the classic B3/S23 patterns (gliders,
+ * guns, blinkers) are 2-D and read best flat, the grid is cheap
+ * (4,800 cells), and the cube's 3-D B5/S45 rule projected flat
+ * would be an overlapping blur of three layers. The cube's
+ * contribution is the idea and the discipline: pattern 19 runs
+ * a self-playing automaton that reseeds itself when the board
+ * dies out or goes stale (living < 4 or > 90, or generation
+ * > 75) — this mode does the same, so it never goes dead on
+ * screen. The grid wraps toroidally, so gliders never die at
+ * the edges.
+ *
+ * Audio reactive: the audio seeds new cells and drives the
+ * update rate and the colour —
+ *   - the beat births a burst of cells (4 + level*36), placed
+ *     in the columns whose spectrum band is loud (band -> x
+ *     range), so a loud moment visibly reseeds the board;
+ *   - every frame a few more cells drip in, more when loud
+ *     (level*3 per frame);
+ *   - the level drives the evolution rate (0.25 generations per
+ *     frame quiet, ~1.5 loud) and the brightness (55% quiet to
+ *     full loud).
+ * Quiet moments let the Life settle into its own patterns;
+ * loud moments stir it up again.
+ *
+ * Auto-reseed: if the live count drops below 24, or above
+ * 4,200 (overcrowded), or the population is unchanged for 40
+ * generations (a still life or an oscillator has taken over),
+ * the board is reseeded with a random soup (~28% density) plus
+ * two gliders — so the mode never goes dead or static.
+ *
+ * Cost: one generation is 4,800 cells x 8 neighbours (~38k
+ * ops); the rate is at most ~1.5 generations per frame; drawing
+ * is one 8x8 block per live cell (typically a few hundred).
+ * See the README cost table.
+ *
+ * Port integration (v19 builder): function signature
+ *   static void vis_render_conway(float env, int beat)
+ * env is the port's beat envelope; beat is 1 on the frame the
+ * beat index advances (the return value of vis_beat_update()).
+ * Slots into the A-cycle after MATRIX as mode 25, name
+ * "CONWAY". Uses only names already in part_vis.c (vis_bar[],
+ * vis_level(), frect, r36s_vis_part_col()).
+ */
+#define VIS_CON_W 80
+#define VIS_CON_H 60
+static uint8_t vis_con_a[VIS_CON_W * VIS_CON_H];
+static uint8_t vis_con_b[VIS_CON_W * VIS_CON_H];
+static uint8_t vis_con_age[VIS_CON_W * VIS_CON_H];
+static uint8_t *vis_con_cur = vis_con_a;
+static uint8_t *vis_con_nxt = vis_con_b;
+static float vis_con_acc;
+static int vis_con_gen, vis_con_live, vis_con_prev_live, vis_con_same;
+static int vis_con_init;
+static uint32_t vis_con_seed = 999331u;
+static uint32_t vis_con_rand(void)
+{
+    vis_con_seed = vis_con_seed * 1664525u + 1013904223u;
+    return vis_con_seed >> 8;
+}
+
+static void vis_con_glider(int x, int y, int mirror)
+{
+    /* the classic 5-cell glider, placed (wrapping) at (x,y) */
+    static const int8_t cells[5][2] = { {1,0}, {2,1}, {0,2}, {1,2}, {2,2} };
+    int i;
+    for (i = 0; i < 5; i++) {
+        int cx = x + (mirror ? 2 - cells[i][0] : cells[i][0]);
+        int cy = y + cells[i][1];
+        cx %= VIS_CON_W; if (cx < 0) cx += VIS_CON_W;
+        cy %= VIS_CON_H; if (cy < 0) cy += VIS_CON_H;
+        vis_con_cur[cy * VIS_CON_W + cx] = 1;
+        vis_con_age[cy * VIS_CON_W + cx] = 0;
+    }
+}
+
+static void vis_con_seed_soup(void)
+{
+    int i;
+    for (i = 0; i < VIS_CON_W * VIS_CON_H; i++) {
+        vis_con_cur[i] = (vis_con_rand() % 100) < 28 ? 1 : 0;
+        vis_con_age[i] = 0;
+    }
+    vis_con_glider((int)(vis_con_rand() % 70) + 5, (int)(vis_con_rand() % 50) + 5, 0);
+    vis_con_glider((int)(vis_con_rand() % 70) + 5, (int)(vis_con_rand() % 50) + 5, 1);
+    vis_con_live = 0;
+    for (i = 0; i < VIS_CON_W * VIS_CON_H; i++) vis_con_live += vis_con_cur[i];
+    vis_con_prev_live = vis_con_live;
+    vis_con_same = 0;
+    vis_con_gen = 0;
+}
+
+static void vis_con_generation(void)
+{
+    int x, y, live = 0;
+    for (y = 0; y < VIS_CON_H; y++) {
+        for (x = 0; x < VIS_CON_W; x++) {
+            int n = 0, dx, dy;
+            for (dy = -1; dy <= 1; dy++)
+                for (dx = -1; dx <= 1; dx++) {
+                    if (!dx && !dy) continue;
+                    int xx = x + dx;
+                    int yy = y + dy;
+                    if (xx < 0) xx += VIS_CON_W;
+                    else if (xx >= VIS_CON_W) xx -= VIS_CON_W;
+                    if (yy < 0) yy += VIS_CON_H;
+                    else if (yy >= VIS_CON_H) yy -= VIS_CON_H;
+                    n += vis_con_cur[yy * VIS_CON_W + xx];
+                }
+            {
+                int idx = y * VIS_CON_W + x;
+                int alive = vis_con_cur[idx];
+                int next = alive ? (n == 2 || n == 3) : (n == 3);
+                vis_con_nxt[idx] = (uint8_t)next;
+                if (next) {
+                    live++;
+                    if (alive) {
+                        if (vis_con_age[idx] < 250) vis_con_age[idx]++;
+                    } else {
+                        vis_con_age[idx] = 0;
+                    }
+                }
+            }
+        }
+    }
+    {
+        uint8_t *t = vis_con_cur;
+        vis_con_cur = vis_con_nxt;
+        vis_con_nxt = t;
+    }
+    vis_con_prev_live = vis_con_live;
+    vis_con_live = live;
+    vis_con_gen++;
+    if (live == vis_con_prev_live) vis_con_same++;
+    else vis_con_same = 0;
+}
+
+static void vis_render_conway(float env, int beat)
+{
+    int x, y;
+    float level = vis_level();
+
+    if (!vis_con_init) {
+        vis_con_seed_soup();
+        vis_con_init = 1;
+    }
+    /* --- audio births: a burst on the beat, in the columns
+     * whose spectrum band is loud (band -> x range) --- */
+    if (beat) {
+        int n = 4 + (int)(level * 36.0f), i;
+        for (i = 0; i < n; i++) {
+            int b = (int)(vis_con_rand() % VIS_BARS);
+            /* accept the band only if it is loud, else any band */
+            if ((int)(vis_con_rand() % 256) > (int)(vis_bar[b] * 255.0f))
+                b = (int)(vis_con_rand() % VIS_BARS);
+            int x0 = b * VIS_CON_W / VIS_BARS;
+            int xx = x0 + (int)(vis_con_rand() % (VIS_CON_W / VIS_BARS + 1));
+            int yy = (int)(vis_con_rand() % VIS_CON_H);
+            if (xx < VIS_CON_W) {
+                vis_con_cur[yy * VIS_CON_W + xx] = 1;
+                vis_con_age[yy * VIS_CON_W + xx] = 0;
+            }
+        }
+    }
+    /* a few random births every frame, more when loud */
+    {
+        int drip = (int)(level * 3.0f), i;
+        for (i = 0; i < drip; i++) {
+            int idx = (int)(vis_con_rand() % (VIS_CON_W * VIS_CON_H));
+            vis_con_cur[idx] = 1;
+            vis_con_age[idx] = 0;
+        }
+    }
+    /* --- evolution rate driven by the level: 0.25 generations
+     * per frame quiet, ~1.5 loud --- */
+    vis_con_acc += 0.25f + level * 1.25f;
+    while (vis_con_acc >= 1.0f) {
+        vis_con_generation();
+        vis_con_acc -= 1.0f;
+    }
+    /* --- never dead, never static: reseed if the board dies
+     * out, overcrowds, or sits unchanged for 40 generations --- */
+    if (vis_con_live < 24 || vis_con_live > 4200 || vis_con_same > 40)
+        vis_con_seed_soup();
+    /* --- draw: one 8x8 block per live cell, colour by age and
+     * generation (newborn white, then through the part hues),
+     * brightness following the level --- */
+    for (y = 0; y < VIS_CON_H; y++) {
+        for (x = 0; x < VIS_CON_W; x++) {
+            int idx = y * VIS_CON_W + x;
+            int age, part, v;
+            if (!vis_con_cur[idx]) continue;
+            age = vis_con_age[idx];
+            part = (vis_con_gen / 16 + age / 32) % 6;
+            v = age < 4 ? 255 : age < 16 ? 200 : 150;
+            v = (int)(v * (0.55f + level * 0.45f) * (0.85f + env * 0.15f));
+            frect(x * 8, y * 8, 8, 8, r36s_vis_part_col(part, v));
+        }
+    }
+}
+
 static void render_vis(void)
 {
     /* background: a darkened part colour — the tint drifts with the
@@ -1958,7 +3818,7 @@ static void render_vis(void)
     frect(0, 0, 640, 480, r36s_vis_part_col(1, 14));
     uint32_t tick = r36s_beat_tick();
     float env = 0.0f;
-    vis_beat_update(tick, &env);
+    int beat = vis_beat_update(tick, &env);   /* v19: the seven (env, beat) modes take it */
     if (!ps_playing()) env = 0.0f;
     /* FFT first: the bars feed SPECTRUM and also PLANETS/ORGANIC. */
     if (vis_fft_dirty) {
@@ -1988,6 +3848,19 @@ static void render_vis(void)
     case VIS_RADIAL: vis_render_radial(env); break;
     case VIS_WAVE: vis_render_wave(env); break;
     case VIS_GOOM: vis_render_goom(); break;
+    case VIS_SYNTHWAVE: vis_render_synthwave(env); break;
+    case VIS_RADAR: vis_render_radar(env, beat); break;
+    case VIS_INVADERS: vis_render_invaders(env, beat); break;
+    case VIS_MAZE: vis_render_maze(env, beat); break;
+    case VIS_VECTCUBE: vis_render_vectcube(env); break;
+    case VIS_HELIX: vis_render_helix(env); break;
+    case VIS_VORTEX: vis_render_vortex(env); break;
+    case VIS_LISSAJOUS: vis_render_lissajous(env); break;
+    case VIS_WARP: vis_render_warp(env); break;
+    case VIS_WAVEFORM: vis_render_waveform(env, beat); break;
+    case VIS_MILKDROP: vis_render_milkdrop(env, beat); break;
+    case VIS_MATRIX: vis_render_matrix(env, beat); break;
+    case VIS_CONWAY: vis_render_conway(env, beat); break;
     }
     /* --- title row: VIS + mode name + the world name in the
      * firmware's rainbow, beat count at the right. Drawn after the
@@ -2048,7 +3921,7 @@ static void render_vis(void)
             if (kname && kname[0])
                 ftext(8 + ftext_w(kb, 2), 412, 2, 0xF800u, kname);
         }
-        ftext(8, 448, 1, C_DIMT, "D-PAD PAGE   L2/R2 KNOB   L-STICK ADJUST   A MODE   R3 ECHO");
+        ftext(8, 448, 1, C_DIMT, "D-PAD PAGE   L2/R2 KNOB   L-STICK PUNCH   R-STICK KNOB   A MODE   R3 ECHO");
     }
 }
 /* ------------------------------------------------------- WARP splash (v15) --- */
@@ -2704,15 +4577,26 @@ static void hook_mix(int16_t *pcm, uint32_t frames)
 }
 
 /* --- navigation: HOOKS sits one SELECT step past VIS (GLOBAL -> VIS
- * -> HOOKS). SELECT right from VIS opens it, SELECT left goes back
- * to VIS, right at the end does nothing, and any firmware page
- * change closes it (hooks_poll, after every app_frame). Leaving the
- * page stops the hook (hook_select(OFF)) — the hook plays only
- * while the HOOKS page is open. --- */
+ * -> HOOKS -> CALIB, v19). SELECT right from VIS opens HOOKS,
+ * right from HOOKS opens CALIB, SELECT left goes back one step,
+ * right at the end does nothing, and any firmware page change
+ * closes the open host page (hooks_poll / calib_poll, after every
+ * app_frame). Leaving HOOKS stops the hook (hook_select(OFF)) —
+ * the hook plays only while the HOOKS page is open. --- */
 static int hooks_active = 0;   /* also tentatively declared before render_frame() */
 static int hooks_enter_page;
 static int hostpage_select_enc(int d)
 {
+    if (calib_active) {
+        if (d < 0) {
+            calib_close();
+            hooks_active = 1;
+            hooks_enter_page = r36s_page_now();
+            live_dirty = 1;
+            logmsg("hooks: CALIB page off (back to HOOKS)\n");
+        }
+        return 1;   /* at the end of the cycle: right does nothing */
+    }
     if (hooks_active) {
         if (d < 0) {
             hooks_active = 0;
@@ -2720,8 +4604,12 @@ static int hostpage_select_enc(int d)
             hook_select(HOOK_OFF);
             live_dirty = 1;
             logmsg("hooks: HOOKS page off (back to VIS)\n");
+        } else if (d > 0) {
+            hooks_active = 0;
+            calib_open();
+            live_dirty = 1;
         }
-        return 1;   /* at the end of the cycle: right does nothing */
+        return 1;
     }
     if (vis_active) {
         if (d > 0) {
@@ -2862,7 +4750,7 @@ static void render_hooks(void)
 /* ------------------------------------------------------------- idle (v18) --- */
 /* The idle screensaver: 60 s with no input (no button, stick, or
  * D-pad activity) jumps to the VIS page and auto-cycles the
- * visualisation mode every 30 s (through all 13 modes, wrapping).
+ * visualisation mode every 30 s (through all 26 modes, wrapping).
  * Any input exits idle immediately and returns to the page the user
  * was on (restoring the previous page/mode); while idle-cycling,
  * pressing A still cycles manually (and resets the 30 s cycle
@@ -2877,7 +4765,7 @@ static void render_hooks(void)
  * vis_poll()/hooks_poll(). The firmware page is never changed by
  * idle — idle only switches the host overlay to VIS — so restoring
  * the previous page is just restoring the host overlay state
- * (vis_active/hooks_active/vis_mode/hook_sel). If the user was on
+ * (vis_active/hooks_active/calib_active/vis_mode/hook_sel). If the user was on
  * HOOKS with a hook playing, the hook is stopped when idle fires
  * (hook_select(OFF), as when leaving the page) and resumed on exit.
  * The waking input is swallowed (a screensaver wake, not an action);
@@ -2887,16 +4775,18 @@ static void render_hooks(void)
 static int idle_active;
 static uint32_t idle_last_input_ms;
 static uint32_t idle_next_cycle_ms;
-static int idle_prev_vis, idle_prev_hooks, idle_prev_mode, idle_prev_hook;
+static int idle_prev_vis, idle_prev_hooks, idle_prev_calib, idle_prev_mode, idle_prev_hook;
 static void idle_note_input(void) { idle_last_input_ms = now_ms; }
 static void idle_enter(void)
 {
     idle_prev_vis = vis_active;
     idle_prev_hooks = hooks_active;
+    idle_prev_calib = calib_active;
     idle_prev_mode = vis_mode;
     idle_prev_hook = hook_sel;
     if (hooks_active) hook_select(HOOK_OFF);   /* stops the hook, as leaving the page does */
     hooks_active = 0;
+    calib_active = 0;
     vis_active = 1;
     idle_active = 1;
     idle_next_cycle_ms = now_ms + IDLE_CYCLE_MS;
@@ -2907,13 +4797,14 @@ static void idle_exit(void)
 {
     vis_active = idle_prev_vis;
     hooks_active = idle_prev_hooks;
+    calib_active = idle_prev_calib;
     vis_mode = idle_prev_mode;
     idle_active = 0;
     if (idle_prev_hooks && idle_prev_hook != HOOK_OFF)
         hook_select(idle_prev_hook);   /* resume the hook that was playing */
     live_dirty = 1;
     logmsg("idle: input — screensaver off, back to %s\n",
-           idle_prev_hooks ? "HOOKS" : idle_prev_vis ? "VIS" : r36s_page_name());
+           idle_prev_calib ? "CALIB" : idle_prev_hooks ? "HOOKS" : idle_prev_vis ? "VIS" : r36s_page_name());
 }
 static void idle_poll(uint32_t now)
 {
@@ -2946,6 +4837,436 @@ static int idle_on_input(int code, int press)
     idle_exit();
     idle_note_input();
     return 1;
+}
+/* ------------------------------------------------------- calib (v19) --- */
+/* The button calibration / diagnostic page: what the device actually
+ * sends. Asked for 2026-12-03 ("maybe a button calib would be
+ * useful") — this is how the PLAY problem gets diagnosed (part 4):
+ * if START emits something other than BTN_START, the log shows it
+ * here instead of a silent nothing.
+ *
+ * Reach: the page cycle, one SELECT step past HOOKS (GLOBAL -> VIS
+ * -> HOOKS -> CALIB); D-pad left from CALIB goes back to HOOKS, and
+ * any firmware page change closes it (calib_poll, after every
+ * app_frame — the same host-page pattern as VIS/HOOKS). It never
+ * interferes with normal play: the recorders only watch (they log,
+ * they never consume an event), and the page only opens when the
+ * user steps to it.
+ *
+ * What it shows: every evdev event, live on screen and in the host
+ * log (fsynced, like every log line since v12) — key name + evdev
+ * code + PRESS/RELEASE, and axis name + raw value + min/max/centre
+ * + the normalised state (+/-/REST). Keys are recorded on every
+ * press/release; axes only when their normalised state changes
+ * (rest / pushed one way / pushed the other), so a held stick does
+ * not flood the list — but the live axis readout at the bottom is
+ * updated on every axis event, so the current value is always shown.
+ * A clears the event list. The log lines are the same text, so a
+ * device log alone diagnoses a button even without the screen. */
+#include <linux/input-event-codes.h>
+
+#define CALIB_NEV 18
+static int calib_active = 0;   /* also tentatively declared before render_frame() */
+static int calib_enter_page;
+struct calib_ev { uint32_t ms; int code; int value; int state; int mn, mx, flat, have; int is_abs; };
+static struct calib_ev calib_evs[CALIB_NEV];
+static int calib_nev;
+static int calib_last_state[6] = { -1, -1, -1, -1, -1, -1 };   /* per raw ABS code (ABS_X..ABS_RZ), -1 = unseen */
+static int calib_ax_val[6], calib_ax_mn[6], calib_ax_mx[6], calib_ax_flat[6], calib_ax_have[6], calib_ax_state[6];
+static int calib_held_code[8];
+static int calib_nheld;
+
+static const char *calib_key_name(int code)
+{
+    switch (code) {
+    case BTN_SOUTH: return "A";
+    case BTN_EAST: return "B";
+    case BTN_NORTH: return "X";
+    case BTN_WEST: return "Y";
+    case BTN_TL: return "L1";
+    case BTN_TR: return "R1";
+    case BTN_TL2: return "L2";
+    case BTN_TR2: return "R2";
+    case BTN_START: return "START";
+    case BTN_SELECT: return "SELECT";
+    case BTN_MODE: return "MENU";
+    case BTN_THUMBL: return "L3";
+    case BTN_THUMBR: return "R3";
+    case BTN_DPAD_UP: return "D-UP";
+    case BTN_DPAD_DOWN: return "D-DOWN";
+    case BTN_DPAD_LEFT: return "D-LEFT";
+    case BTN_DPAD_RIGHT: return "D-RIGHT";
+    case KEY_UP: return "K-UP";
+    case KEY_DOWN: return "K-DOWN";
+    case KEY_LEFT: return "K-LEFT";
+    case KEY_RIGHT: return "K-RIGHT";
+    case KEY_ENTER: return "ENTER";
+    case KEY_ESC: return "ESC";
+    case KEY_VOLUMEUP: return "VOL+";
+    case KEY_VOLUMEDOWN: return "VOL-";
+    case KEY_PLAYPAUSE: return "PLAYPAUSE";
+    case KEY_PLAY: return "PLAY";
+    case KEY_POWER: return "POWER";
+    default: return NULL;
+    }
+}
+static const char *calib_axis_name(int code)
+{
+    switch (code) {
+    case ABS_X: return "LX";
+    case ABS_Y: return "LY";
+    case ABS_Z: return "Z";
+    case ABS_RX: return "RX";
+    case ABS_RY: return "RY";
+    case ABS_RZ: return "RZ";
+    default: return NULL;
+    }
+}
+static void calib_push(struct calib_ev *e)
+{
+    if (calib_nev < CALIB_NEV) {
+        calib_evs[calib_nev++] = *e;
+    } else {
+        memmove(calib_evs, calib_evs + 1, sizeof(struct calib_ev) * (CALIB_NEV - 1));
+        calib_evs[CALIB_NEV - 1] = *e;
+    }
+    live_dirty = 1;
+}
+/* Called from ev_key for every press/release (before the idle check,
+ * so even an idle-swallowed input is recorded). */
+static void calib_note_key(int code, int press)
+{
+    char name[16];
+    const char *n = calib_key_name(code);
+    if (n) snprintf(name, sizeof name, "%s", n);
+    else snprintf(name, sizeof name, "0x%03x", code);
+    logmsg("calib: key %-10s 0x%03x %s\n", name, code, press ? "PRESS" : "RELEASE");
+    if (press) {
+        int found = 0;
+        for (int i = 0; i < calib_nheld; i++) if (calib_held_code[i] == code) found = 1;
+        if (!found && calib_nheld < 8) calib_held_code[calib_nheld++] = code;
+    } else {
+        for (int i = 0; i < calib_nheld; i++)
+            if (calib_held_code[i] == code) { calib_held_code[i] = calib_held_code[--calib_nheld]; break; }
+    }
+    struct calib_ev e = { now_ms, code, press, 0, 0, 0, 0, 0, 0 };
+    calib_push(&e);
+}
+/* Called from ev_abs after the state is computed, with the range the
+ * handler read at open time. Records only state changes; the live
+ * readout is updated on every call. */
+static void calib_note_abs(int code, int value, int state, int mn, int mx, int flat, int have)
+{
+    if (code < ABS_X || code > ABS_RZ) return;
+    int i = code - ABS_X;
+    calib_ax_val[i] = value; calib_ax_mn[i] = mn; calib_ax_mx[i] = mx;
+    calib_ax_flat[i] = flat; calib_ax_have[i] = have; calib_ax_state[i] = state;
+    if (calib_last_state[i] == state) return;
+    calib_last_state[i] = state;
+    const char *n = calib_axis_name(code);
+    int centre = have ? (mn + mx) / 2 : 0;
+    logmsg("calib: axis %-3s %5d (%d..%d c%d flat %d) %s\n", n ? n : "ABS",
+           value, mn, mx, centre, flat, state == 0 ? "REST" : state == 1 ? "+" : "-");
+    struct calib_ev e = { now_ms, code, value, state, mn, mx, flat, have, 1 };
+    calib_push(&e);
+}
+static void calib_open(void)
+{
+    calib_active = 1;
+    calib_enter_page = r36s_page_now();
+    live_dirty = 1;
+    logmsg("calib: CALIB page on (SELECT right past HOOKS)\n");
+}
+static void calib_close(void)
+{
+    calib_active = 0;
+    live_dirty = 1;
+    logmsg("calib: CALIB page off\n");
+}
+static void calib_poll(void)
+{
+    if (!calib_active) return;
+    if (r36s_page_now() != calib_enter_page) {
+        calib_close();
+        logmsg("calib: CALIB page off (firmware page changed to %s)\n", r36s_page_name());
+    }
+}
+static void calib_clear(void)
+{
+    calib_nev = 0;
+    live_dirty = 1;
+    logmsg("calib: event list cleared\n");
+}
+static void render_calib(void)
+{
+    frect(0, 0, 640, 480, 0x0000);
+    /* title row: CALIB + the world name in the firmware's rainbow,
+     * beat count at the right (the VIS/HOOKS chrome). */
+    ftext(8, 6, 2, C_TEXT, "CALIB");
+    {
+        int mx = 8 + ftext_w("CALIB", 2) + 8;
+        const char *w = ps_world_name(ps_world_now());
+        for (int i = 0; w[i]; i++, mx += 8)
+            ftext(mx, 6, 2, r36s_vis_world_col(i), (char[]){ w[i], 0 });
+    }
+    {
+        char beat[24];
+        snprintf(beat, sizeof beat, "BEAT %u", (unsigned)(r36s_beat_tick() / 24u));
+        ftext(640 - 8 - ftext_w(beat, 2), 6, 2, C_DIMT, beat);
+    }
+    ftext(8, 44, 1, C_DIMT, "BUTTON / AXIS DIAGNOSTIC - EVERY EVENT IS LOGGED (fsync)");
+    /* the event list, oldest at the top. */
+    for (int i = 0; i < calib_nev; i++) {
+        char buf[96];
+        struct calib_ev *e = &calib_evs[i];
+        if (!e->is_abs) {
+            /* a key event */
+            const char *n = calib_key_name(e->code);
+            if (n) snprintf(buf, sizeof buf, "%6u  %-10s %s", (unsigned)e->ms, n, e->value ? "PRESS" : "RELEASE");
+            else snprintf(buf, sizeof buf, "%6u  0x%03x      %s", (unsigned)e->ms, e->code, e->value ? "PRESS" : "RELEASE");
+        } else {
+            const char *n = calib_axis_name(e->code);
+            int centre = e->have ? (e->mn + e->mx) / 2 : 0;
+            snprintf(buf, sizeof buf, "%6u  %-3s %5d  (%d..%d c%d) %s", (unsigned)e->ms,
+                     n ? n : "ABS", e->value, e->mn, e->mx, centre,
+                     e->state == 0 ? "REST" : e->state == 1 ? "+" : "-");
+        }
+        ftext(8, 64 + i * 12, 1, C_TEXT, buf);
+    }
+    /* held keys, then the live axis readout (LX/LY/RX/RY; Z/RZ are
+     * the fallback when a layout reports the right stick there). */
+    {
+        char buf[96];
+        int x = 8;
+        ftext(8, 292, 1, C_DIMT, "HELD:");
+        if (!calib_nheld) {
+            ftext(8 + ftext_w("HELD: ", 1), 292, 1, C_TEXT, "(none)");
+        } else {
+            for (int i = 0; i < calib_nheld; i++) {
+                const char *n = calib_key_name(calib_held_code[i]);
+                if (n) snprintf(buf, sizeof buf, "%s ", n);
+                else snprintf(buf, sizeof buf, "0x%03x ", calib_held_code[i]);
+                ftext(x + ftext_w("HELD: ", 1), 292, 1, C_TEXT, buf);
+                x += ftext_w(buf, 1);
+            }
+        }
+    }
+    {
+        static const int ax_code[4] = { ABS_X, ABS_Y, ABS_RX, ABS_RY };
+        static const int ax_fallback[4] = { -1, -1, ABS_Z, ABS_RZ };
+        static const char *ax_name[4] = { "LX", "LY", "RX", "RY" };
+        for (int a = 0; a < 4; a++) {
+            int i = ax_code[a] - ABS_X;
+            if (!calib_ax_have[i] && ax_fallback[a] >= 0) i = ax_fallback[a] - ABS_X;
+            char buf[96];
+            if (calib_ax_have[i])
+                snprintf(buf, sizeof buf, "%s %5d  (%d..%d c%d flat %d) %s", ax_name[a],
+                         calib_ax_val[i], calib_ax_mn[i], calib_ax_mx[i],
+                         (calib_ax_mn[i] + calib_ax_mx[i]) / 2, calib_ax_flat[i],
+                         calib_ax_state[i] == 0 ? "REST" : calib_ax_state[i] == 1 ? "+" : "-");
+            else
+                snprintf(buf, sizeof buf, "%s -----  (no events yet)", ax_name[a]);
+            ftext(8, 308 + a * 12, 1, C_TEXT, buf);
+        }
+    }
+    ftext(8, 448, 1, C_DIMT, "D-PAD L/R PAGE   A CLEAR   START+SEL QUIT");
+}
+/* -------------------------------------------------------- midi (v19) --- */
+/* USB MIDI clock out: the port sends MIDI clock (0xF8, 24 ppq) so
+ * external gear can sync to the port's tempo, with 0xFA on transport
+ * start and 0xFC on stop. The clock is driven by the engine's own
+ * beat tick (r36s_beat_tick, 24 ticks per beat — exactly 24 ppq), so
+ * it follows the global tempo (50..250 BPM) with nothing to tune,
+ * and it costs one byte per tick.
+ *
+ * VERDICT (researched 2026-12-03, from the 4.4 BSP kernel config —
+ * the same generation as KNULLI's 4.4.189 — and the m8c/KNULLI
+ * findings): NOT feasible from the port alone on stock KNULLI.
+ * The gadget framework is there (CONFIG_USB_CONFIGFS=y, the dwc2
+ * UDC is dual-role), but the MIDI function is NOT built — neither
+ * CONFIG_USB_CONFIGFS_F_MIDI nor the legacy g_midi — and there is
+ * no USB-MIDI host support either (CONFIG_SND_USB_AUDIO is not
+ * set). So on stock KNULLI there is no /dev/snd/midi* for the port
+ * to write to, and no gadget the port could enable. What it would
+ * take: a kernel rebuild with CONFIG_USB_CONFIGFS_F_MIDI=y (or
+ * g_midi), plus a configfs gadget setup (a script, not the port —
+ * the port must not take over the USB port itself), or a USB MIDI
+ * interface plus a snd-usb-audio module build. This config is a
+ * proxy (Batocera's rk3128 4.4.194 defconfig), not KNULLI's own
+ * rk3326 config — so the port PROBES the real device at startup
+ * and logs what it finds (see midi_probe), and the launcher greps
+ * /proc/config.gz into launch.log. If a future KNULLI (or a custom
+ * kernel) provides a MIDI device, the port uses it with no change.
+ *
+ * Output, in order: (1) an ALSA rawmidi device (/dev/snd/midi*),
+ * if one exists — that is what a USB MIDI gadget exposes; (2) a
+ * file, midi-clock.bin, in the port folder (raw clock bytes: 0xFA,
+ * 0xF8 ticks, 0xFC) — the headless proof reads it back, and on the
+ * device it is the record that the clock ran. The file is capped
+ * at 1 MB (about 5 hours at 136 BPM); the clock keeps running
+ * past the cap, it just stops recording. Nothing is faked: when
+ * there is no MIDI device the log says so plainly. */
+#include <dirent.h>
+
+static int midi_fd = -1;              /* rawmidi fd, or -1 */
+static FILE *midi_file;
+static char midi_out_desc[64];
+static uint32_t midi_ticks;
+static uint32_t midi_last_tick;
+static int midi_tick_seen;
+static int midi_was_playing;
+static uint32_t midi_bytes_written;
+static int midi_file_full;
+static uint8_t midi_buf[64];
+static int midi_nbuf;
+
+static void midi_flush(void)
+{
+    if (!midi_nbuf) return;
+    if (midi_fd >= 0) {
+        ssize_t w = write(midi_fd, midi_buf, (size_t)midi_nbuf);
+        (void)w;
+    } else if (midi_file) {
+        if (fwrite(midi_buf, 1, (size_t)midi_nbuf, midi_file) == (size_t)midi_nbuf)
+            midi_bytes_written += (uint32_t)midi_nbuf;
+        if (midi_bytes_written >= 1024u * 1024u && !midi_file_full) {
+            midi_file_full = 1;
+            logmsg("midi: midi-clock.bin reached 1 MB — recording stops, the clock keeps running\n");
+        }
+        fflush(midi_file);
+    }
+    midi_nbuf = 0;
+}
+static void midi_send_byte(uint8_t b)
+{
+    if (midi_file_full && midi_fd < 0) return;
+    midi_buf[midi_nbuf++] = b;
+    if (midi_nbuf >= (int)sizeof midi_buf) midi_flush();
+}
+/* The startup probe: what MIDI can this device actually do? Every
+ * line lands in the host log, so the next device log settles it. */
+static void midi_probe(void)
+{
+    DIR *d = opendir("/dev/snd");
+    int n_midi = 0;
+    char first_midi[64] = "";
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            if (!strncmp(e->d_name, "midi", 4)) {
+                n_midi++;
+                if (!first_midi[0]) snprintf(first_midi, sizeof first_midi, "/dev/snd/%s", e->d_name);
+            }
+        }
+        closedir(d);
+    }
+    logmsg("midi: probe: /dev/snd/midi* : %d found%s%s\n", n_midi,
+           first_midi[0] ? " (first " : "", first_midi[0] ? first_midi : "");
+    logmsg("midi: probe: /dev/snd/seq : %s\n", access("/dev/snd/seq", F_OK) == 0 ? "present" : "absent");
+    d = opendir("/sys/class/udc");
+    if (d) {
+        struct dirent *e;
+        int n = 0;
+        char names[128] = "";
+        while ((e = readdir(d)) != NULL) {
+            if (e->d_name[0] == '.') continue;
+            n++;
+            if ((int)strlen(names) + (int)strlen(e->d_name) + 2 < (int)sizeof names) {
+                if (names[0]) strncat(names, ",", sizeof names - strlen(names) - 1);
+                strncat(names, e->d_name, sizeof names - strlen(names) - 1);
+            }
+        }
+        closedir(d);
+        logmsg("midi: probe: /sys/class/udc : %d (%s)\n", n, names[0] ? names : "none");
+    } else {
+        logmsg("midi: probe: /sys/class/udc : absent (no UDC — gadget impossible)\n");
+    }
+    logmsg("midi: probe: /sys/kernel/config/usb_gadget : %s\n",
+           access("/sys/kernel/config/usb_gadget", F_OK) == 0 ? "present" : "absent");
+    logmsg("midi: probe: /proc/config.gz : %s (the launcher greps it for the MIDI options)\n",
+           access("/proc/config.gz", F_OK) == 0 ? "present" : "absent");
+    /* loaded modules: the ones that would make MIDI work. */
+    {
+        FILE *f = fopen("/proc/modules", "r");
+        int have_usbmidi = 0, have_usbaudio = 0, have_gmidi = 0, have_fmidi = 0, have_composite = 0, have_dwc2 = 0;
+        if (f) {
+            char line[256];
+            while (fgets(line, sizeof line, f)) {
+                if (!strncmp(line, "snd_usbmidi_lib ", 16)) have_usbmidi = 1;
+                else if (!strncmp(line, "snd_usb_audio ", 14)) have_usbaudio = 1;
+                else if (!strncmp(line, "g_midi ", 7)) have_gmidi = 1;
+                else if (!strncmp(line, "usb_f_midi ", 11)) have_fmidi = 1;
+                else if (!strncmp(line, "libcomposite ", 13)) have_composite = 1;
+                else if (!strncmp(line, "dwc2 ", 5)) have_dwc2 = 1;
+            }
+            fclose(f);
+        }
+        logmsg("midi: probe: modules: snd-usb-audio %s, snd-usbmidi-lib %s, g_midi %s, usb_f_midi %s, libcomposite %s, dwc2 %s\n",
+               have_usbaudio ? "yes" : "no", have_usbmidi ? "yes" : "no",
+               have_gmidi ? "yes" : "no", have_fmidi ? "yes" : "no",
+               have_composite ? "yes" : "no", have_dwc2 ? "yes" : "no");
+    }
+    if (first_midi[0]) {
+        midi_fd = open(first_midi, O_WRONLY | O_NONBLOCK);
+        if (midi_fd >= 0) {
+            snprintf(midi_out_desc, sizeof midi_out_desc, "rawmidi %s", first_midi);
+            logmsg("midi: clock out on %s\n", midi_out_desc);
+            return;
+        }
+        logmsg("midi: %s exists but would not open (%s) — falling back to the file\n", first_midi, strerror(errno));
+    }
+    midi_file = fopen("midi-clock.bin", "wb");
+    if (midi_file) {
+        snprintf(midi_out_desc, sizeof midi_out_desc, "file midi-clock.bin");
+        logmsg("midi: no MIDI device on this system — clock recorded to midi-clock.bin (raw 0xFA/0xF8/0xFC bytes, 1 MB cap)\n");
+    } else {
+        snprintf(midi_out_desc, sizeof midi_out_desc, "nowhere (no device, file would not open)");
+        logmsg("midi: WARNING: no MIDI device and midi-clock.bin would not open — clock bytes are dropped\n");
+    }
+}
+/* Called after every rendered block, in both main loops. The beat
+ * tick is 24 per beat, so one 0xF8 per tick advanced is exactly
+ * 24 ppq at the current global tempo. */
+static void midi_clock_poll(void)
+{
+    int playing = r36s_playing();
+    if (playing && !midi_was_playing) {
+        midi_send_byte(0xFA);
+        logmsg("midi: transport START — clock running (%s)\n", midi_out_desc);
+    }
+    if (!playing && midi_was_playing) {
+        midi_send_byte(0xFC);
+        midi_flush();
+        logmsg("midi: transport STOP — %u ticks sent\n", midi_ticks);
+    }
+    midi_was_playing = playing;
+    if (!playing) return;
+    uint32_t tick = r36s_beat_tick();
+    if (!midi_tick_seen) {
+        midi_last_tick = tick;
+        midi_tick_seen = 1;
+        return;
+    }
+    uint32_t adv = tick - midi_last_tick;
+    if (adv > 96u) {   /* a jump (pause, seek): never burst-flood, just catch up */
+        logmsg("midi: tick jump %u — catching up (capped at 96)\n", adv);
+        adv = 96u;
+    }
+    while (adv-- > 0) {
+        midi_send_byte(0xF8);
+        midi_last_tick++;
+        midi_ticks++;
+        if (midi_ticks % 3600u == 0)
+            logmsg("midi: %u ticks sent (%d BPM, %s)\n", midi_ticks, ps_bpm(), midi_out_desc);
+    }
+}
+static void midi_clock_close(void)
+{
+    if (midi_was_playing) midi_send_byte(0xFC);
+    midi_flush();
+    if (midi_fd >= 0) { close(midi_fd); midi_fd = -1; }
+    if (midi_file) { fclose(midi_file); midi_file = NULL; }
+    logmsg("midi: clock off — %u ticks sent to %s\n", midi_ticks, midi_out_desc);
 }
 /* ------------------------------------------------------- native render --- */
 /* One 256-frame block (APP_BLOCK) through the real engine. The app
@@ -4547,7 +6868,7 @@ static void evdev_open(void)
 }
 
 static uint32_t stick_state[4];      /* 0 centre, 1 +, 2 - (per stick axis) */
-static int stick_role[4] = { E_K1, E_K2, E_K3, E_K4 };
+static int stick_punch_src[2] = { -1, -1 };   /* v19: which punch source the left stick holds (axis 0/1), -1 none */
 static uint32_t held_buttons;         /* our own held set, for START+SELECT */
 
 /* button taps that release themselves (R3 -> FX page): label + release ms */
@@ -4573,6 +6894,7 @@ static void ev_key(int code, int value)
     /* value 1 = press, 0 = release, 2 = autorepeat (ignored: we repeat ourselves) */
     int press = value == 1, release = value == 0;
     if (value == 2) return;
+    calib_note_key(code, press);   /* v19: CALIB records every key, even an idle-swallowed one */
     /* v18: idle screensaver — any input resets the 60 s timer; while
      * idle, A cycles the VIS mode and any other input exits idle (and
      * is swallowed). idle_on_input() returns 1 when it consumed it. */
@@ -4581,7 +6903,7 @@ static void ev_key(int code, int value)
     switch (code) {
     case BTN_START: bit = 1u << 0; if (press) panel_press_button(B_PLAY); else if (release) panel_release_button(B_PLAY); break;
     case BTN_SELECT: bit = 1u << 1; if (press) panel_press_button(B_SAVE); else if (release) panel_release_button(B_SAVE); break;
-    case BTN_SOUTH: if (vis_active) { if (press) vis_mode_cycle(); break; } if (hooks_active) { if (press) hooks_rotate_toggle(); break; } if (press) live_press(0, live_cursor); else if (release) live_release(0); break; /* A -> cursor cell (on VIS: cycle the visual mode, on HOOKS: toggle ROTATE, no note) */
+    case BTN_SOUTH: if (calib_active) { if (press) calib_clear(); break; } if (vis_active) { if (press) vis_mode_cycle(); break; } if (hooks_active) { if (press) hooks_rotate_toggle(); break; } if (press) live_press(0, live_cursor); else if (release) live_release(0); break; /* A -> cursor cell (on CALIB: clear the event list, on VIS: cycle the visual mode, on HOOKS: toggle ROTATE, no note) */
     case BTN_EAST:  if (press) live_press(1, 1); else if (release) live_release(1); break;   /* B -> FX 1 (G3) */
     case BTN_NORTH: if (press) live_press(2, 2); else if (release) live_release(2); break;   /* X -> FX 2 (A3) */
     case BTN_WEST:  if (press) live_press(3, 3); else if (release) live_release(3); break;   /* Y -> FX 3 (B3) */
@@ -4673,31 +6995,88 @@ static void ev_abs(int code, int value)
         float norm = half > 0.0f ? ((float)value - centre) / half : 0.0f;
         state = norm > dz ? 1 : norm < -dz ? 2 : 0;
     }
-    /* left stick in GRID mode navigates the FX grid cursor; everywhere
-     * else (MACRO mode, right stick) the sticks drive the K1..K4 macros */
-    if (axis < 2 && live_mode == LIVE_GRID && !vis_active && !hooks_active) {   /* v15: on VIS/HOOKS the left stick drives the selected knob */
-        if (state != 0 && stick_state[axis] == 0) {
-            live_cursor_move(axis == 0 ? (state == 1 ? +1 : -1) : 0,
-                             axis == 1 ? (state == 1 ? +1 : -1) : 0);
+    /* v19: CALIB records every axis event (state changes only — the
+     * live readout is updated on every call). The range is the one
+     * read at open time, so the CALIB page shows what the device
+     * actually reports. */
+    calib_note_abs(code, value, state,
+                   ev_abs_min[ev_cur_dev][axis], ev_abs_max[ev_cur_dev][axis],
+                   ev_abs_flat[ev_cur_dev][axis], ev_abs_have[ev_cur_dev][axis]);
+    /* v19: the left stick is page-dependent now (the 19:47 refinement
+     * of the 19:44 remap):
+     *  - ECHO in GRID mode: the grid cursor, exactly as in v18 (A
+     *    still punches the selected cell). In MACRO mode on ECHO the
+     *    stick punches instead — the cursor is a GRID-mode thing,
+     *    and the old MACRO knob role is gone entirely.
+     *  - LINE_SEQ: the line's STYLE — the pattern slot (the ALGO
+     *    encoder: AUTO / SPARSE / RIFF). There is no numbered
+     *    pattern bank in the firmware; STYLE is the pattern control
+     *    on this page (app.c: the ALGO encoder on LINE_SEQ steps the
+     *    style). Left/down = previous, right/up = next.
+     *  - every other page: punch-ins — UP glitch stutter (STAIRS),
+     *    DOWN reverse (REVERSE), LEFT sweep down (TAPE), RIGHT sweep
+     *    up (RISER); quick flick latches, hold is momentary (the
+     *    ECHO-grid latch rule, sources 4..7 — the face buttons keep
+     *    0..3). On the host pages (VIS/HOOKS/CALIB) the stick also
+     *    punches: the knob is driven by the right stick Y there now.
+     * The right stick Y drives the level of the selected knob (the
+     * one L2/R2 picks); right stick X is unused for now. */
+    if (axis < 2) {
+        /* A direction change without centring (1 -> 2 or 2 -> 1)
+         * counts as a release followed by a new push — a flick
+         * across the stick must not be swallowed. And a punch the
+         * stick was holding ends whenever the stick moves (released,
+         * changed direction, or the page changed under it) — so a
+         * punch started on one page can never stick when the stick
+         * is re-used as the cursor or the STYLE control. */
+        if (state != stick_state[axis] && stick_punch_src[axis] >= 0) {
+            live_release(stick_punch_src[axis]);
+            stick_punch_src[axis] = -1;
+        }
+        if (live_grid_active() && live_mode == LIVE_GRID && !vis_active && !hooks_active && !calib_active) {
+            if (state != 0 && state != stick_state[axis]) {
+                live_cursor_move(axis == 0 ? (state == 1 ? +1 : -1) : 0,
+                                 axis == 1 ? (state == 1 ? +1 : -1) : 0);
+                stick_state[axis] = state;
+            } else if (state == 0) {
+                stick_state[axis] = 0;
+            }
+            return;
+        }
+        if (r36s_page_is_line_seq() && !vis_active && !hooks_active && !calib_active) {
+            if (state != 0 && state != stick_state[axis]) {
+                panel_enc(E_ALGO, state == 1 ? +1 : -1);   /* STYLE -/+ (left/down prev, right/up next) */
+                stick_state[axis] = state;
+            } else if (state == 0) {
+                stick_state[axis] = 0;
+            }
+            return;
+        }
+        {
+            int src = -1, cell = -1;
+            if (axis == 0) { src = state == 1 ? 7 : 6; cell = state == 1 ? 13 : 12; }   /* RIGHT RISER, LEFT TAPE */
+            else { src = state == 1 ? 5 : 4; cell = state == 1 ? 11 : 14; }              /* DOWN REVERSE, UP STAIRS */
+            if (state != 0 && state != stick_state[axis]) {
+                live_press(src, cell);
+                stick_punch_src[axis] = src;
+                stick_state[axis] = state;
+            } else if (state == 0) {
+                stick_state[axis] = 0;
+            }
+        }
+        return;
+    }
+    if (axis == 3) {   /* right stick Y: the selected knob's level */
+        if (state != 0 && state != stick_state[axis]) {
+            panel_enc(E_K1 + knob_sel, state == 1 ? +1 : -1);
             stick_state[axis] = state;
         } else if (state == 0) {
             stick_state[axis] = 0;
         }
-        return;
     }
-    if (state != 0 && stick_state[axis] == 0) {
-        /* v13: left stick X (axis 0) in MACRO mode drives the SELECTED
-         * knob (L2/R2 choose it); the other axes keep their fixed knobs
-         * (left Y = K2, right X/Y = K3/K4). If the selected knob is
-         * K2/K3/K4, both paths drive the same knob — same direction,
-         * no conflict. (In GRID mode the left stick still moves the
-         * cursor; this branch is MACRO mode / right stick only.) */
-        panel_enc(axis == 0 ? E_K1 + knob_sel : stick_role[axis], state == 1 ? +1 : -1);
-        stick_state[axis] = state;
-    } else if (state == 0) {
-        stick_state[axis] = 0;
-    }
+    /* axis 2 (right stick X): tracked for the CALIB readout, no action. */
 }
+
 static void ev_poll(void)
 {
     struct pollfd pfd[MAX_EVDEV];
@@ -4728,7 +7107,7 @@ static uint64_t mono_ms(void)
  *          keyN (N=0..26)  enc:ROLE:DELTA (ROLE=select|algo|preset|k1|k2|k3|k4)
  *          master:V (0..1023)  l2 r2 (v13: knob select prev/next)
  * Buttons/keys press at ms and release 50 ms (keys 150 ms) later. */
-struct script_ev { uint32_t ms; int kind; int a; int b; }; /* kind 0 press btn, 1 release btn, 2 press key, 3 release key, 4 enc, 5 master, 6 punch press, 7 punch release, 8 cursor move, 9 L3, 10 R3, 11 L2 (knob prev), 12 R2 (knob next), 13 ppm, 14 vmode (cycle the VIS mode), 15 hook (select hook by index), 16 rotate (set/toggle ROTATE: a 0/1/2 = off/on/toggle) */
+struct script_ev { uint32_t ms; int kind; int a; int b; }; /* kind 0 press btn, 1 release btn, 2 press key, 3 release key, 4 enc, 5 master, 6 punch press, 7 punch release, 8 cursor move, 9 L3, 10 R3, 11 L2 (knob prev), 12 R2 (knob next), 13 ppm, 14 vmode (cycle the VIS mode), 15 hook (select hook by index), 16 rotate (set/toggle ROTATE: a 0/1/2 = off/on/toggle), 17 calib (open the CALIB page) */
 static struct script_ev script_evs[256];
 static int n_script_evs;
 static const char *btn_names[NBTN] = { "fx", "sel", "env", "lfo", "edit", "glo", "home", "save", "arp", "seq", "play", "rec", "oct-", "oct+" };
@@ -4789,6 +7168,7 @@ static void script_parse(const char *s)
                 if (!strcmp(act + 5, hook_name(h))) { script_add(ms, 15, h, 0); done = 1; }
             if (!done) logmsg("script: unknown hook '%s'\n", act + 5);
         }
+        if (!done && !strcmp(act, "calib")) { script_add(ms, 17, 0, 0); done = 1; }   /* v19: open the CALIB page */
         if (!done && !strncmp(act, "rotate:", 7)) {   /* v18: rotate:on/off/toggle */
             if (!strcmp(act + 7, "on")) { script_add(ms, 16, 1, 0); done = 1; }
             else if (!strcmp(act + 7, "off")) { script_add(ms, 16, 0, 0); done = 1; }
@@ -4827,6 +7207,7 @@ static void script_apply(uint32_t ms)
         case 14: vis_mode_cycle(); break;   /* v14: script "vmode" */
         case 15: hook_select(script_evs[i].a); hooks_rotate_auto = 0; break;   /* v15: script "hook:NAME" (a manual pick, not a rotation pick) */
         case 16: if (script_evs[i].a == 2) hooks_rotate_toggle(); else hooks_rotate_set(script_evs[i].a); break;   /* v18: script "rotate:on/off/toggle" */
+        case 17: calib_open(); break;   /* v19: script "calib" */
         }
         script_evs[i].ms = 0xFFFFFFFFu;   /* v14: fired — never re-fire on a later pass */
     }
@@ -4948,11 +7329,11 @@ int main(int argc, char **argv)
         }
         else if (!strcmp(argv[i], "--help")) {
             printf("usage: %s [--headless SECONDS] [--wav F] [--ppm F] [--audio DEV] [--fb DEV] [--log F] [--no-log] [--safe-video] [--no-audio] [--test-segfault] [--gain G] [--tempo full|tape|auto] [--master V]\n", argv[0]);
-            printf("v18 WARP native: no .rfm1 module file (the engine is compiled in).\n");
+            printf("v19 WARP native: no .rfm1 module file (the engine is compiled in).\n");
             fflush(stdout);
             return 0;
         } else if (argv[i][0] != '-') {
-            fprintf(stderr, "v18 WARP native: no module file — just run %s (a .rfm1 is not used anymore)\n", argv[0]);
+            fprintf(stderr, "v19 WARP native: no module file — just run %s (a .rfm1 is not used anymore)\n", argv[0]);
             return 2;
         }
         else { fprintf(stderr, "unknown option: %s\n", argv[i]); return 2; }
@@ -5017,8 +7398,8 @@ int main(int argc, char **argv)
         *(volatile unsigned char *)0xdead0000UL = 0;
         _exit(42);
     }
-    logmsg("WARP host v18 native starting, pid %d\n", (int)getpid());
-    fprintf(stderr, "WARP host v18 native starting, pid %d\n", (int)getpid());
+    logmsg("WARP host v19 native starting, pid %d\n", (int)getpid());
+    fprintf(stderr, "WARP host v19 native starting, pid %d\n", (int)getpid());
     fflush(stderr);
     /* v18: keep the device awake while the port runs (consoleblank +
      * autosleep off), restored on clean exit. */
@@ -5034,19 +7415,26 @@ int main(int argc, char **argv)
     panel_master(master_arg >= 0 ? master_arg : 4096);
     logmsg("panel ready: master %d, world %d %s\n", panel_master_get(),
            ps_world_now(), ps_world_name(ps_world_now()));
-logmsg("v18: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
+logmsg("v19: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
            tempo_opt == 0 ? "auto" : tempo_opt == 1 ? "full" : "tape",
            panel_master_get());
-    /* v13: tempo pinned at 136 BPM (all BPMs 136, for performance).
-     * Confirm at runtime, so the log proves it on the device too (the
-     * build already fails if the patch did not apply). */
+    /* v19: ONE global tempo, 50..250 BPM, default 136 (the GROOVE
+     * page's TEMPO knob drives it — the v13 pin is superseded).
+     * Confirm at runtime, so the log proves it on the device too
+     * (the build already fails if the patch did not apply): all
+     * eight world BPMs are 136 (the base) and the tempo reads 136
+     * with the knob at its default (0). */
     {
         int wb[8], bad = 0, w;
         for (w = 0; w < 8; w++) { wb[w] = ps_world_bpm(w); if (wb[w] != 136) bad = 1; }
-        logmsg("tempo: pinned 136 BPM (worlds %d %d %d %d %d %d %d %d)%s\n",
-               wb[0], wb[1], wb[2], wb[3], wb[4], wb[5], wb[6], wb[7],
-               bad ? " WARNING: not all 136" : "");
+        logmsg("tempo: global 50..250 BPM, default 136 (worlds %d %d %d %d %d %d %d %d, P_TEMPO -86..+114, now %d)%s\n",
+               wb[0], wb[1], wb[2], wb[3], wb[4], wb[5], wb[6], wb[7], ps_bpm(),
+               bad ? " WARNING: not all worlds 136" : "");
     }
+    /* v19: MIDI clock out — probe what this device can do, and start
+     * the clock (rawmidi if one exists, else midi-clock.bin). */
+    midi_probe();
+    logmsg("calib: CALIB page is one SELECT right past HOOKS (GLOBAL -> VIS -> HOOKS -> CALIB)\n");
 
     int16_t *abuf = malloc(APP_BLOCK * 2u * sizeof(int16_t));
     if (!abuf) { fprintf(stderr, "out of memory\n"); return 1; }
@@ -5069,11 +7457,13 @@ logmsg("v18: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
             maybe_autoplay_default();
             vis_poll();   /* v14: a firmware page change closes VIS */
             hooks_poll();   /* v15: a firmware page change closes HOOKS (and stops the hook) */
+            calib_poll();   /* v19: a firmware page change closes CALIB */
             hooks_rotate_poll();   /* v18: a new AUTO PLAY chapter picks a random hook */
             idle_poll(now_ms);   /* v18: 60 s no input -> VIS screensaver */
             /* v13: tempo proof — log the BPM every 5 s of rendered time,
-             * so a long run shows it never leaves 136 across world
-             * changes and AUTO PLAY chapters. */
+             * so a long run shows it holds the set tempo across world
+             * changes and AUTO PLAY chapters (v19: the global tempo,
+             * not the v13 pin). */
             if (now % 5000u == 0) {
                 int au_on = 0, chap = 0;
                 r36s_expect("autoplay", &au_on);
@@ -5087,12 +7477,14 @@ logmsg("v18: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
                 hook_mix(abuf, got);   /* v15: the hook synth, before gain/tape like the engine audio */
                 gain_apply(abuf, got);
                 vis_feed(abuf, got);   /* v14: VIS waveform + spectrum */
+                midi_clock_poll();   /* v19: MIDI clock out, one 0xF8 per engine tick */
                 wav_write(abuf, got);
                 audio_due += (double)APP_BLOCK * 1000.0 / 44100.0;
             }
         }
         wav_close();
         ppm_write(ppm_path);
+        midi_clock_close();   /* v19: stop the clock, flush the file */
         /* screen: count distinct colours in the LCD (true RGB565 now) */
         uint32_t nonzero = 0;
         static uint8_t seen[65536 / 8];
@@ -5206,6 +7598,7 @@ logmsg("v18: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
         maybe_autoplay_default();
         vis_poll();   /* v14: a firmware page change closes VIS */
         hooks_poll();   /* v15: a firmware page change closes HOOKS (and stops the hook) */
+        calib_poll();   /* v19: a firmware page change closes CALIB */
         hooks_rotate_poll();   /* v18: a new AUTO PLAY chapter picks a random hook */
         idle_poll(now_ms);   /* v18: 60 s no input -> VIS screensaver */
         t = mono_ns();
@@ -5214,6 +7607,7 @@ logmsg("v18: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
             hook_mix(abuf, got);   /* v15: the hook synth, before gain/tape like the engine audio */
             gain_apply(abuf, got);
             vis_feed(abuf, got);   /* v14: VIS waveform + spectrum */
+            midi_clock_poll();   /* v19: MIDI clock out, one 0xF8 per engine tick */
             tape_slew();
             if (tape_active) {
                 uint32_t ogot = tape_feed(abuf, got, tape_out, TAPE_OUT_FRAMES);
@@ -5302,6 +7696,7 @@ logmsg("v18: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
            (unsigned long long)total_output_frames, alsa_xruns,
            tape_active ? "tape" : "full", measured_r, tape_ratio,
            audio_gain, gain_peak, (unsigned long long)gain_clips, cause);
+    midi_clock_close();   /* v19: stop the clock, flush the file */
     app_panic();
     sleep_restore();   /* v18: give the device its sleep back */
     if (pcm_fd >= 0) close(pcm_fd);

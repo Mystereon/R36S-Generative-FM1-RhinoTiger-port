@@ -619,15 +619,26 @@ static void hook_mix(int16_t *pcm, uint32_t frames)
 }
 
 /* --- navigation: HOOKS sits one SELECT step past VIS (GLOBAL -> VIS
- * -> HOOKS). SELECT right from VIS opens it, SELECT left goes back
- * to VIS, right at the end does nothing, and any firmware page
- * change closes it (hooks_poll, after every app_frame). Leaving the
- * page stops the hook (hook_select(OFF)) — the hook plays only
- * while the HOOKS page is open. --- */
+ * -> HOOKS -> CALIB, v19). SELECT right from VIS opens HOOKS,
+ * right from HOOKS opens CALIB, SELECT left goes back one step,
+ * right at the end does nothing, and any firmware page change
+ * closes the open host page (hooks_poll / calib_poll, after every
+ * app_frame). Leaving HOOKS stops the hook (hook_select(OFF)) —
+ * the hook plays only while the HOOKS page is open. --- */
 static int hooks_active = 0;   /* also tentatively declared before render_frame() */
 static int hooks_enter_page;
 static int hostpage_select_enc(int d)
 {
+    if (calib_active) {
+        if (d < 0) {
+            calib_close();
+            hooks_active = 1;
+            hooks_enter_page = r36s_page_now();
+            live_dirty = 1;
+            logmsg("hooks: CALIB page off (back to HOOKS)\n");
+        }
+        return 1;   /* at the end of the cycle: right does nothing */
+    }
     if (hooks_active) {
         if (d < 0) {
             hooks_active = 0;
@@ -635,8 +646,12 @@ static int hostpage_select_enc(int d)
             hook_select(HOOK_OFF);
             live_dirty = 1;
             logmsg("hooks: HOOKS page off (back to VIS)\n");
+        } else if (d > 0) {
+            hooks_active = 0;
+            calib_open();
+            live_dirty = 1;
         }
-        return 1;   /* at the end of the cycle: right does nothing */
+        return 1;
     }
     if (vis_active) {
         if (d > 0) {

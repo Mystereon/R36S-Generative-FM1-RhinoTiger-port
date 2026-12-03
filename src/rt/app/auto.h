@@ -157,7 +157,7 @@ static void au_plan(int go_on, int world, int root, float bpm)
         want = fm_clampf(want, fm_maxf(125.0f, 140.0f + s), fm_minf(206.0f, 190.0f + s));   /* (all the worlds' reach) */
         if (!i && go_on < 2)
             want = au.base;              /* (the set begins where it was turned on) */
-        want = 136.0f;                   /* v13: pinned tempo — every chapter 136 BPM */
+        want = au.base;                  /* v19: global tempo — every chapter inherits the set's tempo */
         c->bpm = want;
         if (!i && go_on == 1) {          /* (from where the music is) */
             c->world = (uint8_t)world;
@@ -365,7 +365,7 @@ static void au_start(void)
     au.nset = set.auto_set ? set.auto_set : (uint8_t)(1u + (plat_ms() * 2654435761u >> 16) % 99u);
     au_fade = 1.0f;
     au_rested = 0;
-    au.base = (float)clamp(ps_bpm(), 125, 206);   /* (a clock's tempo too, within the worlds' reach) */
+    au.base = (float)clamp(ps_bpm(), 50, 250);   /* v19: global tempo — the set starts at the hand's tempo */
     if (!ps_playing() || boot_hold) {
         au_top();
         return;
@@ -421,9 +421,9 @@ static int au_turn(int p, int step)
     int v, w = ps_world_now();
     au.hold[p] = au.bar + AU_HOLD;
     if (p == P_TEMPO) {
-        au.bpm = 136.0f;                 /* v13: pinned tempo — the hand's tempo nudge during AUTO PLAY
-                                          * cannot move the set off 136 BPM (it still returns 1, so the
-                                          * knob shows TEMPO 136) */
+        au.bpm = fm_clampf((float)ps_bpm() + (float)step, 50.0f, 250.0f);   /* v19: global tempo — the hand's
+                                          * nudge moves the set (and au.base, so later chapters inherit it) */
+        au.base = au.bpm;
         au_push();
         return 1;
     }

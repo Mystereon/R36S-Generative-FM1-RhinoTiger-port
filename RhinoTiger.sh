@@ -1,6 +1,7 @@
 #!/bin/bash
-# WARP for the R36S (KNULLI) — launcher, v17 (NATIVE, visualisation page (thirteen modes,
-# incl. GOOM), WARP splash, real-music hooks at full speed — 24 hooks).
+# WARP for the R36S (KNULLI) — launcher, v19 (NATIVE, 26 VIS modes, WARP splash,
+# real-music hooks at full speed — 24 hooks, CALIB page, global tempo 50..250 BPM,
+# USB MIDI clock out when the kernel offers a MIDI device).
 # now says WARP and the splash is the WARP globe, but the folder and
 # .sh keep the RhinoTiger names (the settings file path and the
 # install steps depend on them).
@@ -217,6 +218,21 @@ fi
   fi
   ldd --version 2>/dev/null | head -1 || echo "(no ldd)"
   uname -a 2>/dev/null
+  # v19: USB MIDI clock — what the kernel actually offers. The port
+  # probes the same things itself, but the ground truth is the kernel
+  # config: /proc/config.gz (if IKCONFIG_PROC is on) says whether the
+  # MIDI gadget function and USB audio were built.
+  echo "midi (USB MIDI clock):"
+  echo "  /dev/snd/midi*: $(ls /dev/snd/midi* 2>/dev/null | tr '\n' ' ' || echo none)"
+  echo "  /dev/snd/seq: $([ -e /dev/snd/seq ] && echo present || echo absent)"
+  echo "  /sys/class/udc: $(ls /sys/class/udc 2>/dev/null | tr '\n' ' ' || echo absent)"
+  echo "  /sys/kernel/config/usb_gadget: $([ -d /sys/kernel/config/usb_gadget ] && echo present || echo absent)"
+  if [ -f /proc/config.gz ]; then
+    echo "  /proc/config.gz (MIDI options):"
+    zcat /proc/config.gz 2>/dev/null | grep -E "CONFIG_USB_CONFIGFS_F_MIDI|CONFIG_USB_F_MIDI|CONFIG_USB_G_MIDI|CONFIG_SND_USB_AUDIO|CONFIG_SND_RAWMIDI|CONFIG_SND_SEQUENCER|CONFIG_USB_CONFIGFS|CONFIG_IKCONFIG_PROC" | sed 's/^/    /' || echo "    (grep found nothing)"
+  else
+    echo "  /proc/config.gz: absent (kernel config not available)"
+  fi
 } >> launch.log 2>&1
 # v12: pstore — if a previous run panicked the kernel, its log may
 # survive in /sys/fs/pstore (RAM-backed, survives a reboot). Copy any

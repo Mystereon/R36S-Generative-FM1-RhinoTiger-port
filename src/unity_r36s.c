@@ -89,6 +89,17 @@ int r36s_page_is_echo(void)
 {
     return ui.page == PG_ECHO;
 }
+/* v19: the left stick on LINE_SEQ drives the line's STYLE (the
+ * pattern slot — the ALGO encoder), and the MIDI clock needs the
+ * transport state. Same pattern as r36s_page_is_echo. */
+int r36s_page_is_line_seq(void)
+{
+    return ui.page == PG_LINE_SEQ;
+}
+int r36s_playing(void)
+{
+    return ps_playing();
+}
 /* v13: AUTO PLAY on by default + the knob-select red label. Same
  * pattern — the host drives these, the app itself is untouched.
  * au_start() is the firmware's own AUTO PLAY start (the K1-up turn on
