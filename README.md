@@ -1,8 +1,79 @@
-# RhinoTiger on the R36S (KNULLI port) — v17 (NATIVE, GOOM + 24 hooks at full speed)
+# RhinoTiger on the R36S (KNULLI port) — v18 (dark-red border, hook rotation, lush hooks, screensaver, stick + START fixes)
 
 Generative psytrance firmware **RhinoTiger v1.2** by hacha, running on the
 R36S. It plays by itself — dark psy to hi-tech, 8 worlds, 4 macros — and
 you steer it with the R36S controls.
+
+## What's new in v18 — please read
+
+v18 is v17 with seven changes. Same engine, same 136 BPM, same 13 VIS
+modes, same 24 hooks at full speed — the music itself is unchanged, but
+the hooks sound different and the controls are fixed.
+
+**The beat border is dark red now.** The VIS page's frame border used
+to flash magenta on the beat; it now flashes **dark red** (half-bright
+red, `0x8000`), which reads clearly against the black frame and every
+mode picture. Same three-step pulse (thick on the beat, fading away
+through it). Nothing else changed colour — the mode names, the VECTOR
+lines and the world rainbow are as they were.
+
+**The hooks rotate.** When AUTO PLAY is running, the host now picks a
+**random hook at every chapter change** — a different one each chapter,
+never the same twice in a row, so a set walks through all 24 hooks
+instead of looping one forever. There is a **ROTATE** toggle on the
+HOOKS page (default **ON**, shown in green; press **A** on the HOOKS
+page to turn it off). ROTATE OFF is manual selection exactly as in v17.
+If you pick a hook by hand while ROTATE is on, it plays until the next
+chapter change, then a new random one is picked. The HOOKS page shows
+the ROTATE state and whether the current hook was picked by rotation.
+AUTO PLAY off means no rotation.
+
+**The hooks sound lush and dreamy now, and quieter.** Each hook note
+is three slightly detuned oscillators (±7 cents) with a near-pure
+fundamental, a slow 60 ms bloom instead of a sharp onset, a long
+600 ms release so notes blur into each other, a shallow 5 Hz vibrato,
+and a gentle 4-stage phaser (slow 0.15 Hz sweep) on the hook bus only —
+the engine audio is never touched. The mix level is down too: the
+hooks now sit about 9 dB under the generative backing (they were
+roughly level with it), so they float over the music instead of
+dominating it. Same notes, same timing, same full speed.
+
+**The device stays awake while the port runs.** The port disables
+console blanking and the kernel auto-sleep while it runs, and restores
+both when you quit (START+SELECT or power). It no longer goes to sleep
+mid-set.
+
+**Battery monitor.** The info block now shows `BAT 78%` (plus `CHG`
+while charging) on the VIS and HOOKS pages and in the live panel, read
+from the battery every 5 seconds. If there is no battery node it shows
+nothing — no error, no crash.
+
+**Idle screensaver.** 60 seconds with no input and the port jumps to
+the VIS page and starts **cycling the visualisation every 30 seconds**
+through all 13 modes. Any input wakes it immediately and returns to
+the page you were on. While it is cycling, **A** still cycles the mode
+by hand (and resets the 30-second timer).
+
+**The thumbsticks work now.** The stick handler was waiting for a
+deflection past ±20000, but the R36S sticks report 0..4095 (centre
+~2047) — so they never crossed the threshold and looked dead. The port
+now reads each axis's real range and normalises it, with a ~30%
+deadzone. Left stick in GRID mode moves the FX cursor; in MACRO mode
+it drives the selected knob (left/right) and K2 (up/down); the right
+stick is always K3/K4. The device log now prints each axis's
+min/max/flat/centre at startup.
+
+**START (PLAY) works now.** Two fixes. First, a quick tap could be
+lost: the renderer runs ahead and the firmware only samples the
+buttons when it is not catching up, so a press+release inside that
+window was invisible and PLAY looked dead. Button presses are now
+latched until the firmware has sampled them at least once, so every
+tap registers. Second, pressing **START to stop the music now also
+turns AUTO PLAY off**, so the music stays stopped (AUTO PLAY used to
+re-stage the set the moment the music stopped). Press START again to
+start the music; AUTO PLAY stays off until you turn it back on from
+the AUTO page (K1). START also works if the handheld reports it as a
+media key (PLAY/PLAY-PAUSE) instead of BTN_START.
 
 ## What's new in v17 — please read
 
@@ -427,14 +498,14 @@ playing underneath; the live layer is how you play *on top of it*.
 
 | R36S | FM-1 panel | What it does |
 |---|---|---|
-| START | PLAY | start / stop the sequencer |
+| START | PLAY | start / stop the sequencer. **Stopping the music also turns AUTO PLAY off**, so it stays stopped (press START again to play; AUTO PLAY stays off until you turn it back on from the AUTO page). |
 | SELECT | SAVE | break (drop) on most pages; **on the GLOBAL page: saves settings** |
-| A | white key under cursor | punch FX cell (click = latch, hold = momentary). **On the VIS page: cycles the visual mode** (SPECTRUM → SCOPE → PLASMA → VECTOR → PLANETS → ORGANIC → TUNNEL → STARFIELD → KALEIDOSCOPE → FIRE → RADIAL → WAVE → back) and plays no note. |
+| A | white key under cursor | punch FX cell (click = latch, hold = momentary). **On the VIS page: cycles the visual mode** (SPECTRUM → SCOPE → PLASMA → VECTOR → PLANETS → ORGANIC → TUNNEL → STARFIELD → KALEIDOSCOPE → FIRE → RADIAL → WAVE → back) and plays no note. **On the HOOKS page: toggles ROTATE** (random hook each AUTO PLAY chapter) and plays no note. |
 | B / X / Y | white keys G3 / A3 / B3 | punch FX cells 2 / 3 / 4 (same click/hold rule) |
 | L1 / R1 | ALGO encoder - / + | kit / type |
 | L2 / R2 | - | **select the knob**: R2 = next knob, L2 = previous knob (K1 → K2 → K3 → K4 → K1). The selected knob's name goes **red**; the left stick left/right adjusts it. Octave +/- is unmapped. |
 | D-pad left / right | SELECT encoder - / + | page — one more right past GLOBAL opens the **VIS page**; left from VIS goes back to GLOBAL |
-| D-pad up / down | PRESET encoder - / + | **world** (COLD SIGNAL, RUBBER CIRCUS, ...) |
+| D-pad up / down | PRESET encoder - / + | **world** (COLD SIGNAL, RUBBER CIRCUS, ...). **On the HOOKS page: selects the hook** (the list scrolls, selected in red). |
 | Left stick | grid cursor / selected knob / K2 | GRID mode: move the FX cursor; MACRO mode: left/right adjusts the **selected knob** (red name), up/down is K2 |
 | Right stick | K3 / K4 macros | DARK / DRIFT |
 | L3 (left stick click) | - | toggle GRID / MACRO mode |

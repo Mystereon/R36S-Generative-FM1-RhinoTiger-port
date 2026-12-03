@@ -71,6 +71,7 @@ chunks = [
     ("v14 VIS page", part("part_vis.c")),
     ("v15 WARP splash", part("part_splash.c")),
     ("v15 HOOKS page", part("part_hooks.c")),
+    ("v18 idle screensaver", part("part_idle.c")),
     ("v12 native render glue", part("part_glue.c")),
     ("v9 gain + slow-tape (851-991)", splice(851, 991)),
     ("v9 wav (1100-1130)", splice(1100, 1130)),
@@ -486,6 +487,211 @@ rep('''        case 14: vis_mode_cycle(); break;   /* v14: script "vmode" */''',
 # dropped here (the v9 source itself is historical and untouched).
 rep('''/* The live-performance layer (Ian's direction): a big 4x4 punch-in FX''',
     '''/* The live-performance layer: a big 4x4 punch-in FX''')
+# --- v18 edits to the spliced v9 code ---
+# Idle screensaver (part_idle.c): every input resets the 60 s timer;
+# while idle, A cycles the VIS mode and any other input exits idle
+# (and is swallowed). Hooked into ev_key/ev_abs (the evdev path) and
+# script_apply (the script path).
+rep('''static void ev_key(int code, int value)
+{
+    /* value 1 = press, 0 = release, 2 = autorepeat (ignored: we repeat ourselves) */
+    int press = value == 1, release = value == 0;
+    if (value == 2) return;''',
+'''static void ev_key(int code, int value)
+{
+    /* value 1 = press, 0 = release, 2 = autorepeat (ignored: we repeat ourselves) */
+    int press = value == 1, release = value == 0;
+    if (value == 2) return;
+    /* v18: idle screensaver — any input resets the 60 s timer; while
+     * idle, A cycles the VIS mode and any other input exits idle (and
+     * is swallowed). idle_on_input() returns 1 when it consumed it. */
+    if (idle_on_input(code, press)) return;''')
+rep('''static void ev_abs(int code, int value)
+{
+    int axis = -1;''',
+'''static void ev_abs(int code, int value)
+{
+    /* v18: idle screensaver — a stick move is input too (and it exits
+     * idle, swallowed, like any other non-A input). */
+    if (idle_on_input(code, 1)) return;
+    int axis = -1;''')
+# A on the HOOKS page toggles ROTATE (v18) — the VIS precedent (A cycles
+# the mode, plays no note) extended to HOOKS.
+rep('''    case BTN_SOUTH: if (vis_active) { if (press) vis_mode_cycle(); break; } if (press) live_press(0, live_cursor); else if (release) live_release(0); break; /* A -> cursor cell (on VIS: cycle the visual mode, no note) */''',
+'''    case BTN_SOUTH: if (vis_active) { if (press) vis_mode_cycle(); break; } if (hooks_active) { if (press) hooks_rotate_toggle(); break; } if (press) live_press(0, live_cursor); else if (release) live_release(0); break; /* A -> cursor cell (on VIS: cycle the visual mode, on HOOKS: toggle ROTATE, no note) */''')
+# v18: PLAY via KEY_PLAYPAUSE / KEY_PLAY too — some handheld key maps
+# emit a media key for START instead of BTN_START, and the user could
+# not stop the music. Same B_PLAY press/release as BTN_START/KEY_ENTER.
+rep('''    case KEY_ENTER:      if (press) panel_press_button(B_PLAY); else if (release) panel_release_button(B_PLAY); break;''',
+'''    case KEY_ENTER:      if (press) panel_press_button(B_PLAY); else if (release) panel_release_button(B_PLAY); break;
+    case KEY_PLAYPAUSE:  if (press) panel_press_button(B_PLAY); else if (release) panel_release_button(B_PLAY); break; /* v18: media-key START */
+    case KEY_PLAY:       if (press) panel_press_button(B_PLAY); else if (release) panel_release_button(B_PLAY); break; /* v18: media-key START */''')
+# Script: "rotate:on/off/toggle" (kind 16) for the qemu proof, and the
+# idle hook in script_apply (a script event is input too).
+rep('''struct script_ev { uint32_t ms; int kind; int a; int b; }; /* kind 0 press btn, 1 release btn, 2 press key, 3 release key, 4 enc, 5 master, 6 punch press, 7 punch release, 8 cursor move, 9 L3, 10 R3, 11 L2 (knob prev), 12 R2 (knob next), 13 ppm, 14 vmode (cycle the VIS mode), 15 hook (select hook by index) */''',
+'''struct script_ev { uint32_t ms; int kind; int a; int b; }; /* kind 0 press btn, 1 release btn, 2 press key, 3 release key, 4 enc, 5 master, 6 punch press, 7 punch release, 8 cursor move, 9 L3, 10 R3, 11 L2 (knob prev), 12 R2 (knob next), 13 ppm, 14 vmode (cycle the VIS mode), 15 hook (select hook by index), 16 rotate (set/toggle ROTATE: a 0/1/2 = off/on/toggle) */''')
+rep('''        if (!done && !strncmp(act, "hook:", 5)) {   /* v15: hook:OFF|FLIM|HELIOSPHAN */
+            for (int h = 0; h < HOOK_N && !done; h++)
+                if (!strcmp(act + 5, hook_name(h))) { script_add(ms, 15, h, 0); done = 1; }
+            if (!done) logmsg("script: unknown hook '%s'\\n", act + 5);
+        }''',
+'''        if (!done && !strncmp(act, "hook:", 5)) {   /* v15: hook:OFF|FLIM|HELIOSPHAN */
+            for (int h = 0; h < HOOK_N && !done; h++)
+                if (!strcmp(act + 5, hook_name(h))) { script_add(ms, 15, h, 0); done = 1; }
+            if (!done) logmsg("script: unknown hook '%s'\\n", act + 5);
+        }
+        if (!done && !strncmp(act, "rotate:", 7)) {   /* v18: rotate:on/off/toggle */
+            if (!strcmp(act + 7, "on")) { script_add(ms, 16, 1, 0); done = 1; }
+            else if (!strcmp(act + 7, "off")) { script_add(ms, 16, 0, 0); done = 1; }
+            else if (!strcmp(act + 7, "toggle")) { script_add(ms, 16, 2, 0); done = 1; }
+            else logmsg("script: unknown rotate '%s'\\n", act + 7);
+        }''')
+rep('''    for (int i = 0; i < n_script_evs; i++) {
+        if (script_evs[i].ms > ms) continue;   /* v14: fire when due (see above) */''',
+'''    for (int i = 0; i < n_script_evs; i++) {
+        if (script_evs[i].ms > ms) continue;   /* v14: fire when due (see above) */
+        /* v18: a script event is input too — it resets the idle
+         * timer, and while idle it exits the screensaver and is
+         * swallowed (the screensaver wake, not an action). */
+        if (idle_active) { idle_exit(); idle_note_input(); script_evs[i].ms = 0xFFFFFFFFu; continue; }
+        idle_note_input();''')
+rep('''        case 15: hook_select(script_evs[i].a); break;   /* v15: script "hook:NAME" */''',
+'''        case 15: hook_select(script_evs[i].a); hooks_rotate_auto = 0; break;   /* v15: script "hook:NAME" (a manual pick, not a rotation pick) */
+        case 16: if (script_evs[i].a == 2) hooks_rotate_toggle(); else hooks_rotate_set(script_evs[i].a); break;   /* v18: script "rotate:on/off/toggle" */''')
+# Battery in the live panel (firmware pages): above the LATCHED count,
+# in the right-hand strip. Nothing when there is no battery node.
+rep('''    int nlat = 0;
+    for (int i = 0; i < 16; i++) nlat += live_latched[i] ? 1 : 0;
+    char lb[16];
+    snprintf(lb, sizeof lb, "LATCHED %d", nlat);
+    ftext(486, 460, 1, C_DIMT, lb);''',
+'''    int nlat = 0;
+    for (int i = 0; i < 16; i++) nlat += live_latched[i] ? 1 : 0;
+    char lb[16];
+    snprintf(lb, sizeof lb, "LATCHED %d", nlat);
+    ftext(486, 460, 1, C_DIMT, lb);
+    /* v18: battery, above the LATCHED count (nothing when there is no
+     * battery node — qemu, or a powered device). */
+    {
+        char bb[20];
+        battery_text(bb, sizeof bb);
+        if (bb[0]) ftext(486, 440, 2, C_TEXT, bb);
+    }''')
+# Sticks (v18): the old handler assumed a signed -32768..32767 range
+# and waited for ±20000 (a 61% deadzone), so the R36S's ADC sticks
+# (0..4095, centre ~2047) never crossed it and looked dead. Read each
+# axis's EVIOCGABS range at open time, normalise to -1..1 around the
+# centre, and use a ~0.3 deadzone (or the hardware flat if larger).
+# Also map ABS_Z/RZ to the right stick (some ADC layouts use them).
+rep('''#define MAX_EVDEV 8
+static int ev_fds[MAX_EVDEV], ev_n;
+static int ev_is_gamepad[MAX_EVDEV];
+static char ev_names[MAX_EVDEV][128];   /* for unmapped-event logging */
+static int ev_cur_dev;                  /* device index being polled */''',
+'''#define MAX_EVDEV 8
+static int ev_fds[MAX_EVDEV], ev_n;
+static int ev_is_gamepad[MAX_EVDEV];
+static char ev_names[MAX_EVDEV][128];   /* for unmapped-event logging */
+static int ev_cur_dev;                  /* device index being polled */
+/* v18: stick ranges (EVIOCGABS), per device per axis (0/1 = left X/Y,
+ * 2/3 = right X/Y). ev_abs_have[dev][axis] = 1 when a range was read
+ * at open time; without one the handler falls back to -32768..32767
+ * (the old assumption). The R36S sticks are ADC-based (0..4095),
+ * which the old ±20000 threshold never saw. */
+static int ev_abs_min[MAX_EVDEV][4], ev_abs_max[MAX_EVDEV][4];
+static int ev_abs_flat[MAX_EVDEV][4], ev_abs_have[MAX_EVDEV][4];''')
+rep('''        if (!anykey && !hasabs) { close(fd); continue; }
+        ev_fds[ev_n] = fd;
+        ev_is_gamepad[ev_n] = gamepad;
+        snprintf(ev_names[ev_n], sizeof ev_names[ev_n], "%s", name[0] ? name : path);
+        ev_n++;''',
+'''        if (!anykey && !hasabs) { close(fd); continue; }
+        ev_fds[ev_n] = fd;
+        ev_is_gamepad[ev_n] = gamepad;
+        snprintf(ev_names[ev_n], sizeof ev_names[ev_n], "%s", name[0] ? name : path);
+        /* v18: stick ranges — EVIOCGABS per axis, so the handler can
+         * normalise whatever range the hardware reports (0..4095,
+         * 0..1023, -32768..32767 alike). Queried Z/RZ before RX/RY
+         * so the standard RX/RY win if a device reports both. The
+         * log lines prove on the device what the sticks report. */
+        {
+            static const int ax_code[6] = { ABS_X, ABS_Y, ABS_Z, ABS_RZ, ABS_RX, ABS_RY };
+            static const int ax_idx[6] = { 0, 1, 2, 3, 2, 3 };
+            static const char *const ax_name[6] = { "X", "Y", "Z", "RZ", "RX", "RY" };
+            for (int a = 0; a < 6; a++) {
+                if (!ev_bit(absbits, ax_code[a])) continue;
+                struct input_absinfo ai;
+                if (ioctl(fd, EVIOCGABS(ax_code[a]), &ai) != 0) continue;
+                int ax = ax_idx[a];
+                ev_abs_min[ev_n][ax] = ai.minimum;
+                ev_abs_max[ev_n][ax] = ai.maximum;
+                ev_abs_flat[ev_n][ax] = ai.flat;
+                ev_abs_have[ev_n][ax] = 1;
+                logmsg("input: %s axis %s: min %d max %d flat %d fuzz %d centre %d\\n",
+                       path, ax_name[a], ai.minimum, ai.maximum, ai.flat, ai.fuzz,
+                       (ai.minimum + ai.maximum) / 2);
+            }
+        }
+        ev_n++;''')
+rep('''    int axis = -1;
+    switch (code) {
+    case ABS_X: axis = 0; break;
+    case ABS_Y: axis = 1; break;
+    case ABS_RX: axis = 2; break;
+    case ABS_RY: axis = 3; break;
+    default:
+        if (code >= 0 && code <= ABS_MAX && !ev_bit(seen_unmapped_abs, code)) {
+            seen_unmapped_abs[code / 64] |= 1UL << (code % 64);
+            logmsg("input: unmapped EV_ABS code 0x%x value %d (%s)\\n",
+                   code, value, ev_names[ev_cur_dev]);
+        }
+        return;
+    }
+    int state = value > 20000 ? 1 : value < -20000 ? 2 : 0;''',
+'''    int axis = -1;
+    switch (code) {
+    case ABS_X: axis = 0; break;
+    case ABS_Y: axis = 1; break;
+    case ABS_RX: axis = 2; break;
+    case ABS_RY: axis = 3; break;
+    case ABS_Z: axis = 2; break;    /* v18: some ADC layouts use Z/RZ for the right stick */
+    case ABS_RZ: axis = 3; break;
+    default:
+        if (code >= 0 && code <= ABS_MAX && !ev_bit(seen_unmapped_abs, code)) {
+            seen_unmapped_abs[code / 64] |= 1UL << (code % 64);
+            logmsg("input: unmapped EV_ABS code 0x%x value %d (%s)\\n",
+                   code, value, ev_names[ev_cur_dev]);
+        }
+        return;
+    }
+    /* v18: normalise the axis to -1..1 around its centre, using the
+     * EVIOCGABS range read at open time (per device, via ev_cur_dev).
+     * The old code assumed a signed -32768..32767 range and waited
+     * for ±20000 — a 61% deadzone — so the R36S's ADC sticks
+     * (0..4095, centre ~2047, never negative, never above 4095)
+     * never crossed it and looked dead. The deadzone is now ~0.3 of
+     * full deflection (30%), or the hardware flat if that is larger.
+     * Without a range (a device that never reported one) the handler
+     * falls back to -32768..32767, the old assumption. */
+    int state = 0;
+    {
+        int dev = ev_cur_dev;
+        int mn = -32768, mx = 32767, fl = 0;
+        if (dev >= 0 && dev < MAX_EVDEV && ev_abs_have[dev][axis]) {
+            mn = ev_abs_min[dev][axis];
+            mx = ev_abs_max[dev][axis];
+            fl = ev_abs_flat[dev][axis];
+        }
+        float centre = (float)(mn + mx) * 0.5f;
+        float half = (float)(mx - mn) * 0.5f;
+        float dz = 0.3f;
+        if (half > 0.0f && fl > 0) {
+            float fdz = (float)fl / half;
+            if (fdz > dz) dz = fdz;
+        }
+        float norm = half > 0.0f ? ((float)value - centre) / half : 0.0f;
+        state = norm > dz ? 1 : norm < -dz ? 2 : 0;
+    }''')
 # NOTE: the v9 script line "case 6: live_press(a, a == 0 ? live_cursor : a)"
 # is kept VERBATIM on purpose — it matches the hardware: evdev A punches
 # the cursor cell, B/X/Y punch fixed cells 1/2/3 (G3/A3/B3). An earlier

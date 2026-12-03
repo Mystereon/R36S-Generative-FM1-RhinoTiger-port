@@ -1,4 +1,4 @@
-# rhinotiger-host v17 — harness + native engine source
+# rhinotiger-host v18 — harness + native engine source
 
 `host.c` is the whole harness, assembled from the parts by
 `assemble_host.py` — **never edit `host.c` directly**; edit a part
@@ -9,7 +9,7 @@ reproducible). `build.sh` builds it:
 ```
 ./build.sh          # native x86_64  -> build/host-x86_64
 ./build.sh arm64    # aarch64, DYNAMIC (links libasound.so.2) -> build/host-aarch64
-./build.sh test     # 333 regression tests -> build/test_evdev
+./build.sh test     # 401 regression tests -> build/test_evdev
 ```
 
 Needs only a C compiler + libasound (native) or the bundled
@@ -20,6 +20,162 @@ Pillow) from the Barlow fonts in `rt/base/assets/fonts/`. The
 WARP splash header (`generated/warp_splash.h`) is bundled the
 same way; if it is missing, `build.sh` regenerates it with
 `tools/gen_splash.py` from `warp-logo-indy-640x480.png`.
+
+## v18 (2026-12-03) — dark-red border, hook rotation, lush hooks, keep-awake, battery, idle screensaver, stick + START fixes
+
+Eight changes on top of v17. Same engine, same 136 BPM, same 13 VIS
+modes, same 24 hooks at full speed.
+
+- **Dark-red VIS border** (`part_vis.c` only). The beat-pulse frame
+  border was KICK's magenta (`r36s_vis_part_col(0, 255)`); it is now
+  `VIS_BEAT_BORDER_COL` = `0x8000` (RGB565 half-brightness red:
+  R=16/31, G=0, B=0 — reads clearly as dark red on black and every
+  mode picture; `dim565()` takes the faintest step to `0x4000`).
+  The 3-step pulse (4 px / 2 px / 1 px dimmed) and the u*u envelope
+  are unchanged. Border only — the mode-name colour, VECTOR's
+  magenta Lissajous lines, the world rainbow and all other part hues
+  are untouched.
+- **Hook rotation** (`part_hooks.c` + a `hooks_rotate_poll()` next
+  to `hooks_poll()` in both main loops). When AUTO PLAY is running
+  and the engine moves to a new chapter (`au.cur` via
+  `r36s_expect("chapter", &chap)`), the host picks a random hook
+  from the 24 (OFF never in the pool — every chapter gets a hook),
+  never the same twice in a row (xorshift32 RNG seeded from wall
+  time + pid + chapter count, so the order varies between runs).
+  **ROTATE toggle on the HOOKS page, default ON** (A toggles it —
+  the VIS precedent: A on a host page does its page action and plays
+  no note). ROTATE OFF is manual selection exactly as in v17; AUTO
+  PLAY off means rotation does nothing. A manual pick while ROTATE
+  is on plays until the next chapter change. The HOOKS page shows
+  the ROTATE state ("ROTATE ON/OFF" at y 352, green when on, dim
+  when off) and whether the current hook was picked by rotation.
+  Rotation only acts while the HOOKS page is open; leaving the page
+  re-arms it (`hooks_last_chapter = -1`), so re-entering with ROTATE
+  on and nothing selected picks a hook for the current chapter.
+  Script action `rotate:on/off/toggle` (kind 16) for testing; script
+  `hook:NAME` and `hooks_cycle_enc` (D-pad manual pick) clear
+  `hooks_rotate_auto`. `hook_select()` switches cleanly at the
+  boundary (old voices released, phaser reset).
+- **Lush, dreamy hook voice** (`part_hooks.c` only). The hook synth
+  was a sine + 0.4x 2nd harmonic, 8 ms attack, decay to 0.65
+  sustain, 120 ms release, level 0.18 — a rave stab that sat too
+  loud. Now: **3 detuned oscillators per voice** (centre sine at
+  full level + two layers ±7 cents at 0.35 each); **near-pure
+  fundamental** (2nd harmonic 0.08, fading in with the envelope);
+  **slow 60 ms attack** (`HOOK_ATK_SAMPS` 2646); **no decay to
+  sustain** (holds at 1.0 — `HOOK_SUSTAIN` removed); **long 600 ms
+  release** (`HOOK_REL_SAMPS` 26460); **subtle 5 Hz vibrato** (±5
+  cents, `HOOK_VIB_DEPTH` 0.003); **4-stage all-pass phaser on the
+  hook bus only** (LFO 0.15 Hz sweeping the coefficient 0.25–0.75,
+  feedback 0.25, 50/50 wet/dry — a few multiplies per sample).
+  Phaser state resets in `hook_select()`. No reverb (too expensive);
+  the short feedback echo was left out (the phaser + release already
+  achieve it). **Mix level `HOOK_VOICE_LEVEL` 0.07** (was 0.18).
+  Hook notes, timing and the full-speed mapping are unchanged; the
+  engine is never passed through the phaser.
+- **Keep-awake** (`part_platform.c`: `sleep_inhibit()` /
+  `sleep_restore()`, called from `part_main.c`). At startup, save and
+  disable the two kernel mechanisms a port can control — write 0 to
+  `/sys/module/kernel/parameters/consoleblank` and "off" to
+  `/sys/power/autosleep` — and restore both on clean exit
+  (START+SELECT quit and SIGTERM). All best-effort with log lines.
+  A crash or SIGKILL cannot restore. The device test is what
+  confirms it (qemu has no real power management; the qemu runs
+  log "consoleblank not present" / "autosleep not present" — the VM
+  kernel genuinely lacks those nodes, verified with `ls`).
+- **Battery monitor** (`part_platform.c`: `battery_read_at(root, …)`
+  — the root is a parameter so the unit test can point it at a fake
+  tree — plus a cached `battery_poll()` refreshing every 5 s of
+  `now_ms`, and `battery_text()`). Reads `/sys/class/power_supply/`
+  (the node whose `type` is "Battery"; `capacity` %, `status`,
+  `voltage_now`), drawn as `BAT 78%` (plus ` CHG` / ` FULL`) in the
+  info block — right of the BPM on VIS and HOOKS, and at (486, 440)
+  in the live panel on firmware pages. Absence is handled gracefully
+  (no battery node → shows nothing, no crash, no on-screen error).
+  The device test is what confirms it.
+- **Idle screensaver** (new part file `part_idle.c`,
+  `IDLE_TIMEOUT_MS` 60000, `IDLE_CYCLE_MS` 30000;
+  `idle_enter`/`idle_exit`/`idle_poll`/`idle_on_input`, spliced
+  after `part_hooks.c` in `assemble_host.py`). **60 s with no input**
+  jumps to the VIS page and **auto-cycles the visualisation mode
+  every 30 s** (all 13 modes, wrapping). **Any input exits idle**
+  and returns to the page the user was on (restoring previous
+  page/mode); while idle-cycling, **A still cycles manually** (and
+  resets the 30 s cycle timer). The idle timer resets on any input.
+  Hooked into `ev_key`/`ev_abs` (evdev path) and `script_apply`
+  (script path) via reps; `idle_poll(now_ms)` is called next to
+  `vis_poll()`/`hooks_poll()` in both main loops. The firmware page
+  is never changed by idle — idle only switches the host overlay to
+  VIS — so restoring is just restoring host overlay state
+  (`vis_active`/`hooks_active`/`vis_mode`/`hook_sel`); if the user
+  was on HOOKS with a hook playing, the hook is stopped when idle
+  fires and resumed on exit. The waking input is swallowed; the
+  next input acts normally. Idle cycling does not interfere with
+  hook rotation or AUTO PLAY. Note for proofs: a long headless run
+  must send periodic script input (e.g. `enc:select:0` every ~20 s)
+  to keep the idle timer reset, otherwise idle fires at 60 s of
+  rendered time, jumps to VIS and stops the hook.
+- **Thumbstick fix** (`assemble_host.py` reps in the v9 evdev
+  splice). The stick handler assumed a signed −32768..32767 range
+  and waited for a deflection past **±20000** (~61% deadzone). The
+  R36S sticks are ADC-based and report **0..4095 (centre ~2047)**
+  (or 0..1023), never negative and never above 4095, so `state` was
+  always 0 and the sticks looked dead. Now: each axis's range is
+  read with **EVIOCGABS** (min/max/flat/fuzz) at open time, per
+  device, stored in `ev_abs_min/max/flat/have[MAX_EVDEV][4]`
+  (axes 0/1 = left X/Y, 2/3 = right X/Y), and the value is
+  **normalised** to −1..1 around the axis centre ((min+max)/2);
+  deadzone **~0.3** of full deflection, or the hardware `flat` if
+  larger (`flat/half`). **Log the axis ranges at startup** (per
+  device, per axis) so the device log proves what the sticks
+  report. **Defensive mapping:** ABS_Z → axis 2 and ABS_RZ → axis
+  3 (some ADC layouts use Z/RZ for the right stick instead of
+  RX/RY). Without a range the handler falls back to −32768..32767.
+  Stick semantics are unchanged (GRID cursor / MACRO knob / K2 /
+  K3/K4, transition-only firing). The EVIOCGABS query order is X,
+  Y, Z, RZ, RX, RY so the standard RX/RY win if a device reports
+  both.
+- **START (PLAY) fix** (`part_platform.c` + `unity_r36s.c` +
+  `r36s.h` + `part_main.c` + an `assemble_host.py` rep). Two fixes
+  for "PLAY doesn't work from the START button — I can't stop the
+  music". **Proved first** (headless scripted test on v17, AUTO PLAY
+  on, PLAY pressed at 10 s): the music stopped and stayed stopped
+  (WAV rms 0.20 → 0.005 → 0.000) — AUTO PLAY re-staged the set (the
+  world changed to CHROME SWARM) but did **not** restart playback,
+  so the AUTO PLAY-restart hypothesis is wrong. The real cause is a
+  **lost tap**: the firmware only sees a button if `input()`
+  samples it while held, and the interactive loop skips `input()`
+  while the renderer runs ahead and catches up (the sleep branch) —
+  a press+release inside that window was invisible. **Fix 1 — the
+  latch:** `panel_release_button()` no longer clears `buttons_held`
+  immediately; it clears `buttons_want` (the true state) and
+  `buttons_held` stays set until the next `input()` sample, then
+  `plat_buttons_sync()` (called after every `app_frame` /
+  `app_input_only` in both main loops, and after the early frame)
+  copies the true state in — so the firmware always sees the
+  down-edge. **Fix 2 — AUTO PLAY off on stop:** `panel_press_button
+  (B_PLAY)` turns AUTO PLAY off (`r36s_autoplay_stop()` →
+  `au_stop(1)`, the firmware's own K1-off-while-playing) when the
+  music is playing, so the music stays stopped; starting the music
+  leaves AUTO PLAY alone. `maybe_autoplay_default()` already
+  respects a manual off ("turned off by hand"), so AUTO PLAY does
+  not re-enable itself. **Defensive:** KEY_PLAYPAUSE / KEY_PLAY also
+  map to B_PLAY (some handheld key maps emit a media key for START).
+  The START+SELECT quit and the R3/L3 handling are untouched (the
+  quit uses the separate evdev-level `held_buttons`, not
+  `buttons_held`).
+
+Proof: **401/401 unit tests** (389 + 12 new PLAY tests: the latch,
+AUTO PLAY off on stop, KEY_PLAYPAUSE/KEY_PLAY); headless 5 s =
+**220,672 frames, peak 0.655, rms 0.1557 — identical to v13–v17**;
+engine-only render **bit-identical to v17** (max diff 0.0);
+hook levels FLIM −9.0 dB / THUNDERSTRUCK −9.4 dB vs the engine peak
+(v17: −2.0 dB / −4.9 dB); drift SPECTRUM r 2.06, GOOM r 2.04, FLIM
+r 2.09, 0 xruns, bpm 136; idle proof (60 s → VIS, +30 s auto-cycle
+to SCOPE, input at 100 s → back to MAIN, 0 xruns); PPMs viewed
+(dark-red border on-beat at RGB 131,0,0, GOOM unchanged, HOOKS page
+with ROTATE ON and FLIM looping); rotation proof in
+`v18proof/rotation18.log` (long headless qemu run, 1250 s rendered).
 
 ## v17 (2026-12-03) — GOOM mode, full-speed hooks, 22 Gen X hooks
 

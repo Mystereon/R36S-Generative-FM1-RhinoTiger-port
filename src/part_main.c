@@ -115,11 +115,11 @@ int main(int argc, char **argv)
         }
         else if (!strcmp(argv[i], "--help")) {
             printf("usage: %s [--headless SECONDS] [--wav F] [--ppm F] [--audio DEV] [--fb DEV] [--log F] [--no-log] [--safe-video] [--no-audio] [--test-segfault] [--gain G] [--tempo full|tape|auto] [--master V]\n", argv[0]);
-            printf("v17 WARP native: no .rfm1 module file (the engine is compiled in).\n");
+            printf("v18 WARP native: no .rfm1 module file (the engine is compiled in).\n");
             fflush(stdout);
             return 0;
         } else if (argv[i][0] != '-') {
-            fprintf(stderr, "v17 WARP native: no module file — just run %s (a .rfm1 is not used anymore)\n", argv[0]);
+            fprintf(stderr, "v18 WARP native: no module file — just run %s (a .rfm1 is not used anymore)\n", argv[0]);
             return 2;
         }
         else { fprintf(stderr, "unknown option: %s\n", argv[i]); return 2; }
@@ -184,9 +184,12 @@ int main(int argc, char **argv)
         *(volatile unsigned char *)0xdead0000UL = 0;
         _exit(42);
     }
-    logmsg("WARP host v17 native starting, pid %d\n", (int)getpid());
-    fprintf(stderr, "WARP host v17 native starting, pid %d\n", (int)getpid());
+    logmsg("WARP host v18 native starting, pid %d\n", (int)getpid());
+    fprintf(stderr, "WARP host v18 native starting, pid %d\n", (int)getpid());
     fflush(stderr);
+    /* v18: keep the device awake while the port runs (consoleblank +
+     * autosleep off), restored on clean exit. */
+    sleep_inhibit();
     migrate_v9_flash();
     app_init();
     app_splash();
@@ -198,7 +201,7 @@ int main(int argc, char **argv)
     panel_master(master_arg >= 0 ? master_arg : 4096);
     logmsg("panel ready: master %d, world %d %s\n", panel_master_get(),
            ps_world_now(), ps_world_name(ps_world_now()));
-    logmsg("v17: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
+logmsg("v18: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
            tempo_opt == 0 ? "auto" : tempo_opt == 1 ? "full" : "tape",
            panel_master_get());
     /* v13: tempo pinned at 136 BPM (all BPMs 136, for performance).
@@ -229,9 +232,12 @@ int main(int argc, char **argv)
             pump_releases(now);
             if (now >= frame_due) { frame_due = now + 16; app_frame(); }
             else app_input_only();
+            plat_buttons_sync();   /* v18: apply the true button state now input() has sampled it */
             maybe_autoplay_default();
             vis_poll();   /* v14: a firmware page change closes VIS */
             hooks_poll();   /* v15: a firmware page change closes HOOKS (and stops the hook) */
+            hooks_rotate_poll();   /* v18: a new AUTO PLAY chapter picks a random hook */
+            idle_poll(now_ms);   /* v18: 60 s no input -> VIS screensaver */
             /* v13: tempo proof — log the BPM every 5 s of rendered time,
              * so a long run shows it never leaves 136 across world
              * changes and AUTO PLAY chapters. */
@@ -282,6 +288,7 @@ int main(int argc, char **argv)
                live_mode == LIVE_GRID ? "GRID" : "MACRO",
                live_grid_active() ? "active" : "not on ECHO page");
         app_panic();
+        sleep_restore();   /* v18: give the device its sleep back */
         if (g_logf) fclose(g_logf);
         free(abuf);
         return 0;
@@ -298,6 +305,7 @@ int main(int argc, char **argv)
          * slow audio phase looked exactly like a freeze and the
          * user power-cycled. */
         app_frame();
+        plat_buttons_sync();   /* v18: apply the true button state now input() has sampled it */
         fb_present();
         logmsg("video: early frame painted\n");
     }
@@ -360,10 +368,13 @@ int main(int argc, char **argv)
         t = mono_ns();
         if (now_ms - last_frame_ms >= 16) { last_frame_ms = now_ms; app_frame(); }
         else app_input_only();
+        plat_buttons_sync();   /* v18: apply the true button state now input() has sampled it */
         ph_frame_ns += mono_ns() - t;
         maybe_autoplay_default();
         vis_poll();   /* v14: a firmware page change closes VIS */
         hooks_poll();   /* v15: a firmware page change closes HOOKS (and stops the hook) */
+        hooks_rotate_poll();   /* v18: a new AUTO PLAY chapter picks a random hook */
+        idle_poll(now_ms);   /* v18: 60 s no input -> VIS screensaver */
         t = mono_ns();
         {
             uint32_t got = native_render(abuf);
@@ -459,6 +470,7 @@ int main(int argc, char **argv)
            tape_active ? "tape" : "full", measured_r, tape_ratio,
            audio_gain, gain_peak, (unsigned long long)gain_clips, cause);
     app_panic();
+    sleep_restore();   /* v18: give the device its sleep back */
     if (pcm_fd >= 0) close(pcm_fd);
     if (libpcm) { snd_pcm_close(libpcm); libpcm = NULL; }
     fb_close();

@@ -24,7 +24,8 @@
 static uint32_t now_ms;               /* wall ms (interactive) or rendered ms (headless) */
 
 /* --- the panel: buttons, keys, encoders, MASTER (plat.h B_* / EN_*) --- */
-static uint32_t buttons_held;         /* held: bit B_* */
+static uint32_t buttons_held;         /* held: bit B_* (what the firmware sees) */
+static uint32_t buttons_want;         /* v18: the true pressed state (hardware/script) */
 static uint32_t keys_held;            /* held: bit k = key k (0 = F3) */
 static uint8_t key_vel[NKEYS];        /* velocity of each key's last press */
 static int32_t enc_acc[NE];           /* detents since plat_enc last drained them */
@@ -32,11 +33,40 @@ static int32_t panel_master_v = 4096; /* MASTER 0..4096 (v9: 0..1023; v10 full s
 
 static void panel_press_button(int label)
 {
+    /* v18: PLAY (START) stops the music AND turns AUTO PLAY off, so it
+     * stays stopped. AUTO PLAY re-stages the set at its beginning the
+     * moment the music stops (au_tick: !ps_playing() -> au_top()), and
+     * the user could not stop the music. Only when the music is playing
+     * (a stop); starting the music leaves AUTO PLAY alone. au_stop(1)
+     * is the firmware's own K1-off-while-playing (app.c: keep the knobs
+     * where the set left them); the B_PLAY down-edge input() sees next
+     * is what stops the music. */
+    if (label == B_PLAY && ps_playing() && r36s_autoplay_on()) {
+        r36s_autoplay_stop();
+        logmsg("autoplay: PLAY pressed while playing — AUTO PLAY off, music stays stopped\n");
+    }
     buttons_held |= 1u << label;
+    buttons_want |= 1u << label;
 }
 static void panel_release_button(int label)
 {
-    buttons_held &= ~(1u << label);
+    /* v18: latch — do NOT clear buttons_held yet. The firmware only sees
+     * a button if input() samples it while held, and a quick tap can
+     * press+release between two input() calls: the interactive loop skips
+     * input() while the renderer runs ahead and catches up (the sleep
+     * branch), so a tap inside that window was invisible to the firmware
+     * and PLAY looked dead. buttons_held stays set until the next input()
+     * sample, then plat_buttons_sync() (called after app_frame /
+     * app_input_only in both main loops) copies the true state in — so
+     * the firmware always sees the down-edge, and the release follows on
+     * the next sample. */
+    buttons_want &= ~(1u << label);
+}
+/* v18: after input() has sampled the buttons (called after every
+ * app_frame / app_input_only in both main loops), apply the true state. */
+static void plat_buttons_sync(void)
+{
+    buttons_held = buttons_want;
 }
 static void panel_press_key(int k, int vel)
 {
@@ -318,4 +348,160 @@ static void migrate_v9_flash(void)
     }
     logmsg("store: v9 flash has no settings object, fresh settings\n");
     free(buf);
+}
+
+/* ------------------------------------------------- battery (v18) --- */
+/* The battery monitor: reads /sys/class/power_supply/ (the battery
+ * node: capacity %, status, voltage_now) and shows it in the info
+ * block ("BAT 78%"). The reader takes the sysfs root as a parameter
+ * so the unit test can point it at a fake tree; the cached accessor
+ * below refreshes every 5 s of wall time (now_ms) and is what the
+ * pages call. Absent (qemu, or a device with no battery node) reads
+ * as -1 and the pages show nothing — no crash, no on-screen error. */
+static int battery_read_file(const char *path, char *buf, size_t n)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    if (!fgets(buf, (int)n, f)) { fclose(f); return -1; }
+    fclose(f);
+    size_t L = strlen(buf);
+    while (L && (buf[L - 1] == '\n' || buf[L - 1] == '\r' || buf[L - 1] == ' ')) buf[--L] = 0;
+    return 0;
+}
+static int battery_read_at(const char *root, int *pct_out, char *status_out, size_t status_n, long *volt_uv_out)
+{
+    DIR *d = opendir(root);
+    if (!d) return -1;
+    char node[640];
+    int found = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        char tpath[640];
+        snprintf(tpath, sizeof tpath, "%s/%s/type", root, e->d_name);
+        char type[32];
+        if (battery_read_file(tpath, type, sizeof type) == 0 && !strcmp(type, "Battery")) {
+            snprintf(node, sizeof node, "%s/%s", root, e->d_name);
+            found = 1;
+            break;
+        }
+    }
+    closedir(d);
+    if (!found) return -1;
+    char path[700], buf[64];
+    snprintf(path, sizeof path, "%s/capacity", node);
+    if (battery_read_file(path, buf, sizeof buf) != 0) return -1;
+    int pct = atoi(buf);
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    if (pct_out) *pct_out = pct;
+    if (status_out && status_n) {
+        snprintf(path, sizeof path, "%s/status", node);
+        if (battery_read_file(path, status_out, status_n) != 0) status_out[0] = 0;
+    }
+    if (volt_uv_out) {
+        snprintf(path, sizeof path, "%s/voltage_now", node);
+        *volt_uv_out = (battery_read_file(path, buf, sizeof buf) == 0) ? atol(buf) : -1;
+    }
+    return 0;
+}
+#define BATTERY_REFRESH_MS 5000u
+static int battery_pct_cached = -2;   /* -2 = never read */
+static uint32_t battery_last_ms;
+static char battery_status_cached[16];
+static long battery_volt_cached = -1;
+static int battery_poll(void)   /* refresh if stale; returns the cached % (-1 = none) */
+{
+    if (battery_pct_cached != -2 && (uint32_t)(now_ms - battery_last_ms) < BATTERY_REFRESH_MS)
+        return battery_pct_cached;
+    battery_last_ms = now_ms;
+    int pct = -1;
+    char st[16] = "";
+    long v = -1;
+    if (battery_read_at("/sys/class/power_supply", &pct, st, sizeof st, &v) == 0) {
+        battery_pct_cached = pct;
+        snprintf(battery_status_cached, sizeof battery_status_cached, "%s", st);
+        battery_volt_cached = v;
+    } else {
+        battery_pct_cached = -1;
+        battery_status_cached[0] = 0;
+        battery_volt_cached = -1;
+    }
+    return battery_pct_cached;
+}
+static void battery_text(char *buf, size_t n)   /* "BAT 78%" / "BAT 78% CHG" / "" */
+{
+    int pct = battery_poll();
+    if (pct < 0) { buf[0] = 0; return; }
+    if (!strcmp(battery_status_cached, "Charging"))
+        snprintf(buf, n, "BAT %d%% CHG", pct);
+    else if (!strcmp(battery_status_cached, "Full"))
+        snprintf(buf, n, "BAT %d%% FULL", pct);
+    else
+        snprintf(buf, n, "BAT %d%%", pct);
+}
+
+/* --------------------------------------------- sleep inhibit (v18) --- */
+/* Keep the device awake while the port runs. KNULLI puts the display/
+ * device to sleep after a period of no input even while a port holds
+ * DRM master (the port is not under EmulationStation while it runs,
+ * so ES's screensaver is not the mechanism — the mechanisms a port
+ * can control are the kernel console blanking and the kernel
+ * autosleep). At startup, save the current values and disable both
+ * (consoleblank=0, autosleep=off); on clean exit, restore them. All
+ * best-effort: if a sysfs node is absent or read-only (qemu, or a
+ * kernel without it), log it and carry on — the port still runs.
+ * Restored on the clean exit paths (START+SELECT quit and SIGTERM,
+ * which both end the main loop normally). A crash or SIGKILL cannot
+ * restore — the device stays awake until the next boot or relaunch. */
+static int sleep_saved_blank = -1;
+static char sleep_saved_autosleep[16] = "";
+static int sleep_write_str(const char *path, const char *val)
+{
+    FILE *f = fopen(path, "w");
+    if (!f) return -1;
+    if (fputs(val, f) == EOF) { fclose(f); return -1; }
+    if (fclose(f) != 0) return -1;
+    return 0;
+}
+static void sleep_inhibit(void)
+{
+    char buf[32];
+    if (battery_read_file("/sys/module/kernel/parameters/consoleblank", buf, sizeof buf) == 0) {
+        sleep_saved_blank = atoi(buf);
+        if (sleep_write_str("/sys/module/kernel/parameters/consoleblank", "0") == 0)
+            logmsg("sleep: consoleblank was %d, set to 0 (device stays awake while the port runs)\n", sleep_saved_blank);
+        else
+            logmsg("sleep: consoleblank is %d but not writable, leaving it\n", sleep_saved_blank);
+    } else {
+        logmsg("sleep: consoleblank not present (not a kernel console), nothing to inhibit there\n");
+    }
+    if (battery_read_file("/sys/power/autosleep", buf, sizeof buf) == 0) {
+        snprintf(sleep_saved_autosleep, sizeof sleep_saved_autosleep, "%s", buf);
+        if (sleep_write_str("/sys/power/autosleep", "off") == 0)
+            logmsg("sleep: autosleep was '%s', set to off\n", sleep_saved_autosleep);
+        else
+            logmsg("sleep: autosleep is '%s' but not writable, leaving it\n", sleep_saved_autosleep);
+    } else {
+        logmsg("sleep: autosleep not present, nothing to inhibit there\n");
+    }
+}
+static void sleep_restore(void)
+{
+    if (sleep_saved_blank >= 0) {
+        char buf[16];
+        snprintf(buf, sizeof buf, "%d", sleep_saved_blank);
+        if (sleep_write_str("/sys/module/kernel/parameters/consoleblank", buf) == 0)
+            logmsg("sleep: consoleblank restored to %d\n", sleep_saved_blank);
+        else
+            logmsg("sleep: consoleblank restore to %d FAILED (left at 0)\n", sleep_saved_blank);
+        sleep_saved_blank = -1;
+    }
+    if (sleep_saved_autosleep[0]) {
+        if (sleep_write_str("/sys/power/autosleep", sleep_saved_autosleep) == 0)
+            logmsg("sleep: autosleep restored to '%s'\n", sleep_saved_autosleep);
+        else
+            logmsg("sleep: autosleep restore to '%s' FAILED (left off)\n", sleep_saved_autosleep);
+        sleep_saved_autosleep[0] = 0;
+    }
 }

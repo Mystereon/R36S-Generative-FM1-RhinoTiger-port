@@ -89,6 +89,16 @@
  */
 static void ppm_write(const char *path);   /* defined in the ppm splice, below */
 
+/* v18: the beat-pulse frame border is DARK RED, not the magenta the
+ * v14-v17 border used (the KICK part's colour). 0x8000 is RGB565
+ * half-brightness red: R=16/31, G=0, B=0 — it reads clearly as dark
+ * red against the black frame and every mode picture, and it dims
+ * sensibly through dim565() (0x8000 -> 0x4000) for the faintest
+ * 1-px step. The mode-name colour, the VECTOR magenta lines, the
+ * world rainbow and every other part hue are untouched — border
+ * only. */
+#define VIS_BEAT_BORDER_COL 0x8000u
+
 /* --- FFT: 256-point radix-2, float, Hann window. No library: the
  * host must not gain a dependency for one small transform. --- */
 #define VIS_FFT_N 256
@@ -875,9 +885,15 @@ static void render_vis(void)
         ftext(640 - 8 - ftext_w(beat, 2), 6, 2, C_DIMT, beat);
     }
     /* --- beat pulse: the frame border, bright on the beat and
-     * falling away through it (u*u, the firmware's own shape). */
+     * falling away through it (u*u, the firmware's own shape). The
+     * border is DARK RED (VIS_BEAT_BORDER_COL, 0x8000 = half-bright
+     * red) — v18 changed it from the magenta the v14-v17 border used
+     * (the KICK part's colour), so the beat flash reads as a deep red
+     * glow against the mode pictures. The 4/2/1-px steps and the
+     * u*u envelope are unchanged; dim565() takes the faintest step
+     * to 0x4000. */
     {
-        uint16_t rc = r36s_vis_part_col(0, 255);   /* KICK's magenta */
+        uint16_t rc = VIS_BEAT_BORDER_COL;
         if (env > 0.6f) {
             fborder(4, 4, 632, 472, 4, rc);
         } else if (env > 0.25f) {
@@ -893,6 +909,14 @@ static void render_vis(void)
         r36s_expect("autoplay", &au_on);
         snprintf(buf, sizeof buf, "%d BPM", ps_bpm());
         ftext(8, 372, 2, C_TEXT, buf);
+        /* v18: battery, right of the BPM (nothing when there is no
+         * battery node — qemu, or a powered device). */
+        {
+            char bb[20];
+            battery_text(bb, sizeof bb);
+            if (bb[0])
+                ftext(8 + ftext_w(buf, 2) + 16, 372, 2, C_TEXT, bb);
+        }
         ftext(8, 392, 2, au_on ? C_LATCH : 0xF800u, au_on ? "AUTO PLAY ON" : "AUTO PLAY OFF");
         {
             const char *kname = r36s_knob_name(knob_sel);

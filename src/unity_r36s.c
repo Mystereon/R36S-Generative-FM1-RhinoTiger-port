@@ -119,6 +119,14 @@ int r36s_autoplay_on(void)
 {
     return au.on;
 }
+/* v18: PLAY (START) stops the music and turns AUTO PLAY off, so it stays
+ * stopped — au_stop(1) is the firmware's own K1-off-while-playing
+ * (app.c): keep the knobs where the set left them. */
+void r36s_autoplay_stop(void)
+{
+    if (au.on)
+        au_stop(1);
+}
 const char *r36s_knob_name(int k)
 {
     return knob_name(ui.page, k);

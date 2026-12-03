@@ -29,6 +29,9 @@ int r36s_page_is_echo(void);
  * is the host's own app_expect (the firmware's is behind PLAT_HOST). */
 void r36s_autoplay_start(void);
 int r36s_autoplay_on(void);
+/* v18: PLAY (START) stops the music and turns AUTO PLAY off, so it stays
+ * stopped — the firmware's au_stop(1), the K1-off-while-playing. */
+void r36s_autoplay_stop(void);
 const char *r36s_knob_name(int k);
 int r36s_expect(const char *what, int *got);
 int r36s_au_nch(void);

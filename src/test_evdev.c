@@ -36,7 +36,8 @@ void app_render(int32_t *lr, uint32_t n, uint32_t master_q12)
     (void)master_q12;
     for (uint32_t i = 0; i < n * 2; i++) lr[i] = 0;
 }
-int ps_playing(void) { return 1; }
+static int stub_playing = 1;   /* v18: the PLAY test sets the transport state */
+int ps_playing(void) { return stub_playing; }
 int ps_world_now(void) { return 2; }
 const char *ps_world_name(int w) { (void)w; return "COLD SIGNAL"; }
 const char *ps_fx_name(int id)
@@ -54,17 +55,30 @@ const char *ps_fx_name(int id)
 int ps_bpm(void) { return 136; }
 int ps_world_bpm(int w) { (void)w; return 136; }
 static int stub_expect_held;   /* v15: the splash test sets the logo state */
+static int stub_autoplay;      /* v18: the rotation test sets AUTO PLAY on/off */
+static int stub_chapter;       /* v18: the rotation test sets the chapter */
 int r36s_expect(const char *what, int *got)
 {
     if (!strcmp(what, "held")) {
         if (got) *got = stub_expect_held;
         return 0;
     }
+    if (!strcmp(what, "autoplay")) {
+        if (got) *got = stub_autoplay;
+        return 0;
+    }
+    if (!strcmp(what, "chapter")) {
+        if (got) *got = stub_chapter;
+        return 0;
+    }
     if (got) *got = 0;
     return 0;
 }
 void r36s_autoplay_start(void) {}
-int r36s_autoplay_on(void) { return 0; }
+static int stub_autoplay_on;   /* v18: the PLAY test sets AUTO PLAY on/off */
+static int stub_autoplay_stop_calls;   /* v18: counts r36s_autoplay_stop() calls */
+int r36s_autoplay_on(void) { return stub_autoplay_on; }
+void r36s_autoplay_stop(void) { stub_autoplay_stop_calls++; }
 static const char *stub_knob_names[4] = { "ENERGY", "DETAIL", "DARK", "DRIFT" };
 const char *r36s_knob_name(int k) { return (k >= 0 && k < 4) ? stub_knob_names[k] : ""; }
 int r36s_au_nch(void) { return 0; }
@@ -588,6 +602,81 @@ int main(void)
     CHECK(live_cursor == 1 && enc_acc[E_K1] == 0 && enc_acc[E_K2] == 0,
           "left stick X in GRID mode moves the cursor, drives no knob");
     ev_abs(ABS_X, 0);
+    /* --- v18: sticks — the R36S ADC range (0..4095), the signed range,
+     * the new deadzone, and ABS_Z/ABS_RZ. The old handler waited for
+     * ±20000 on a signed range, so a 0..4095 stick never crossed it
+     * and looked dead. The test calls ev_abs directly, so ev_cur_dev
+     * is 0 — the fake ranges below are device 0's. --- */
+    {
+        /* a fake ADC range on device 0: 0..4095, centre ~2047, flat 0. */
+        for (int a = 0; a < 4; a++) {
+            ev_abs_have[0][a] = 1;
+            ev_abs_min[0][a] = 0;
+            ev_abs_max[0][a] = 4095;
+            ev_abs_flat[0][a] = 0;
+        }
+        live_mode = LIVE_MACRO;
+        memset(enc_acc, 0, sizeof enc_acc);
+        memset(stick_state, 0, sizeof stick_state);
+        knob_sel = 1;   /* K2 */
+        ev_abs(ABS_X, 2047);
+        CHECK(enc_acc[E_K2] == 0, "v18 sticks: ADC centre (2047) is rest");
+        /* full deflection on an ADC stick acts — the old ±20000
+         * threshold never saw it (4095 < 20000). */
+        ev_abs(ABS_X, 4095);
+        CHECK(enc_acc[E_K2] == 1, "v18 sticks: ADC full deflection (4095) drives the knob");
+        ev_abs(ABS_X, 2047);
+        ev_abs(ABS_X, 0);
+        CHECK(enc_acc[E_K2] == 0, "v18 sticks: ADC full deflection the other way (0) drives the knob back");
+        ev_abs(ABS_X, 2047);
+        /* deadzone ~0.3: 2600 is 27% deflection (no movement), 2700
+         * is 32% (movement). */
+        ev_abs(ABS_X, 2600);
+        CHECK(enc_acc[E_K2] == 0, "v18 sticks: ADC 2600 (27%%) is inside the deadzone");
+        ev_abs(ABS_X, 2700);
+        CHECK(enc_acc[E_K2] == 1, "v18 sticks: ADC 2700 (32%%) is past the deadzone");
+        ev_abs(ABS_X, 2047);
+        /* ABS_Z / ABS_RZ drive the right stick (K3/K4). */
+        memset(enc_acc, 0, sizeof enc_acc);
+        memset(stick_state, 0, sizeof stick_state);
+        ev_abs(ABS_Z, 3000);
+        CHECK(enc_acc[E_K3] == 1, "v18 sticks: ABS_Z drives K3 (right stick X)");
+        ev_abs(ABS_Z, 2047);
+        ev_abs(ABS_RZ, 3000);
+        CHECK(enc_acc[E_K4] == 1, "v18 sticks: ABS_RZ drives K4 (right stick Y)");
+        ev_abs(ABS_RZ, 2047);
+        /* the hardware flat widens the deadzone when it is larger
+         * than 0.3: flat 1000 on a 0..4095 axis is a 49% deadzone. */
+        for (int a = 0; a < 4; a++) ev_abs_flat[0][a] = 1000;
+        memset(enc_acc, 0, sizeof enc_acc);
+        memset(stick_state, 0, sizeof stick_state);
+        ev_abs(ABS_X, 3000);   /* 46% deflection, inside the 49% flat */
+        CHECK(enc_acc[E_K2] == 0, "v18 sticks: flat 1000 holds 3000 (46%%) inside the deadzone");
+        ev_abs(ABS_X, 3100);   /* 51% deflection, past the 49% flat */
+        CHECK(enc_acc[E_K2] == 1, "v18 sticks: flat 1000 lets 3100 (51%%) through");
+        ev_abs(ABS_X, 2047);
+        for (int a = 0; a < 4; a++) ev_abs_flat[0][a] = 0;
+        /* the signed range still works, with the new 30% deadzone:
+         * 12000 (37%) acts where the old ±20000 did not, 9000 (27%)
+         * does not. */
+        for (int a = 0; a < 4; a++) {
+            ev_abs_min[0][a] = -32768;
+            ev_abs_max[0][a] = 32767;
+        }
+        memset(enc_acc, 0, sizeof enc_acc);
+        memset(stick_state, 0, sizeof stick_state);
+        ev_abs(ABS_X, 12000);
+        CHECK(enc_acc[E_K2] == 1, "v18 sticks: signed 12000 (37%%) drives the knob (old threshold needed 20000)");
+        ev_abs(ABS_X, 0);
+        ev_abs(ABS_X, 9000);
+        CHECK(enc_acc[E_K2] == 1, "v18 sticks: signed 9000 (27%%) is inside the deadzone");
+        ev_abs(ABS_X, -12000);
+        CHECK(enc_acc[E_K2] == 0, "v18 sticks: signed -12000 drives the knob back");
+        ev_abs(ABS_X, 0);
+        /* no range at all: the old signed assumption (the existing
+         * tests above already cover it — ±25000 acts, 0 rests). */
+        for (int a = 0; a < 4; a++) ev_abs_have[0][a] = 0;
+    }
     /* script l2/r2 */
     n_script_evs = 0;
     knob_sel = 0;
@@ -775,12 +864,33 @@ int main(void)
         for (int y = 140; y < 350; y++)
             for (int x = bx0; x < bx0 + 20; x++)
                 if (frame640[y * 640 + x] != 0x1100u && frame640[y * 640 + x] != 0) bar_px++;
-        /* beat ring: KICK's magenta = stub part 0 -> 0x1000 at the frame edge */
+        /* v18: beat ring — DARK RED (VIS_BEAT_BORDER_COL, 0x8000) at
+         * the frame edge on the beat, dimmed to 0x4000 late in the
+         * beat, and absent off-beat. (v14-v17 drew it in the KICK
+         * part's magenta, stub part 0 -> 0x1000; the VECTOR mode's
+         * magenta Lissajous lines are unchanged.) */
         for (int y = 4; y < 476; y++)
-            if (frame640[y * 640 + 5] == 0x1000u) ring_px++;
+            if (frame640[y * 640 + 5] == VIS_BEAT_BORDER_COL) ring_px++;
         CHECK(wave_px > 100, "VIS render: waveform drawn (got %d px)", wave_px);
         CHECK(bar_px > 100, "VIS render: spectrum bar drawn in the bin-8 band (got %d px)", bar_px);
-        CHECK(ring_px > 100, "VIS render: beat ring drawn on the beat (got %d px)", ring_px);
+        CHECK(ring_px > 100, "VIS render: beat ring drawn on the beat in dark red (got %d px)", ring_px);
+        stub_tick = 18;   /* env = (1-18/24)^2 = 0.0625: the 1-px dimmed step */
+        memset(frame640, 0, sizeof frame640);
+        render_vis();
+        int dim_px = 0;
+        for (int y = 4; y < 476; y++)
+            if (frame640[y * 640 + 4] == dim565(VIS_BEAT_BORDER_COL)) dim_px++;   /* 1 px wide: x=4, not x=5 */
+        CHECK(dim_px > 100, "VIS render: beat ring dimmed late in the beat (got %d px)", dim_px);
+        stub_tick = 20;   /* env = (1-20/24)^2 = 0.028 < 0.05: no ring at all */
+        memset(frame640, 0, sizeof frame640);
+        render_vis();
+        int off_px = 0;
+        for (int y = 4; y < 476; y++) {
+            uint16_t px = frame640[y * 640 + 4];
+            if (px == VIS_BEAT_BORDER_COL || px == dim565(VIS_BEAT_BORDER_COL)) off_px++;
+        }
+        CHECK(off_px == 0, "VIS render: no beat ring off-beat (got %d px)", off_px);
+        stub_tick = 0;   /* back on the beat for the spectrum-move check below */
         /* a different sine moves the spectrum: bin 60 lights a high
          * band and leaves the bin-8 band dark. */
         for (int i = 0; i < 256; i++) {
@@ -924,8 +1034,9 @@ int main(void)
             }
             CHECK(plasma_px > 100000 && plasma_parts == 5, "modes render: PLASMA field covers the area (%d px, %d/5 part hues)", plasma_px, plasma_parts);
         }
-        /* VECTOR: the magenta Lissajous, inside the frame (the beat
-         * ring is magenta too, so the border is excluded) */
+        /* VECTOR: the magenta Lissajous (part 0's colour — unchanged
+         * in v18), inside the frame (the beat ring is dark red now,
+         * so the border is excluded by colour too) */
         vis_mode = VIS_VECTOR;
         memset(frame640, 0, sizeof frame640);
         render_vis();
@@ -1196,8 +1307,8 @@ int main(void)
         /* deselect: every voice releases, none hangs */
         hook_select(HOOK_OFF);
         CHECK(hook_sel == HOOK_OFF, "hook: deselect sets OFF");
-        for (int b = 0; b < 40; b++) hook_mix(hbuf, 256);   /* 232 ms > 120 ms release */
-        CHECK(hook_voices_active() == 0, "hook: all voices silent 232 ms after deselect (got %d)", hook_voices_active());
+        for (int b = 0; b < 110; b++) hook_mix(hbuf, 256);   /* 638 ms > 600 ms release (v18) */
+        CHECK(hook_voices_active() == 0, "hook: all voices silent 638 ms after deselect (got %d)", hook_voices_active());
         /* HELIOSPHAN: tick-0 pad + lead, drums skipped */
         hook_select(HOOK_HELIOSPHAN);
         hook_mix(hbuf, 256);
@@ -1207,7 +1318,7 @@ int main(void)
               "hook: HELIOSPHAN drum notes never sound");
         CHECK(hook_voices_active() == 3, "hook: 3 voices for HELIOSPHAN's first chord (got %d)", hook_voices_active());
         hook_select(HOOK_OFF);
-        for (int b = 0; b < 40; b++) hook_mix(hbuf, 256);
+        for (int b = 0; b < 110; b++) hook_mix(hbuf, 256);
         CHECK(hook_voices_active() == 0, "hook: HELIOSPHAN voices silent after deselect");
         /* v17: every one of the 24 hooks loads and sounds. The table
          * is sane (events, pitched notes, artist), and each hook
@@ -1234,7 +1345,7 @@ int main(void)
                 if (on) sounded++;
                 else { failures++; printf("FAIL: v17 hooks: %s never sounded in a full loop\n", hook_name(h)); }
                 hook_select(HOOK_OFF);
-                for (int b = 0; b < 40; b++) hook_mix(hbuf, 256);
+                for (int b = 0; b < 110; b++) hook_mix(hbuf, 256);
             }
             CHECK(sounded == 24, "v17 hooks: all 24 hooks sound within a loop (%d/24)", sounded);
         }
@@ -1246,7 +1357,7 @@ int main(void)
         for (int i = 0; i < 512; i++) energy += hbuf[i] < 0 ? -hbuf[i] : hbuf[i];
         CHECK(energy > 1000, "hook: the mix writes audible samples into a silent buffer (energy %d)", energy);
         hook_select(HOOK_OFF);
-        for (int b = 0; b < 40; b++) hook_mix(hbuf, 256);
+        for (int b = 0; b < 110; b++) hook_mix(hbuf, 256);
     }
     /* navigation: GLOBAL -> VIS -> HOOKS -> VIS -> GLOBAL, and leaving
      * the page stops the hook. */
@@ -1392,6 +1503,229 @@ int main(void)
         hooks_active = 0;
         hook_sel = HOOK_OFF;
         hooks_scroll = 0;
+    }
+
+    /* --- v18: hook rotation, the lush/dreamy voice, the battery
+     * reader, and the idle screensaver. (The dark-red border is
+     * already checked above, in the VIS render test.) --- */
+    /* Rotation: a chapter change picks a random hook; no immediate
+     * repeat across many simulated changes; ROTATE OFF leaves the
+     * hook untouched; a manual pick still works with ROTATE on; the
+     * HOOKS page renders the ROTATE state. */
+    {
+        hooks_active = 1; hook_sel = HOOK_OFF; hooks_rotate = 1;
+        hooks_last_chapter = -1; hooks_rng = 0;
+        stub_autoplay = 1; stub_chapter = 0;
+        hooks_rotate_poll();
+        CHECK(hook_sel != HOOK_OFF, "v18 rotate: first chapter picks a hook (%s)", hook_name(hook_sel));
+        int prev = hook_sel, repeats = 0, off_picks = 0;
+        int seen[25] = { 0 };
+        seen[hook_sel] = 1;
+        for (int c = 1; c <= 50; c++) {
+            stub_chapter = c;
+            hooks_rotate_poll();
+            if (hook_sel == HOOK_OFF) off_picks++;
+            if (hook_sel == prev) repeats++;
+            prev = hook_sel;
+            seen[hook_sel] = 1;
+        }
+        CHECK(repeats == 0, "v18 rotate: no immediate repeat across 50 chapter changes (%d repeats)", repeats);
+        CHECK(off_picks == 0, "v18 rotate: OFF is never picked (%d OFF picks)", off_picks);
+        int distinct = 0;
+        for (int h = 1; h < HOOK_N; h++) if (seen[h]) distinct++;
+        CHECK(distinct > 10, "v18 rotate: picks vary across chapters (%d distinct hooks in 51 picks)", distinct);
+        /* ROTATE OFF: a chapter change leaves the hook untouched. */
+        hooks_rotate_set(0);
+        int held = hook_sel;
+        stub_chapter = 51;
+        hooks_rotate_poll();
+        CHECK(hook_sel == held, "v18 rotate: ROTATE OFF leaves the hook untouched (%s)", hook_name(hook_sel));
+        /* AUTO PLAY off: rotation does nothing (even with ROTATE on). */
+        hooks_rotate_set(1);
+        stub_autoplay = 0;
+        stub_chapter = 52;
+        hooks_rotate_poll();
+        CHECK(hook_sel == held, "v18 rotate: AUTO PLAY off leaves the hook untouched");
+        stub_autoplay = 1;
+        /* A manual pick while ROTATE is on: it plays until the next
+         * chapter change, and it does not turn ROTATE off. */
+        hooks_cycle_enc(+1);
+        int manual = hook_sel;
+        CHECK(hooks_rotate == 1, "v18 rotate: a manual pick does not turn ROTATE off");
+        CHECK(hooks_rotate_auto == 0, "v18 rotate: a manual pick is not marked as rotation-picked");
+        stub_chapter = 52;
+        hooks_rotate_poll();   /* re-arm: remember chapter 52, manual pick keeps playing */
+        CHECK(hook_sel == manual, "v18 rotate: re-arming after AUTO PLAY keeps the manual pick");
+        stub_chapter = 53;
+        hooks_rotate_poll();
+        CHECK(hook_sel != manual, "v18 rotate: the next chapter change replaces a manual pick (%s -> %s)", hook_name(manual), hook_name(hook_sel));
+        CHECK(hooks_rotate_auto == 1, "v18 rotate: the chapter-change pick is marked as rotation-picked");
+        /* the HOOKS page renders the ROTATE state. */
+        hook_loop = 1; hook_bar = 3;
+        memset(frame640, 0, sizeof frame640);
+        render_hooks();
+        int rot_px = 0;
+        for (int y = 352; y < 368; y++)
+            for (int x = 0; x < 640; x++)
+                if (frame640[y * 640 + x] != 0x1100u) rot_px++;   /* background is part 1 (0x1100) */
+        CHECK(rot_px > 0, "v18 rotate: the HOOKS page renders the ROTATE state (%d px)", rot_px);
+        /* the ROTATE toggle (A) works: off, then on again. */
+        hooks_rotate_toggle();
+        CHECK(hooks_rotate == 0, "v18 rotate: A toggles ROTATE off");
+        hooks_rotate_toggle();
+        CHECK(hooks_rotate == 1, "v18 rotate: A toggles ROTATE back on");
+        stub_autoplay = 0; stub_chapter = 0;
+        hooks_active = 0; hook_sel = HOOK_OFF;
+    }
+    /* The lush, dreamy voice: a slow 60 ms attack (the note is still
+     * blooming 20 ms in), a long 600 ms release (still sounding 300
+     * ms after the gate ends, silent by 700 ms), a quiet 2nd harmonic,
+     * and a phaser that resets when the hook stops. */
+    {
+        CHECK(HOOK_ATK_SAMPS == 2646u, "v18 voice: attack is 60 ms (%u samples)", HOOK_ATK_SAMPS);
+        CHECK(HOOK_REL_SAMPS == 26460u, "v18 voice: release is 600 ms (%u samples)", HOOK_REL_SAMPS);
+        CHECK(HOOK_HARM2 == 0.08f, "v18 voice: 2nd harmonic is 0.08 (was 0.40)");
+        CHECK(HOOK_VOICE_LEVEL == 0.07f, "v18 voice: mix level is 0.07 (was 0.18)");
+        int16_t hbuf[512];
+        memset(hbuf, 0, sizeof hbuf);
+        hook_sel = HOOK_OFF;
+        hook_select(HOOK_FLIM);
+        /* render 10 blocks (2560 samples) and compare the level in
+         * the first 20 ms (attack still rising) with the steady
+         * level at 1500..2500 samples. */
+        int16_t vbuf[2560 * 2];
+        memset(vbuf, 0, sizeof vbuf);
+        for (int b = 0; b < 10; b++) hook_mix(vbuf + b * 512, 256);
+        double early = 0.0, late = 0.0;
+        for (int i = 0; i < 344 * 2; i++) early += (double)vbuf[i] * vbuf[i];
+        for (int i = 1500 * 2; i < 2500 * 2; i++) late += (double)vbuf[i] * vbuf[i];
+        early = sqrt(early / (344.0 * 2.0));
+        late = sqrt(late / (1000.0 * 2.0));
+        CHECK(late > 0.0 && early / late < 0.4, "v18 voice: slow attack — first 20 ms RMS %.0f vs steady %.0f (ratio %.2f)", early, late, late > 0.0 ? early / late : 9.9);
+        /* release: still sounding 300 ms after deselect, silent by 700 ms. */
+        hook_select(HOOK_OFF);
+        for (int b = 0; b < 52; b++) hook_mix(hbuf, 256);   /* 300 ms */
+        CHECK(hook_voices_active() > 0, "v18 voice: notes still sounding 300 ms after deselect (long release)");
+        for (int b = 0; b < 70; b++) hook_mix(hbuf, 256);   /* 700 ms total */
+        CHECK(hook_voices_active() == 0, "v18 voice: all voices silent 700 ms after deselect");
+        /* the phaser resets when the hook stops: no tail leaks into
+         * the next hook. */
+        hook_select(HOOK_FLIM);
+        for (int b = 0; b < 10; b++) hook_mix(hbuf, 256);   /* phaser state builds up */
+        CHECK(hook_ph_lfo != 0.0f, "v18 voice: the phaser LFO advances while a hook plays");
+        hook_select(HOOK_OFF);
+        CHECK(hook_ph_lfo == 0.0f && hook_ph_x[0][0] == 0.0f && hook_ph_y[0][0] == 0.0f,
+              "v18 voice: the phaser state resets when the hook stops");
+        for (int b = 0; b < 110; b++) hook_mix(hbuf, 256);
+    }
+    /* The battery reader, against a fake sysfs tree. */
+    {
+        system("rm -rf /tmp/batt-test && mkdir -p /tmp/batt-test/power_supply/battery /tmp/batt-test/power_supply/AC");
+        FILE *f;
+        f = fopen("/tmp/batt-test/power_supply/battery/type", "w"); fputs("Battery\n", f); fclose(f);
+        f = fopen("/tmp/batt-test/power_supply/battery/capacity", "w"); fputs("78\n", f); fclose(f);
+        f = fopen("/tmp/batt-test/power_supply/battery/status", "w"); fputs("Discharging\n", f); fclose(f);
+        f = fopen("/tmp/batt-test/power_supply/battery/voltage_now", "w"); fputs("4100000\n", f); fclose(f);
+        f = fopen("/tmp/batt-test/power_supply/AC/type", "w"); fputs("Mains\n", f); fclose(f);
+        int pct = -1; char st[16] = ""; long v = -1;
+        CHECK(battery_read_at("/tmp/batt-test/power_supply", &pct, st, sizeof st, &v) == 0,
+              "v18 battery: reads a battery node from a fake sysfs tree");
+        CHECK(pct == 78, "v18 battery: capacity 78%% (got %d)", pct);
+        CHECK(!strcmp(st, "Discharging"), "v18 battery: status Discharging (got '%s')", st);
+        CHECK(v == 4100000L, "v18 battery: voltage 4100000 uV (got %ld)", v);
+        CHECK(battery_read_at("/tmp/batt-test/power_supply/AC", &pct, st, sizeof st, &v) != 0,
+              "v18 battery: absent when no battery node exists");
+        CHECK(battery_read_at("/tmp/does-not-exist", &pct, st, sizeof st, &v) != 0,
+              "v18 battery: absent when the sysfs tree does not exist");
+        system("rm -rf /tmp/batt-test");
+    }
+    /* The idle screensaver: 60 s with no input jumps to VIS and cycles
+     * the mode every 30 s; any input exits and restores the page. */
+    {
+        vis_active = 0; hooks_active = 0; stub_page = 0;   /* on MAIN */
+        hook_sel = HOOK_OFF; vis_mode = VIS_SPECTRUM;
+        idle_active = 0; now_ms = 0; idle_last_input_ms = 0;
+        now_ms = 59999; idle_poll(now_ms);
+        CHECK(!idle_active, "v18 idle: no screensaver before 60 s");
+        now_ms = 60000; idle_poll(now_ms);
+        CHECK(idle_active && vis_active, "v18 idle: 60 s no input jumps to VIS");
+        CHECK(idle_prev_vis == 0 && idle_prev_mode == VIS_SPECTRUM, "v18 idle: remembers the previous page/mode");
+        int m0 = vis_mode;
+        now_ms = 89999; idle_poll(now_ms);
+        CHECK(vis_mode == m0, "v18 idle: no auto-cycle before 30 s");
+        now_ms = 90000; idle_poll(now_ms);
+        CHECK(vis_mode != m0, "v18 idle: auto-cycles the mode every 30 s (%s -> %s)", vis_mode_names[m0], vis_mode_names[vis_mode]);
+        int m1 = vis_mode;
+        now_ms = 90000;
+        CHECK(idle_on_input(BTN_SOUTH, 1) == 1, "v18 idle: A is consumed while idle");
+        CHECK(idle_active && vis_mode != m1, "v18 idle: A cycles the mode manually");
+        int m2 = vis_mode;
+        now_ms = 119999; idle_poll(now_ms);
+        CHECK(vis_mode == m2, "v18 idle: the manual A reset the cycle timer (no cycle before 30 s)");
+        now_ms = 120000; idle_poll(now_ms);
+        CHECK(vis_mode != m2, "v18 idle: the cycle fires 30 s after the manual A");
+        now_ms = 120000;
+        CHECK(idle_on_input(BTN_DPAD_RIGHT, 1) == 1, "v18 idle: a non-A input is consumed while idle");
+        CHECK(!idle_active && !vis_active && vis_mode == VIS_SPECTRUM, "v18 idle: input exits and restores the previous page/mode");
+        now_ms = 120000 + 59999; idle_poll(now_ms);
+        CHECK(!idle_active, "v18 idle: the timer resets on input");
+        now_ms = 120000 + 60000; idle_poll(now_ms);
+        CHECK(idle_active, "v18 idle: 60 s after the last input it fires again");
+        idle_exit();
+        vis_active = 0; hooks_active = 0; hook_sel = HOOK_OFF;
+    }
+
+    /* v18: PLAY (START) — the latch + AUTO PLAY off. The bug: a quick
+     * tap could press+release between two input() calls (the interactive
+     * loop skips input() while the renderer runs ahead and catches up),
+     * so the firmware never saw the B_PLAY down-edge and the music would
+     * not stop. */
+    {
+        /* the latch: press+release with no sample in between — the
+         * firmware would have missed it; buttons_held must still show it. */
+        buttons_held = 0; buttons_want = 0;
+        panel_press_button(B_PLAY);
+        panel_release_button(B_PLAY);
+        CHECK((buttons_held & (1u << B_PLAY)) != 0, "v18 play: a press+release with no sample in between stays latched");
+        CHECK((buttons_want & (1u << B_PLAY)) == 0, "v18 play: the true state is released");
+        plat_buttons_sync();   /* input() has now sampled it once */
+        CHECK((buttons_held & (1u << B_PLAY)) == 0, "v18 play: after the sample the release applies");
+        /* a genuinely held button survives the sync. */
+        panel_press_button(B_PLAY);
+        plat_buttons_sync();
+        CHECK((buttons_held & (1u << B_PLAY)) != 0, "v18 play: a held button survives plat_buttons_sync");
+        panel_release_button(B_PLAY);
+        CHECK((buttons_held & (1u << B_PLAY)) != 0, "v18 play: the release is latched until the next sample");
+        plat_buttons_sync();
+        CHECK((buttons_held & (1u << B_PLAY)) == 0, "v18 play: the release applies on the next sample");
+        buttons_held = 0; buttons_want = 0;
+        /* AUTO PLAY off on stop: playing + AUTO PLAY on -> au_stop called. */
+        stub_playing = 1; stub_autoplay_on = 1; stub_autoplay_stop_calls = 0;
+        panel_press_button(B_PLAY);
+        CHECK(stub_autoplay_stop_calls == 1, "v18 play: PLAY while playing with AUTO PLAY on turns AUTO PLAY off");
+        plat_buttons_sync();
+        /* starting the music leaves AUTO PLAY alone. */
+        stub_playing = 0; stub_autoplay_on = 1; stub_autoplay_stop_calls = 0;
+        panel_press_button(B_PLAY);
+        CHECK(stub_autoplay_stop_calls == 0, "v18 play: PLAY while resting does not touch AUTO PLAY");
+        plat_buttons_sync();
+        /* AUTO PLAY already off: nothing to turn off. */
+        stub_playing = 1; stub_autoplay_on = 0; stub_autoplay_stop_calls = 0;
+        panel_press_button(B_PLAY);
+        CHECK(stub_autoplay_stop_calls == 0, "v18 play: PLAY with AUTO PLAY already off does not call au_stop");
+        plat_buttons_sync();
+        stub_playing = 1; stub_autoplay_on = 0;
+        buttons_held = 0; buttons_want = 0;
+        /* the media-key STARTs map to B_PLAY, like BTN_START/KEY_ENTER. */
+        ev_key(KEY_PLAYPAUSE, 1);
+        CHECK((buttons_held & (1u << B_PLAY)) != 0, "v18 play: KEY_PLAYPAUSE presses B_PLAY");
+        ev_key(KEY_PLAYPAUSE, 0);
+        ev_key(KEY_PLAY, 1);
+        CHECK((buttons_want & (1u << B_PLAY)) != 0, "v18 play: KEY_PLAY presses B_PLAY");
+        ev_key(KEY_PLAY, 0);
+        plat_buttons_sync();
+        CHECK((buttons_held & (1u << B_PLAY)) == 0, "v18 play: the media-key releases apply after the sample");
+        buttons_held = 0; buttons_want = 0;
     }
 
     printf(failures ? "%d FAILURES\n" : "all tests passed\n", failures);

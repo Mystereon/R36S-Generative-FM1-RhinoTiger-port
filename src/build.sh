@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build rhinotiger-host v17 (the NATIVE RhinoTiger port for the R36S,
+# Build rhinotiger-host v18 (the NATIVE RhinoTiger port for the R36S,
 # WARP build: visualisation page (thirteen modes, incl. GOOM) + WARP
 # splash + real-music hooks at full speed, 24 hooks).
 #   ./build.sh            native x86_64 build -> build/host-x86_64

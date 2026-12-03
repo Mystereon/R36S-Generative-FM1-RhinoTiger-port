@@ -309,7 +309,8 @@ static void logmsg(const char *fmt, ...)
 static uint32_t now_ms;               /* wall ms (interactive) or rendered ms (headless) */
 
 /* --- the panel: buttons, keys, encoders, MASTER (plat.h B_* / EN_*) --- */
-static uint32_t buttons_held;         /* held: bit B_* */
+static uint32_t buttons_held;         /* held: bit B_* (what the firmware sees) */
+static uint32_t buttons_want;         /* v18: the true pressed state (hardware/script) */
 static uint32_t keys_held;            /* held: bit k = key k (0 = F3) */
 static uint8_t key_vel[NKEYS];        /* velocity of each key's last press */
 static int32_t enc_acc[NE];           /* detents since plat_enc last drained them */
@@ -317,11 +318,40 @@ static int32_t panel_master_v = 4096; /* MASTER 0..4096 (v9: 0..1023; v10 full s
 
 static void panel_press_button(int label)
 {
+    /* v18: PLAY (START) stops the music AND turns AUTO PLAY off, so it
+     * stays stopped. AUTO PLAY re-stages the set at its beginning the
+     * moment the music stops (au_tick: !ps_playing() -> au_top()), and
+     * the user could not stop the music. Only when the music is playing
+     * (a stop); starting the music leaves AUTO PLAY alone. au_stop(1)
+     * is the firmware's own K1-off-while-playing (app.c: keep the knobs
+     * where the set left them); the B_PLAY down-edge input() sees next
+     * is what stops the music. */
+    if (label == B_PLAY && ps_playing() && r36s_autoplay_on()) {
+        r36s_autoplay_stop();
+        logmsg("autoplay: PLAY pressed while playing — AUTO PLAY off, music stays stopped\n");
+    }
     buttons_held |= 1u << label;
+    buttons_want |= 1u << label;
 }
 static void panel_release_button(int label)
 {
-    buttons_held &= ~(1u << label);
+    /* v18: latch — do NOT clear buttons_held yet. The firmware only sees
+     * a button if input() samples it while held, and a quick tap can
+     * press+release between two input() calls: the interactive loop skips
+     * input() while the renderer runs ahead and catches up (the sleep
+     * branch), so a tap inside that window was invisible to the firmware
+     * and PLAY looked dead. buttons_held stays set until the next input()
+     * sample, then plat_buttons_sync() (called after app_frame /
+     * app_input_only in both main loops) copies the true state in — so
+     * the firmware always sees the down-edge, and the release follows on
+     * the next sample. */
+    buttons_want &= ~(1u << label);
+}
+/* v18: after input() has sampled the buttons (called after every
+ * app_frame / app_input_only in both main loops), apply the true state. */
+static void plat_buttons_sync(void)
+{
+    buttons_held = buttons_want;
 }
 static void panel_press_key(int k, int vel)
 {
@@ -604,6 +634,162 @@ static void migrate_v9_flash(void)
     logmsg("store: v9 flash has no settings object, fresh settings\n");
     free(buf);
 }
+
+/* ------------------------------------------------- battery (v18) --- */
+/* The battery monitor: reads /sys/class/power_supply/ (the battery
+ * node: capacity %, status, voltage_now) and shows it in the info
+ * block ("BAT 78%"). The reader takes the sysfs root as a parameter
+ * so the unit test can point it at a fake tree; the cached accessor
+ * below refreshes every 5 s of wall time (now_ms) and is what the
+ * pages call. Absent (qemu, or a device with no battery node) reads
+ * as -1 and the pages show nothing — no crash, no on-screen error. */
+static int battery_read_file(const char *path, char *buf, size_t n)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    if (!fgets(buf, (int)n, f)) { fclose(f); return -1; }
+    fclose(f);
+    size_t L = strlen(buf);
+    while (L && (buf[L - 1] == '\n' || buf[L - 1] == '\r' || buf[L - 1] == ' ')) buf[--L] = 0;
+    return 0;
+}
+static int battery_read_at(const char *root, int *pct_out, char *status_out, size_t status_n, long *volt_uv_out)
+{
+    DIR *d = opendir(root);
+    if (!d) return -1;
+    char node[640];
+    int found = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        char tpath[640];
+        snprintf(tpath, sizeof tpath, "%s/%s/type", root, e->d_name);
+        char type[32];
+        if (battery_read_file(tpath, type, sizeof type) == 0 && !strcmp(type, "Battery")) {
+            snprintf(node, sizeof node, "%s/%s", root, e->d_name);
+            found = 1;
+            break;
+        }
+    }
+    closedir(d);
+    if (!found) return -1;
+    char path[700], buf[64];
+    snprintf(path, sizeof path, "%s/capacity", node);
+    if (battery_read_file(path, buf, sizeof buf) != 0) return -1;
+    int pct = atoi(buf);
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    if (pct_out) *pct_out = pct;
+    if (status_out && status_n) {
+        snprintf(path, sizeof path, "%s/status", node);
+        if (battery_read_file(path, status_out, status_n) != 0) status_out[0] = 0;
+    }
+    if (volt_uv_out) {
+        snprintf(path, sizeof path, "%s/voltage_now", node);
+        *volt_uv_out = (battery_read_file(path, buf, sizeof buf) == 0) ? atol(buf) : -1;
+    }
+    return 0;
+}
+#define BATTERY_REFRESH_MS 5000u
+static int battery_pct_cached = -2;   /* -2 = never read */
+static uint32_t battery_last_ms;
+static char battery_status_cached[16];
+static long battery_volt_cached = -1;
+static int battery_poll(void)   /* refresh if stale; returns the cached % (-1 = none) */
+{
+    if (battery_pct_cached != -2 && (uint32_t)(now_ms - battery_last_ms) < BATTERY_REFRESH_MS)
+        return battery_pct_cached;
+    battery_last_ms = now_ms;
+    int pct = -1;
+    char st[16] = "";
+    long v = -1;
+    if (battery_read_at("/sys/class/power_supply", &pct, st, sizeof st, &v) == 0) {
+        battery_pct_cached = pct;
+        snprintf(battery_status_cached, sizeof battery_status_cached, "%s", st);
+        battery_volt_cached = v;
+    } else {
+        battery_pct_cached = -1;
+        battery_status_cached[0] = 0;
+        battery_volt_cached = -1;
+    }
+    return battery_pct_cached;
+}
+static void battery_text(char *buf, size_t n)   /* "BAT 78%" / "BAT 78% CHG" / "" */
+{
+    int pct = battery_poll();
+    if (pct < 0) { buf[0] = 0; return; }
+    if (!strcmp(battery_status_cached, "Charging"))
+        snprintf(buf, n, "BAT %d%% CHG", pct);
+    else if (!strcmp(battery_status_cached, "Full"))
+        snprintf(buf, n, "BAT %d%% FULL", pct);
+    else
+        snprintf(buf, n, "BAT %d%%", pct);
+}
+
+/* --------------------------------------------- sleep inhibit (v18) --- */
+/* Keep the device awake while the port runs. KNULLI puts the display/
+ * device to sleep after a period of no input even while a port holds
+ * DRM master (the port is not under EmulationStation while it runs,
+ * so ES's screensaver is not the mechanism — the mechanisms a port
+ * can control are the kernel console blanking and the kernel
+ * autosleep). At startup, save the current values and disable both
+ * (consoleblank=0, autosleep=off); on clean exit, restore them. All
+ * best-effort: if a sysfs node is absent or read-only (qemu, or a
+ * kernel without it), log it and carry on — the port still runs.
+ * Restored on the clean exit paths (START+SELECT quit and SIGTERM,
+ * which both end the main loop normally). A crash or SIGKILL cannot
+ * restore — the device stays awake until the next boot or relaunch. */
+static int sleep_saved_blank = -1;
+static char sleep_saved_autosleep[16] = "";
+static int sleep_write_str(const char *path, const char *val)
+{
+    FILE *f = fopen(path, "w");
+    if (!f) return -1;
+    if (fputs(val, f) == EOF) { fclose(f); return -1; }
+    if (fclose(f) != 0) return -1;
+    return 0;
+}
+static void sleep_inhibit(void)
+{
+    char buf[32];
+    if (battery_read_file("/sys/module/kernel/parameters/consoleblank", buf, sizeof buf) == 0) {
+        sleep_saved_blank = atoi(buf);
+        if (sleep_write_str("/sys/module/kernel/parameters/consoleblank", "0") == 0)
+            logmsg("sleep: consoleblank was %d, set to 0 (device stays awake while the port runs)\n", sleep_saved_blank);
+        else
+            logmsg("sleep: consoleblank is %d but not writable, leaving it\n", sleep_saved_blank);
+    } else {
+        logmsg("sleep: consoleblank not present (not a kernel console), nothing to inhibit there\n");
+    }
+    if (battery_read_file("/sys/power/autosleep", buf, sizeof buf) == 0) {
+        snprintf(sleep_saved_autosleep, sizeof sleep_saved_autosleep, "%s", buf);
+        if (sleep_write_str("/sys/power/autosleep", "off") == 0)
+            logmsg("sleep: autosleep was '%s', set to off\n", sleep_saved_autosleep);
+        else
+            logmsg("sleep: autosleep is '%s' but not writable, leaving it\n", sleep_saved_autosleep);
+    } else {
+        logmsg("sleep: autosleep not present, nothing to inhibit there\n");
+    }
+}
+static void sleep_restore(void)
+{
+    if (sleep_saved_blank >= 0) {
+        char buf[16];
+        snprintf(buf, sizeof buf, "%d", sleep_saved_blank);
+        if (sleep_write_str("/sys/module/kernel/parameters/consoleblank", buf) == 0)
+            logmsg("sleep: consoleblank restored to %d\n", sleep_saved_blank);
+        else
+            logmsg("sleep: consoleblank restore to %d FAILED (left at 0)\n", sleep_saved_blank);
+        sleep_saved_blank = -1;
+    }
+    if (sleep_saved_autosleep[0]) {
+        if (sleep_write_str("/sys/power/autosleep", sleep_saved_autosleep) == 0)
+            logmsg("sleep: autosleep restored to '%s'\n", sleep_saved_autosleep);
+        else
+            logmsg("sleep: autosleep restore to '%s' FAILED (left off)\n", sleep_saved_autosleep);
+        sleep_saved_autosleep[0] = 0;
+    }
+}
 /* ------------------------------------------------------- live layer --- */
 /* The live-performance layer: a big 4x4 punch-in FX
  * grid on the 640x480 screen, navigated with the left thumbstick, and
@@ -866,6 +1052,13 @@ static void render_live(void)
     char lb[16];
     snprintf(lb, sizeof lb, "LATCHED %d", nlat);
     ftext(486, 460, 1, C_DIMT, lb);
+    /* v18: battery, above the LATCHED count (nothing when there is no
+     * battery node — qemu, or a powered device). */
+    {
+        char bb[20];
+        battery_text(bb, sizeof bb);
+        if (bb[0]) ftext(486, 440, 2, C_TEXT, bb);
+    }
     /* v13: the selected knob's name in red on the firmware's knob row
      * (the chosen knob's text goes red). The firmware draws each
      * knob's name at LCD (6+i*59, 194) in FONT_XS; the LCD is copied x2
@@ -1017,6 +1210,16 @@ static void render_frame(void)
  * (see README) — no mode may drag the engine under realtime.
  */
 static void ppm_write(const char *path);   /* defined in the ppm splice, below */
+
+/* v18: the beat-pulse frame border is DARK RED, not the magenta the
+ * v14-v17 border used (the KICK part's colour). 0x8000 is RGB565
+ * half-brightness red: R=16/31, G=0, B=0 — it reads clearly as dark
+ * red against the black frame and every mode picture, and it dims
+ * sensibly through dim565() (0x8000 -> 0x4000) for the faintest
+ * 1-px step. The mode-name colour, the VECTOR magenta lines, the
+ * world rainbow and every other part hue are untouched — border
+ * only. */
+#define VIS_BEAT_BORDER_COL 0x8000u
 
 /* --- FFT: 256-point radix-2, float, Hann window. No library: the
  * host must not gain a dependency for one small transform. --- */
@@ -1804,9 +2007,15 @@ static void render_vis(void)
         ftext(640 - 8 - ftext_w(beat, 2), 6, 2, C_DIMT, beat);
     }
     /* --- beat pulse: the frame border, bright on the beat and
-     * falling away through it (u*u, the firmware's own shape). */
+     * falling away through it (u*u, the firmware's own shape). The
+     * border is DARK RED (VIS_BEAT_BORDER_COL, 0x8000 = half-bright
+     * red) — v18 changed it from the magenta the v14-v17 border used
+     * (the KICK part's colour), so the beat flash reads as a deep red
+     * glow against the mode pictures. The 4/2/1-px steps and the
+     * u*u envelope are unchanged; dim565() takes the faintest step
+     * to 0x4000. */
     {
-        uint16_t rc = r36s_vis_part_col(0, 255);   /* KICK's magenta */
+        uint16_t rc = VIS_BEAT_BORDER_COL;
         if (env > 0.6f) {
             fborder(4, 4, 632, 472, 4, rc);
         } else if (env > 0.25f) {
@@ -1822,6 +2031,14 @@ static void render_vis(void)
         r36s_expect("autoplay", &au_on);
         snprintf(buf, sizeof buf, "%d BPM", ps_bpm());
         ftext(8, 372, 2, C_TEXT, buf);
+        /* v18: battery, right of the BPM (nothing when there is no
+         * battery node — qemu, or a powered device). */
+        {
+            char bb[20];
+            battery_text(bb, sizeof bb);
+            if (bb[0])
+                ftext(8 + ftext_w(buf, 2) + 16, 372, 2, C_TEXT, bb);
+        }
         ftext(8, 392, 2, au_on ? C_LATCH : 0xF800u, au_on ? "AUTO PLAY ON" : "AUTO PLAY OFF");
         {
             const char *kname = r36s_knob_name(knob_sel);
@@ -1932,11 +2149,30 @@ static void render_warp_splash(void)
  * ^/v markers show where the window sits. The selected hook loops
  * while selected and stops cleanly — all voices released, no
  * hanging notes — when deselected or when the page is left. Script
- * action "hook:NAME" selects it for the qemu proof.
+ * action "hook:NAME" selects it for the qemu proof. A on the page
+ * toggles ROTATE (v18): when ROTATE is ON and AUTO PLAY is running,
+ * a new random hook is picked at every chapter change (see the
+ * rotation section below); the page shows the ROTATE state and
+ * whether the current hook was picked by rotation.
  *
  * COST — a few note events per 256-frame block, at most 8 voices
  * (the hooks peak at 3 simultaneous pitched notes), each a table
  * lookup per sample. The drift logs prove it (see README).
+ *
+ * v18 — ROTATION: when AUTO PLAY is running and the engine moves to
+ * a new chapter, the host picks a random hook from the 24 (never the
+ * same twice in a row; the order varies between runs) and switches
+ * to it; a ROTATE toggle on the HOOKS page (default ON, A toggles
+ * it) controls it, and a manual pick while ROTATE is on plays until
+ * the next chapter change. LUSH, DREAMY VOICE: the hook synth is
+ * revoiced — three slightly detuned oscillators per note (chorus-like
+ * warmth), a near-pure fundamental (the 2nd harmonic is very quiet
+ * and fades in), a slow 60 ms attack, a long 600 ms release so notes
+ * blur into each other, a subtle 5 Hz vibrato, and a 4-stage all-pass
+ * phaser on the hook bus only (slow 0.15 Hz LFO) — no reverb, and no
+ * effect on the engine. The mix level is lower too: the hooks sit
+ * under the backing (measured: the loudest hook's peak ~9 dB below
+ * the engine's peak, where v17 sat ~2 dB below it).
  */
 #include "hooks/flim_core.h"
 #include "hooks/heliosphan_core.h"
@@ -2043,10 +2279,21 @@ static int hook_pitched_count(int h)
 #define HOOK_LOOP_TICKS 15360u      /* 8 bars * 4 quarters * 480 */
 #define HOOK_BAR_TICKS 1920u        /* one bar of the hook */
 #define HOOK_TICKS_PER_FRAME (480.0f * 136.0f / (44100.0f * 60.0f))
-#define HOOK_VOICE_LEVEL 0.18f      /* per-voice peak (velocity 80) */
+#define HOOK_VOICE_LEVEL 0.07f     /* per-voice peak (velocity 80) — v18: lowered from 0.18 (v17) so the hooks sit under the backing; measured on the native build, 30 s: the loudest hook (FLIM) peaks 0.519 at 0.18, i.e. -2 dB vs the engine's 0.654 peak — the hooks dominated. At 0.07 with the revoiced 3-oscillator voice the FLIM peak is ~0.23, ~-9 dB below the engine's peak, and THUNDERSTRUCK ~-12 dB (see the v18 proof). */
 #define HOOK_MAXVOICE 8
 
-/* --- the synth: sine + second harmonic, attack/sustain/release. --- */
+/* --- the synth (v18, revoiced: lush, dreamy). One voice is THREE
+ * slightly detuned oscillators (a chorus-like warmth) — a centre
+ * sine at full level plus two layers a few cents apart at 0.35 each
+ * — with a near-pure fundamental: the 2nd harmonic is very quiet
+ * (0.08) and fades in with the envelope instead of sounding at
+ * full level from the onset, so the attack stays flute-pure. A
+ * slow 60 ms attack (notes bloom, no stab), a long 600 ms release
+ * (notes blur into each other), and a subtle 5 Hz vibrato (±5 cents)
+ * shared across the voice. The summed voices then run through a
+ * 4-stage all-pass phaser on the HOOK BUS ONLY (below) — the engine
+ * never sees it. No reverb: the dreaminess comes from the detune +
+ * phaser + long release. --- */
 #define HOOK_SIN_N 1024
 static float hook_sin[HOOK_SIN_N];
 static int hook_sin_ready;
@@ -2071,15 +2318,21 @@ typedef struct {
     int state;          /* FREE / ON / REL */
     int note;           /* MIDI note */
     uint32_t off_tick;  /* hook tick the gate ends (loop-relative) */
-    float phase, step;  /* oscillator */
+    float phase, step;  /* centre oscillator */
+    float ph2, step2;   /* detuned layer +7 cents */
+    float ph3, step3;   /* detuned layer -7 cents */
+    float vib_phase;    /* shared 5 Hz vibrato phase (0..1) */
     float env;          /* current envelope 0..1 */
     float peak;         /* velocity-scaled peak level */
     float pan;          /* -1..1 */
 } hook_voice_t;
 static hook_voice_t hook_voices[HOOK_MAXVOICE];
-#define HOOK_ATK_SAMPS 353u    /* 8 ms attack */
-#define HOOK_REL_SAMPS 5292u   /* 120 ms release */
-#define HOOK_SUSTAIN 0.65f
+#define HOOK_ATK_SAMPS 2646u   /* 60 ms attack — notes bloom, no stab */
+#define HOOK_REL_SAMPS 26460u  /* 600 ms release — notes blur into each other */
+#define HOOK_HARM2 0.08f       /* 2nd harmonic level (was 0.40) — flute-pure */
+#define HOOK_DETUNE 0.35f      /* detuned layers, each 0.35 of the centre */
+#define HOOK_VIB_RATE 5.0f     /* vibrato, Hz */
+#define HOOK_VIB_DEPTH 0.003f  /* vibrato depth, fraction of the step (~5 cents) */
 static int hook_voices_active(void)
 {
     int n = 0;
@@ -2113,7 +2366,15 @@ static void hook_voice_start(int note, int vel, uint32_t off_tick)
     v->note = note;
     v->off_tick = off_tick;
     v->phase = 0.0f;
+    v->ph2 = 0.0f;
+    v->ph3 = 0.0f;
+    v->vib_phase = 0.0f;
     v->step = 440.0f * powf(2.0f, ((float)note - 69.0f) / 12.0f) / 44100.0f;
+    /* v18: the detuned layers sit ±7 cents from the centre — a ratio
+     * of 2^(7/1200) ≈ 1.00405 — close enough to chorus, far enough
+     * to beat slowly against it. */
+    v->step2 = v->step * 1.00405f;
+    v->step3 = v->step / 1.00405f;
     v->env = 0.0f;
     v->peak = HOOK_VOICE_LEVEL * (float)(vel < 1 ? 1 : vel > 127 ? 127 : vel) / 80.0f;
     v->pan = (float)(((note * 7) % 5) - 2) * 0.12f;
@@ -2128,6 +2389,54 @@ static void hook_all_release(void)
 {
     for (int i = 0; i < HOOK_MAXVOICE; i++)
         if (hook_voices[i].state == HOOK_V_ON) hook_voices[i].state = HOOK_V_REL;
+}
+
+/* --- the phaser (v18): a 4-stage all-pass chain on the HOOK BUS
+ * ONLY, swept by a slow 0.15 Hz LFO. Each stage is a first-order
+ * all-pass y[n] = -a*x[n] + x[n-1] + a*y[n-1] (magnitude 1 for
+ * |a| < 1); the LFO moves a between 0.25 and 0.75, so the notches
+ * drift slowly through the spectrum. Feedback 0.25 deepens the
+ * notches without ringing; wet/dry 50/50 keeps the voice present
+ * while the swirl moves around it. A few multiplies per sample per
+ * channel — the drift logs prove it stays cheap. The state is
+ * cleared by hook_phaser_reset(), called from hook_select() whenever
+ * the hook changes or stops, so no phaser tail leaks into the next
+ * hook or into generative-only playback. The ENGINE never passes
+ * through it: hook_mix only ever feeds it the summed hook voices,
+ * and the engine-only render is bit-identical to v17 (v18 proof). --- */
+#define HOOK_PH_STAGES 4
+#define HOOK_PH_LFO_HZ 0.15f
+#define HOOK_PH_FB 0.25f
+static float hook_ph_x[HOOK_PH_STAGES][2];   /* per-stage input delay, L/R */
+static float hook_ph_y[HOOK_PH_STAGES][2];   /* per-stage output delay, L/R */
+static float hook_ph_last[2];                /* previous wet output (feedback) */
+static float hook_ph_lfo;                    /* LFO phase 0..1 */
+static void hook_phaser_reset(void)
+{
+    for (int s = 0; s < HOOK_PH_STAGES; s++) {
+        hook_ph_x[s][0] = hook_ph_x[s][1] = 0.0f;
+        hook_ph_y[s][0] = hook_ph_y[s][1] = 0.0f;
+    }
+    hook_ph_last[0] = hook_ph_last[1] = 0.0f;
+    hook_ph_lfo = 0.0f;
+}
+static void hook_phaser_process(float in_l, float in_r, float *out_l, float *out_r)
+{
+    float a = 0.5f + 0.25f * hook_sine(hook_ph_lfo);   /* 0.25..0.75 */
+    hook_ph_lfo += HOOK_PH_LFO_HZ / 44100.0f;
+    if (hook_ph_lfo >= 1.0f) hook_ph_lfo -= 1.0f;
+    float xl = in_l + HOOK_PH_FB * hook_ph_last[0];
+    float xr = in_r + HOOK_PH_FB * hook_ph_last[1];
+    for (int s = 0; s < HOOK_PH_STAGES; s++) {
+        float yl = -a * xl + hook_ph_x[s][0] + a * hook_ph_y[s][0];
+        float yr = -a * xr + hook_ph_x[s][1] + a * hook_ph_y[s][1];
+        hook_ph_x[s][0] = xl; hook_ph_x[s][1] = xr;
+        hook_ph_y[s][0] = yl; hook_ph_y[s][1] = yr;
+        xl = yl; xr = yr;
+    }
+    hook_ph_last[0] = xl; hook_ph_last[1] = xr;
+    *out_l = in_l * 0.5f + xl * 0.5f;
+    *out_r = in_r * 0.5f + xr * 0.5f;
 }
 
 /* --- the scheduler: position in hook-ticks, driven by rendered frames. --- */
@@ -2163,11 +2472,99 @@ static void hook_select(int sel)
     hook_sel = sel;
     hooks_scroll_to_sel();
     hook_all_release();   /* the old hook's notes end cleanly, never hang */
+    hook_phaser_reset();  /* v18: no phaser tail into the next hook */
     hook_reset_pos();
     if (sel == HOOK_OFF)
         logmsg("hook: OFF (all notes off)\n");
     else
         logmsg("hook: selected %s (looping, full speed, 8 bars = 8 engine bars)\n", hook_name(sel));
+}
+/* --- rotation (v18): when AUTO PLAY is running and the engine moves
+ * to a new chapter, the host picks a random hook from the 24 and
+ * switches to it. The pool is the 24 hooks (OFF is never picked —
+ * every chapter gets a hook); the same hook is never picked twice
+ * in a row; the order varies between runs (the RNG is seeded from
+ * wall time + pid + the chapter count — the AUTO PLAY seed is not
+ * exposed to the host, and time+pid already varies every run). A
+ * ROTATE toggle on the HOOKS page (default ON, A toggles it)
+ * controls it: when ROTATE is OFF, manual selection works exactly
+ * as in v17; when AUTO PLAY is off, rotation does nothing. A manual
+ * pick while ROTATE is on plays until the next chapter change (it
+ * does not turn ROTATE off). Rotation only acts while the HOOKS page
+ * is open — the hook only sounds on the HOOKS page, and a pick made
+ * while the user is on another page would start a hook behind their
+ * back. The chapter is the engine's AUTO PLAY chapter (au.cur, via
+ * r36s_expect "chapter"); hooks_rotate_poll() is called next to
+ * hooks_poll() in both main loops, and hook_select() switches the
+ * hook cleanly (old voices released, phaser reset) at the boundary. */
+static int hooks_rotate = 1;            /* ROTATE toggle, default ON */
+static int hooks_rotate_auto = 0;       /* the current hook was picked by rotation */
+static int hooks_last_chapter = -1;     /* au.cur at the last poll (-1 = unset) */
+static uint32_t hooks_rng;              /* xorshift32 state (0 = unseeded) */
+static void hooks_rng_seed(int chap)
+{
+    if (hooks_rng) return;
+    hooks_rng = (uint32_t)(time(NULL) ^ (uint32_t)(getpid() << 16) ^ (uint32_t)(chap * 2654435761u) ^ 0x9E3779B9u);
+    if (!hooks_rng) hooks_rng = 0x1234567u;
+}
+static uint32_t hooks_rng_next(void)
+{
+    uint32_t x = hooks_rng;
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    hooks_rng = x;
+    return x;
+}
+static int hooks_rotate_pick(void)   /* a random hook 1..HOOK_N-1, never the current one */
+{
+    if (HOOK_N <= 2) return hook_sel;   /* degenerate: nothing to pick */
+    int pick;
+    do {
+        pick = 1 + (int)(hooks_rng_next() % (uint32_t)(HOOK_N - 1));
+    } while (pick == hook_sel);
+    return pick;
+}
+static void hooks_rotate_poll(void)
+{
+    if (!hooks_rotate) return;
+    if (!hooks_active) { hooks_last_chapter = -1; return; }   /* page closed: re-arm */
+    int au_on = 0, chap = -1;
+    r36s_expect("autoplay", &au_on);
+    if (!au_on) { hooks_last_chapter = -1; return; }
+    r36s_expect("chapter", &chap);
+    if (chap < 0) return;
+    hooks_rng_seed(chap);
+    if (hooks_last_chapter < 0) {
+        /* first sight of a chapter (page just opened, or AUTO PLAY
+         * just came on): remember it, and if nothing is selected
+         * yet, pick a hook for this chapter so the first chapter
+         * has one too. A manual pick already playing is left alone. */
+        hooks_last_chapter = chap;
+        if (hook_sel == HOOK_OFF) {
+            int pick = hooks_rotate_pick();
+            hooks_rotate_auto = 1;
+            hook_select(pick);
+            logmsg("hook: ROTATE picked %s for chapter %d\n", hook_name(pick), chap);
+        }
+        return;
+    }
+    if (chap != hooks_last_chapter) {
+        hooks_last_chapter = chap;
+        int pick = hooks_rotate_pick();
+        hooks_rotate_auto = 1;
+        hook_select(pick);
+        logmsg("hook: ROTATE picked %s for chapter %d\n", hook_name(pick), chap);
+    }
+}
+static void hooks_rotate_set(int on)
+{
+    hooks_rotate = on ? 1 : 0;
+    if (!hooks_rotate) hooks_rotate_auto = 0;
+    logmsg("hook: ROTATE %s\n", hooks_rotate ? "ON" : "OFF");
+    live_dirty = 1;
+}
+static void hooks_rotate_toggle(void)
+{
+    hooks_rotate_set(!hooks_rotate);
 }
 /* one block of hook audio, mixed into pcm (interleaved stereo s16).
  * Called after native_render, before gain_apply, in both main loops
@@ -2235,28 +2632,47 @@ static void hook_mix(int16_t *pcm, uint32_t frames)
             hook_voice_t *v = &hook_voices[i];
             if (v->state == HOOK_V_FREE) continue;
             if (v->state == HOOK_V_ON) {
-                /* attack 8 ms, then decay to the sustain level. */
+                /* v18: attack 60 ms to full, then hold at 1.0 — no
+                 * decay to a sustain level (v17's 0.65 sustain is
+                 * gone): the note blooms and stays, then releases
+                 * long. */
                 if (v->env < 1.0f) {
                     v->env += 1.0f / (float)HOOK_ATK_SAMPS;
                     if (v->env > 1.0f) v->env = 1.0f;
-                } else if (v->env > HOOK_SUSTAIN) {
-                    v->env -= (1.0f - HOOK_SUSTAIN) / (0.30f * 44100.0f);
-                    if (v->env < HOOK_SUSTAIN) v->env = HOOK_SUSTAIN;
                 }
-            } else {   /* releasing: 120 ms to silence, then free. */
+            } else {   /* releasing: 600 ms to silence, then free. */
                 v->env -= 1.0f / (float)HOOK_REL_SAMPS;
                 if (v->env <= 0.0f) { v->env = 0.0f; v->state = HOOK_V_FREE; continue; }
             }
+            /* v18: three detuned oscillators (centre + ±7 cents)
+             * with a subtle 5 Hz vibrato shared across them, and a
+             * 2nd harmonic at 0.08 that fades in with the envelope
+             * — so the attack is flute-pure and the harmonic only
+             * colours the body. */
+            float vib = 1.0f + HOOK_VIB_DEPTH * hook_sine(v->vib_phase);
+            v->vib_phase += HOOK_VIB_RATE / 44100.0f;
+            if (v->vib_phase >= 1.0f) v->vib_phase -= 1.0f;
             float s1 = hook_sine(v->phase);
-            float s2 = hook_sine(v->phase * 2.0f);
-            v->phase += v->step;
+            float s2 = hook_sine(v->ph2);
+            float s3 = hook_sine(v->ph3);
+            float h2 = hook_sine(v->phase * 2.0f);
+            v->phase += v->step * vib;
+            v->ph2 += v->step2 * vib;
+            v->ph3 += v->step3 * vib;
             if (v->phase >= 1.0f) v->phase -= 1.0f;
-            float sig = (s1 + 0.4f * s2) * v->env * v->peak;
+            if (v->ph2 >= 1.0f) v->ph2 -= 1.0f;
+            if (v->ph3 >= 1.0f) v->ph3 -= 1.0f;
+            float sig = (s1 + HOOK_DETUNE * (s2 + s3) + HOOK_HARM2 * v->env * h2) * v->env * v->peak;
             l += sig * (1.0f - (v->pan > 0.0f ? v->pan : 0.0f));
             r += sig * (1.0f - (v->pan < 0.0f ? -v->pan : 0.0f));
         }
-        int32_t sl = (int32_t)pcm[2 * s] + (int32_t)(l * 32767.0f);
-        int32_t sr = (int32_t)pcm[2 * s + 1] + (int32_t)(r * 32767.0f);
+        /* v18: the hook bus (summed voices) runs through the phaser
+         * before it is mixed with the engine — the engine never
+         * sees it. */
+        float pl, pr;
+        hook_phaser_process(l, r, &pl, &pr);
+        int32_t sl = (int32_t)pcm[2 * s] + (int32_t)(pl * 32767.0f);
+        int32_t sr = (int32_t)pcm[2 * s + 1] + (int32_t)(pr * 32767.0f);
         if (sl > 32767) sl = 32767; else if (sl < -32768) sl = -32768;
         if (sr > 32767) sr = 32767; else if (sr < -32768) sr = -32768;
         pcm[2 * s] = (int16_t)sl;
@@ -2339,6 +2755,7 @@ static int hooks_cycle_enc(int d)
 {
     if (!hooks_active) return 0;
     hook_select((hook_sel + d + HOOK_N) % HOOK_N);
+    hooks_rotate_auto = 0;   /* v18: a manual pick is not a rotation pick */
     live_dirty = 1;
     return 1;
 }
@@ -2406,6 +2823,15 @@ static void render_hooks(void)
                      hook_name(hook_sel), hook_artist(hook_sel), hook_loop + 1, hook_bar);
         ftext(8, 336, 2, C_TEXT, st);
     }
+    /* v18: ROTATE state — the toggle (A) and whether the current hook
+     * was picked by rotation, so the user can always see what is
+     * playing and why. */
+    {
+        char rb[64];
+        snprintf(rb, sizeof rb, "ROTATE %s%s", hooks_rotate ? "ON" : "OFF",
+                 (hooks_rotate && hooks_rotate_auto) ? " — this hook picked by rotation" : "");
+        ftext(8, 352, 2, hooks_rotate ? C_LATCH : C_DIMT, rb);
+    }
     /* info block: BPM, AUTO PLAY, selected knob (red, as v13). */
     {
         char buf[32];
@@ -2413,6 +2839,14 @@ static void render_hooks(void)
         r36s_expect("autoplay", &au_on);
         snprintf(buf, sizeof buf, "%d BPM", ps_bpm());
         ftext(8, 372, 2, C_TEXT, buf);
+        /* v18: battery, right of the BPM (nothing when there is no
+         * battery node — qemu, or a powered device). */
+        {
+            char bb[20];
+            battery_text(bb, sizeof bb);
+            if (bb[0])
+                ftext(8 + ftext_w(buf, 2) + 16, 372, 2, C_TEXT, bb);
+        }
         ftext(8, 392, 2, au_on ? C_LATCH : 0xF800u, au_on ? "AUTO PLAY ON" : "AUTO PLAY OFF");
         {
             const char *kname = r36s_knob_name(knob_sel);
@@ -2422,8 +2856,96 @@ static void render_hooks(void)
             if (kname && kname[0])
                 ftext(8 + ftext_w(kb, 2), 412, 2, 0xF800u, kname);
         }
-        ftext(8, 448, 1, C_DIMT, "D-PAD U/D SELECT HOOK   D-PAD L/R PAGE   R3 ECHO");
+        ftext(8, 448, 1, C_DIMT, "D-PAD U/D SELECT HOOK   A ROTATE   D-PAD L/R PAGE   R3 ECHO");
     }
+}
+/* ------------------------------------------------------------- idle (v18) --- */
+/* The idle screensaver: 60 s with no input (no button, stick, or
+ * D-pad activity) jumps to the VIS page and auto-cycles the
+ * visualisation mode every 30 s (through all 13 modes, wrapping).
+ * Any input exits idle immediately and returns to the page the user
+ * was on (restoring the previous page/mode); while idle-cycling,
+ * pressing A still cycles manually (and resets the 30 s cycle
+ * timer); any other input also exits idle. The idle timer resets on
+ * any input. Idle cycling does not interfere with the hook rotation
+ * (rotation is driven by AUTO PLAY chapters, independent of idle)
+ * or with AUTO PLAY.
+ *
+ * How it hooks in: ev_key/ev_abs (the evdev path) and script_apply
+ * (the script path) call idle_on_input() on every input, and
+ * idle_poll() is called once per main-loop iteration, next to
+ * vis_poll()/hooks_poll(). The firmware page is never changed by
+ * idle — idle only switches the host overlay to VIS — so restoring
+ * the previous page is just restoring the host overlay state
+ * (vis_active/hooks_active/vis_mode/hook_sel). If the user was on
+ * HOOKS with a hook playing, the hook is stopped when idle fires
+ * (hook_select(OFF), as when leaving the page) and resumed on exit.
+ * The waking input is swallowed (a screensaver wake, not an action);
+ * the next input acts normally. */
+#define IDLE_TIMEOUT_MS 60000u
+#define IDLE_CYCLE_MS 30000u
+static int idle_active;
+static uint32_t idle_last_input_ms;
+static uint32_t idle_next_cycle_ms;
+static int idle_prev_vis, idle_prev_hooks, idle_prev_mode, idle_prev_hook;
+static void idle_note_input(void) { idle_last_input_ms = now_ms; }
+static void idle_enter(void)
+{
+    idle_prev_vis = vis_active;
+    idle_prev_hooks = hooks_active;
+    idle_prev_mode = vis_mode;
+    idle_prev_hook = hook_sel;
+    if (hooks_active) hook_select(HOOK_OFF);   /* stops the hook, as leaving the page does */
+    hooks_active = 0;
+    vis_active = 1;
+    idle_active = 1;
+    idle_next_cycle_ms = now_ms + IDLE_CYCLE_MS;
+    live_dirty = 1;
+    logmsg("idle: 60 s no input — screensaver on (VIS, cycling every 30 s)\n");
+}
+static void idle_exit(void)
+{
+    vis_active = idle_prev_vis;
+    hooks_active = idle_prev_hooks;
+    vis_mode = idle_prev_mode;
+    idle_active = 0;
+    if (idle_prev_hooks && idle_prev_hook != HOOK_OFF)
+        hook_select(idle_prev_hook);   /* resume the hook that was playing */
+    live_dirty = 1;
+    logmsg("idle: input — screensaver off, back to %s\n",
+           idle_prev_hooks ? "HOOKS" : idle_prev_vis ? "VIS" : r36s_page_name());
+}
+static void idle_poll(uint32_t now)
+{
+    if (!idle_active) {
+        if ((int32_t)(now - idle_last_input_ms) >= (int32_t)IDLE_TIMEOUT_MS)
+            idle_enter();
+    } else if ((int32_t)(now - idle_next_cycle_ms) >= 0) {
+        vis_mode_cycle();
+        idle_next_cycle_ms = now + IDLE_CYCLE_MS;
+        logmsg("idle: auto-cycle to %s\n", vis_mode_names[vis_mode]);
+    }
+}
+/* Called from the input paths (ev_key/ev_abs/script_apply) when a
+ * key/button/stick event arrives. Returns 1 if the event was
+ * consumed (idle handled it — the caller must not act on it). */
+static int idle_on_input(int code, int press)
+{
+    if (!idle_active) { idle_note_input(); return 0; }
+    if (code == BTN_SOUTH) {
+        /* A while idle: cycle the VIS mode manually and reset the
+         * 30 s cycle timer; stay idle. The release is ignored. */
+        if (press) {
+            vis_mode_cycle();
+            idle_next_cycle_ms = now_ms + IDLE_CYCLE_MS;
+            logmsg("idle: A — manual cycle to %s\n", vis_mode_names[vis_mode]);
+        }
+        return 1;
+    }
+    /* any other input: exit idle and swallow the waking input. */
+    idle_exit();
+    idle_note_input();
+    return 1;
 }
 /* ------------------------------------------------------- native render --- */
 /* One 256-frame block (APP_BLOCK) through the real engine. The app
@@ -3897,6 +4419,13 @@ static int ev_fds[MAX_EVDEV], ev_n;
 static int ev_is_gamepad[MAX_EVDEV];
 static char ev_names[MAX_EVDEV][128];   /* for unmapped-event logging */
 static int ev_cur_dev;                  /* device index being polled */
+/* v18: stick ranges (EVIOCGABS), per device per axis (0/1 = left X/Y,
+ * 2/3 = right X/Y). ev_abs_have[dev][axis] = 1 when a range was read
+ * at open time; without one the handler falls back to -32768..32767
+ * (the old assumption). The R36S sticks are ADC-based (0..4095),
+ * which the old ±20000 threshold never saw. */
+static int ev_abs_min[MAX_EVDEV][4], ev_abs_max[MAX_EVDEV][4];
+static int ev_abs_flat[MAX_EVDEV][4], ev_abs_have[MAX_EVDEV][4];
 static volatile sig_atomic_t quit_flag;
 static const char *quit_cause;          /* v6: which path set quit_flag */
 static volatile sig_atomic_t quit_sig;  /* v6: signal number, if a signal did */
@@ -3988,6 +4517,29 @@ static void evdev_open(void)
         ev_fds[ev_n] = fd;
         ev_is_gamepad[ev_n] = gamepad;
         snprintf(ev_names[ev_n], sizeof ev_names[ev_n], "%s", name[0] ? name : path);
+        /* v18: stick ranges — EVIOCGABS per axis, so the handler can
+         * normalise whatever range the hardware reports (0..4095,
+         * 0..1023, -32768..32767 alike). Queried Z/RZ before RX/RY
+         * so the standard RX/RY win if a device reports both. The
+         * log lines prove on the device what the sticks report. */
+        {
+            static const int ax_code[6] = { ABS_X, ABS_Y, ABS_Z, ABS_RZ, ABS_RX, ABS_RY };
+            static const int ax_idx[6] = { 0, 1, 2, 3, 2, 3 };
+            static const char *const ax_name[6] = { "X", "Y", "Z", "RZ", "RX", "RY" };
+            for (int a = 0; a < 6; a++) {
+                if (!ev_bit(absbits, ax_code[a])) continue;
+                struct input_absinfo ai;
+                if (ioctl(fd, EVIOCGABS(ax_code[a]), &ai) != 0) continue;
+                int ax = ax_idx[a];
+                ev_abs_min[ev_n][ax] = ai.minimum;
+                ev_abs_max[ev_n][ax] = ai.maximum;
+                ev_abs_flat[ev_n][ax] = ai.flat;
+                ev_abs_have[ev_n][ax] = 1;
+                logmsg("input: %s axis %s: min %d max %d flat %d fuzz %d centre %d\n",
+                       path, ax_name[a], ai.minimum, ai.maximum, ai.flat, ai.fuzz,
+                       (ai.minimum + ai.maximum) / 2);
+            }
+        }
         ev_n++;
     }
     closedir(d);
@@ -4021,11 +4573,15 @@ static void ev_key(int code, int value)
     /* value 1 = press, 0 = release, 2 = autorepeat (ignored: we repeat ourselves) */
     int press = value == 1, release = value == 0;
     if (value == 2) return;
+    /* v18: idle screensaver — any input resets the 60 s timer; while
+     * idle, A cycles the VIS mode and any other input exits idle (and
+     * is swallowed). idle_on_input() returns 1 when it consumed it. */
+    if (idle_on_input(code, press)) return;
     int bit = 0;
     switch (code) {
     case BTN_START: bit = 1u << 0; if (press) panel_press_button(B_PLAY); else if (release) panel_release_button(B_PLAY); break;
     case BTN_SELECT: bit = 1u << 1; if (press) panel_press_button(B_SAVE); else if (release) panel_release_button(B_SAVE); break;
-    case BTN_SOUTH: if (vis_active) { if (press) vis_mode_cycle(); break; } if (press) live_press(0, live_cursor); else if (release) live_release(0); break; /* A -> cursor cell (on VIS: cycle the visual mode, no note) */
+    case BTN_SOUTH: if (vis_active) { if (press) vis_mode_cycle(); break; } if (hooks_active) { if (press) hooks_rotate_toggle(); break; } if (press) live_press(0, live_cursor); else if (release) live_release(0); break; /* A -> cursor cell (on VIS: cycle the visual mode, on HOOKS: toggle ROTATE, no note) */
     case BTN_EAST:  if (press) live_press(1, 1); else if (release) live_release(1); break;   /* B -> FX 1 (G3) */
     case BTN_NORTH: if (press) live_press(2, 2); else if (release) live_release(2); break;   /* X -> FX 2 (A3) */
     case BTN_WEST:  if (press) live_press(3, 3); else if (release) live_release(3); break;   /* Y -> FX 3 (B3) */
@@ -4051,6 +4607,8 @@ static void ev_key(int code, int value)
     case KEY_VOLUMEDOWN: if (press) panel_master(panel_master_get() - 128); break;
     case KEY_ESC:        if (press) { quit_cause = "ESC key"; quit_flag = 1; } break;
     case KEY_ENTER:      if (press) panel_press_button(B_PLAY); else if (release) panel_release_button(B_PLAY); break;
+    case KEY_PLAYPAUSE:  if (press) panel_press_button(B_PLAY); else if (release) panel_release_button(B_PLAY); break; /* v18: media-key START */
+    case KEY_PLAY:       if (press) panel_press_button(B_PLAY); else if (release) panel_release_button(B_PLAY); break; /* v18: media-key START */
     default:
         /* v6: log every unmapped key once, so the next device log
          * reveals exactly what odroidgo3-keys emits. */
@@ -4068,12 +4626,17 @@ static void ev_key(int code, int value)
 }
 static void ev_abs(int code, int value)
 {
+    /* v18: idle screensaver — a stick move is input too (and it exits
+     * idle, swallowed, like any other non-A input). */
+    if (idle_on_input(code, 1)) return;
     int axis = -1;
     switch (code) {
     case ABS_X: axis = 0; break;
     case ABS_Y: axis = 1; break;
     case ABS_RX: axis = 2; break;
     case ABS_RY: axis = 3; break;
+    case ABS_Z: axis = 2; break;    /* v18: some ADC layouts use Z/RZ for the right stick */
+    case ABS_RZ: axis = 3; break;
     default:
         if (code >= 0 && code <= ABS_MAX && !ev_bit(seen_unmapped_abs, code)) {
             seen_unmapped_abs[code / 64] |= 1UL << (code % 64);
@@ -4082,7 +4645,34 @@ static void ev_abs(int code, int value)
         }
         return;
     }
-    int state = value > 20000 ? 1 : value < -20000 ? 2 : 0;
+    /* v18: normalise the axis to -1..1 around its centre, using the
+     * EVIOCGABS range read at open time (per device, via ev_cur_dev).
+     * The old code assumed a signed -32768..32767 range and waited
+     * for ±20000 — a 61% deadzone — so the R36S's ADC sticks
+     * (0..4095, centre ~2047, never negative, never above 4095)
+     * never crossed it and looked dead. The deadzone is now ~0.3 of
+     * full deflection (30%), or the hardware flat if that is larger.
+     * Without a range (a device that never reported one) the handler
+     * falls back to -32768..32767, the old assumption. */
+    int state = 0;
+    {
+        int dev = ev_cur_dev;
+        int mn = -32768, mx = 32767, fl = 0;
+        if (dev >= 0 && dev < MAX_EVDEV && ev_abs_have[dev][axis]) {
+            mn = ev_abs_min[dev][axis];
+            mx = ev_abs_max[dev][axis];
+            fl = ev_abs_flat[dev][axis];
+        }
+        float centre = (float)(mn + mx) * 0.5f;
+        float half = (float)(mx - mn) * 0.5f;
+        float dz = 0.3f;
+        if (half > 0.0f && fl > 0) {
+            float fdz = (float)fl / half;
+            if (fdz > dz) dz = fdz;
+        }
+        float norm = half > 0.0f ? ((float)value - centre) / half : 0.0f;
+        state = norm > dz ? 1 : norm < -dz ? 2 : 0;
+    }
     /* left stick in GRID mode navigates the FX grid cursor; everywhere
      * else (MACRO mode, right stick) the sticks drive the K1..K4 macros */
     if (axis < 2 && live_mode == LIVE_GRID && !vis_active && !hooks_active) {   /* v15: on VIS/HOOKS the left stick drives the selected knob */
@@ -4138,7 +4728,7 @@ static uint64_t mono_ms(void)
  *          keyN (N=0..26)  enc:ROLE:DELTA (ROLE=select|algo|preset|k1|k2|k3|k4)
  *          master:V (0..1023)  l2 r2 (v13: knob select prev/next)
  * Buttons/keys press at ms and release 50 ms (keys 150 ms) later. */
-struct script_ev { uint32_t ms; int kind; int a; int b; }; /* kind 0 press btn, 1 release btn, 2 press key, 3 release key, 4 enc, 5 master, 6 punch press, 7 punch release, 8 cursor move, 9 L3, 10 R3, 11 L2 (knob prev), 12 R2 (knob next), 13 ppm, 14 vmode (cycle the VIS mode), 15 hook (select hook by index) */
+struct script_ev { uint32_t ms; int kind; int a; int b; }; /* kind 0 press btn, 1 release btn, 2 press key, 3 release key, 4 enc, 5 master, 6 punch press, 7 punch release, 8 cursor move, 9 L3, 10 R3, 11 L2 (knob prev), 12 R2 (knob next), 13 ppm, 14 vmode (cycle the VIS mode), 15 hook (select hook by index), 16 rotate (set/toggle ROTATE: a 0/1/2 = off/on/toggle) */
 static struct script_ev script_evs[256];
 static int n_script_evs;
 static const char *btn_names[NBTN] = { "fx", "sel", "env", "lfo", "edit", "glo", "home", "save", "arp", "seq", "play", "rec", "oct-", "oct+" };
@@ -4199,6 +4789,12 @@ static void script_parse(const char *s)
                 if (!strcmp(act + 5, hook_name(h))) { script_add(ms, 15, h, 0); done = 1; }
             if (!done) logmsg("script: unknown hook '%s'\n", act + 5);
         }
+        if (!done && !strncmp(act, "rotate:", 7)) {   /* v18: rotate:on/off/toggle */
+            if (!strcmp(act + 7, "on")) { script_add(ms, 16, 1, 0); done = 1; }
+            else if (!strcmp(act + 7, "off")) { script_add(ms, 16, 0, 0); done = 1; }
+            else if (!strcmp(act + 7, "toggle")) { script_add(ms, 16, 2, 0); done = 1; }
+            else logmsg("script: unknown rotate '%s'\n", act + 7);
+        }
         if (!done) logmsg("script: unknown action '%s'\n", act);
     }
     free(copy);
@@ -4208,6 +4804,11 @@ static void script_apply(uint32_t ms)
 {
     for (int i = 0; i < n_script_evs; i++) {
         if (script_evs[i].ms > ms) continue;   /* v14: fire when due (see above) */
+        /* v18: a script event is input too — it resets the idle
+         * timer, and while idle it exits the screensaver and is
+         * swallowed (the screensaver wake, not an action). */
+        if (idle_active) { idle_exit(); idle_note_input(); script_evs[i].ms = 0xFFFFFFFFu; continue; }
+        idle_note_input();
         switch (script_evs[i].kind) {
         case 0: panel_press_button(script_evs[i].a); break;
         case 1: panel_release_button(script_evs[i].a); break;
@@ -4224,7 +4825,8 @@ static void script_apply(uint32_t ms)
         case 11: knob_select_prev(); break;   /* v13: script "l2" */
         case 12: knob_select_next(); break;   /* v13: script "r2" */
         case 14: vis_mode_cycle(); break;   /* v14: script "vmode" */
-        case 15: hook_select(script_evs[i].a); break;   /* v15: script "hook:NAME" */
+        case 15: hook_select(script_evs[i].a); hooks_rotate_auto = 0; break;   /* v15: script "hook:NAME" (a manual pick, not a rotation pick) */
+        case 16: if (script_evs[i].a == 2) hooks_rotate_toggle(); else hooks_rotate_set(script_evs[i].a); break;   /* v18: script "rotate:on/off/toggle" */
         }
         script_evs[i].ms = 0xFFFFFFFFu;   /* v14: fired — never re-fire on a later pass */
     }
@@ -4346,11 +4948,11 @@ int main(int argc, char **argv)
         }
         else if (!strcmp(argv[i], "--help")) {
             printf("usage: %s [--headless SECONDS] [--wav F] [--ppm F] [--audio DEV] [--fb DEV] [--log F] [--no-log] [--safe-video] [--no-audio] [--test-segfault] [--gain G] [--tempo full|tape|auto] [--master V]\n", argv[0]);
-            printf("v17 WARP native: no .rfm1 module file (the engine is compiled in).\n");
+            printf("v18 WARP native: no .rfm1 module file (the engine is compiled in).\n");
             fflush(stdout);
             return 0;
         } else if (argv[i][0] != '-') {
-            fprintf(stderr, "v17 WARP native: no module file — just run %s (a .rfm1 is not used anymore)\n", argv[0]);
+            fprintf(stderr, "v18 WARP native: no module file — just run %s (a .rfm1 is not used anymore)\n", argv[0]);
             return 2;
         }
         else { fprintf(stderr, "unknown option: %s\n", argv[i]); return 2; }
@@ -4415,9 +5017,12 @@ int main(int argc, char **argv)
         *(volatile unsigned char *)0xdead0000UL = 0;
         _exit(42);
     }
-    logmsg("WARP host v17 native starting, pid %d\n", (int)getpid());
-    fprintf(stderr, "WARP host v17 native starting, pid %d\n", (int)getpid());
+    logmsg("WARP host v18 native starting, pid %d\n", (int)getpid());
+    fprintf(stderr, "WARP host v18 native starting, pid %d\n", (int)getpid());
     fflush(stderr);
+    /* v18: keep the device awake while the port runs (consoleblank +
+     * autosleep off), restored on clean exit. */
+    sleep_inhibit();
     migrate_v9_flash();
     app_init();
     app_splash();
@@ -4429,7 +5034,7 @@ int main(int argc, char **argv)
     panel_master(master_arg >= 0 ? master_arg : 4096);
     logmsg("panel ready: master %d, world %d %s\n", panel_master_get(),
            ps_world_now(), ps_world_name(ps_world_now()));
-    logmsg("v17: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
+logmsg("v18: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
            tempo_opt == 0 ? "auto" : tempo_opt == 1 ? "full" : "tape",
            panel_master_get());
     /* v13: tempo pinned at 136 BPM (all BPMs 136, for performance).
@@ -4460,9 +5065,12 @@ int main(int argc, char **argv)
             pump_releases(now);
             if (now >= frame_due) { frame_due = now + 16; app_frame(); }
             else app_input_only();
+            plat_buttons_sync();   /* v18: apply the true button state now input() has sampled it */
             maybe_autoplay_default();
             vis_poll();   /* v14: a firmware page change closes VIS */
             hooks_poll();   /* v15: a firmware page change closes HOOKS (and stops the hook) */
+            hooks_rotate_poll();   /* v18: a new AUTO PLAY chapter picks a random hook */
+            idle_poll(now_ms);   /* v18: 60 s no input -> VIS screensaver */
             /* v13: tempo proof — log the BPM every 5 s of rendered time,
              * so a long run shows it never leaves 136 across world
              * changes and AUTO PLAY chapters. */
@@ -4513,6 +5121,7 @@ int main(int argc, char **argv)
                live_mode == LIVE_GRID ? "GRID" : "MACRO",
                live_grid_active() ? "active" : "not on ECHO page");
         app_panic();
+        sleep_restore();   /* v18: give the device its sleep back */
         if (g_logf) fclose(g_logf);
         free(abuf);
         return 0;
@@ -4529,6 +5138,7 @@ int main(int argc, char **argv)
          * slow audio phase looked exactly like a freeze and the
          * user power-cycled. */
         app_frame();
+        plat_buttons_sync();   /* v18: apply the true button state now input() has sampled it */
         fb_present();
         logmsg("video: early frame painted\n");
     }
@@ -4591,10 +5201,13 @@ int main(int argc, char **argv)
         t = mono_ns();
         if (now_ms - last_frame_ms >= 16) { last_frame_ms = now_ms; app_frame(); }
         else app_input_only();
+        plat_buttons_sync();   /* v18: apply the true button state now input() has sampled it */
         ph_frame_ns += mono_ns() - t;
         maybe_autoplay_default();
         vis_poll();   /* v14: a firmware page change closes VIS */
         hooks_poll();   /* v15: a firmware page change closes HOOKS (and stops the hook) */
+        hooks_rotate_poll();   /* v18: a new AUTO PLAY chapter picks a random hook */
+        idle_poll(now_ms);   /* v18: 60 s no input -> VIS screensaver */
         t = mono_ns();
         {
             uint32_t got = native_render(abuf);
@@ -4690,6 +5303,7 @@ int main(int argc, char **argv)
            tape_active ? "tape" : "full", measured_r, tape_ratio,
            audio_gain, gain_peak, (unsigned long long)gain_clips, cause);
     app_panic();
+    sleep_restore();   /* v18: give the device its sleep back */
     if (pcm_fd >= 0) close(pcm_fd);
     if (libpcm) { snd_pcm_close(libpcm); libpcm = NULL; }
     fb_close();

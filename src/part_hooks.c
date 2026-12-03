@@ -64,11 +64,30 @@
  * ^/v markers show where the window sits. The selected hook loops
  * while selected and stops cleanly — all voices released, no
  * hanging notes — when deselected or when the page is left. Script
- * action "hook:NAME" selects it for the qemu proof.
+ * action "hook:NAME" selects it for the qemu proof. A on the page
+ * toggles ROTATE (v18): when ROTATE is ON and AUTO PLAY is running,
+ * a new random hook is picked at every chapter change (see the
+ * rotation section below); the page shows the ROTATE state and
+ * whether the current hook was picked by rotation.
  *
  * COST — a few note events per 256-frame block, at most 8 voices
  * (the hooks peak at 3 simultaneous pitched notes), each a table
  * lookup per sample. The drift logs prove it (see README).
+ *
+ * v18 — ROTATION: when AUTO PLAY is running and the engine moves to
+ * a new chapter, the host picks a random hook from the 24 (never the
+ * same twice in a row; the order varies between runs) and switches
+ * to it; a ROTATE toggle on the HOOKS page (default ON, A toggles
+ * it) controls it, and a manual pick while ROTATE is on plays until
+ * the next chapter change. LUSH, DREAMY VOICE: the hook synth is
+ * revoiced — three slightly detuned oscillators per note (chorus-like
+ * warmth), a near-pure fundamental (the 2nd harmonic is very quiet
+ * and fades in), a slow 60 ms attack, a long 600 ms release so notes
+ * blur into each other, a subtle 5 Hz vibrato, and a 4-stage all-pass
+ * phaser on the hook bus only (slow 0.15 Hz LFO) — no reverb, and no
+ * effect on the engine. The mix level is lower too: the hooks sit
+ * under the backing (measured: the loudest hook's peak ~9 dB below
+ * the engine's peak, where v17 sat ~2 dB below it).
  */
 #include "hooks/flim_core.h"
 #include "hooks/heliosphan_core.h"
@@ -175,10 +194,21 @@ static int hook_pitched_count(int h)
 #define HOOK_LOOP_TICKS 15360u      /* 8 bars * 4 quarters * 480 */
 #define HOOK_BAR_TICKS 1920u        /* one bar of the hook */
 #define HOOK_TICKS_PER_FRAME (480.0f * 136.0f / (44100.0f * 60.0f))
-#define HOOK_VOICE_LEVEL 0.18f      /* per-voice peak (velocity 80) */
+#define HOOK_VOICE_LEVEL 0.07f     /* per-voice peak (velocity 80) — v18: lowered from 0.18 (v17) so the hooks sit under the backing; measured on the native build, 30 s: the loudest hook (FLIM) peaks 0.519 at 0.18, i.e. -2 dB vs the engine's 0.654 peak — the hooks dominated. At 0.07 with the revoiced 3-oscillator voice the FLIM peak is ~0.23, ~-9 dB below the engine's peak, and THUNDERSTRUCK ~-12 dB (see the v18 proof). */
 #define HOOK_MAXVOICE 8
 
-/* --- the synth: sine + second harmonic, attack/sustain/release. --- */
+/* --- the synth (v18, revoiced: lush, dreamy). One voice is THREE
+ * slightly detuned oscillators (a chorus-like warmth) — a centre
+ * sine at full level plus two layers a few cents apart at 0.35 each
+ * — with a near-pure fundamental: the 2nd harmonic is very quiet
+ * (0.08) and fades in with the envelope instead of sounding at
+ * full level from the onset, so the attack stays flute-pure. A
+ * slow 60 ms attack (notes bloom, no stab), a long 600 ms release
+ * (notes blur into each other), and a subtle 5 Hz vibrato (±5 cents)
+ * shared across the voice. The summed voices then run through a
+ * 4-stage all-pass phaser on the HOOK BUS ONLY (below) — the engine
+ * never sees it. No reverb: the dreaminess comes from the detune +
+ * phaser + long release. --- */
 #define HOOK_SIN_N 1024
 static float hook_sin[HOOK_SIN_N];
 static int hook_sin_ready;
@@ -203,15 +233,21 @@ typedef struct {
     int state;          /* FREE / ON / REL */
     int note;           /* MIDI note */
     uint32_t off_tick;  /* hook tick the gate ends (loop-relative) */
-    float phase, step;  /* oscillator */
+    float phase, step;  /* centre oscillator */
+    float ph2, step2;   /* detuned layer +7 cents */
+    float ph3, step3;   /* detuned layer -7 cents */
+    float vib_phase;    /* shared 5 Hz vibrato phase (0..1) */
     float env;          /* current envelope 0..1 */
     float peak;         /* velocity-scaled peak level */
     float pan;          /* -1..1 */
 } hook_voice_t;
 static hook_voice_t hook_voices[HOOK_MAXVOICE];
-#define HOOK_ATK_SAMPS 353u    /* 8 ms attack */
-#define HOOK_REL_SAMPS 5292u   /* 120 ms release */
-#define HOOK_SUSTAIN 0.65f
+#define HOOK_ATK_SAMPS 2646u   /* 60 ms attack — notes bloom, no stab */
+#define HOOK_REL_SAMPS 26460u  /* 600 ms release — notes blur into each other */
+#define HOOK_HARM2 0.08f       /* 2nd harmonic level (was 0.40) — flute-pure */
+#define HOOK_DETUNE 0.35f      /* detuned layers, each 0.35 of the centre */
+#define HOOK_VIB_RATE 5.0f     /* vibrato, Hz */
+#define HOOK_VIB_DEPTH 0.003f  /* vibrato depth, fraction of the step (~5 cents) */
 static int hook_voices_active(void)
 {
     int n = 0;
@@ -245,7 +281,15 @@ static void hook_voice_start(int note, int vel, uint32_t off_tick)
     v->note = note;
     v->off_tick = off_tick;
     v->phase = 0.0f;
+    v->ph2 = 0.0f;
+    v->ph3 = 0.0f;
+    v->vib_phase = 0.0f;
     v->step = 440.0f * powf(2.0f, ((float)note - 69.0f) / 12.0f) / 44100.0f;
+    /* v18: the detuned layers sit ±7 cents from the centre — a ratio
+     * of 2^(7/1200) ≈ 1.00405 — close enough to chorus, far enough
+     * to beat slowly against it. */
+    v->step2 = v->step * 1.00405f;
+    v->step3 = v->step / 1.00405f;
     v->env = 0.0f;
     v->peak = HOOK_VOICE_LEVEL * (float)(vel < 1 ? 1 : vel > 127 ? 127 : vel) / 80.0f;
     v->pan = (float)(((note * 7) % 5) - 2) * 0.12f;
@@ -260,6 +304,54 @@ static void hook_all_release(void)
 {
     for (int i = 0; i < HOOK_MAXVOICE; i++)
         if (hook_voices[i].state == HOOK_V_ON) hook_voices[i].state = HOOK_V_REL;
+}
+
+/* --- the phaser (v18): a 4-stage all-pass chain on the HOOK BUS
+ * ONLY, swept by a slow 0.15 Hz LFO. Each stage is a first-order
+ * all-pass y[n] = -a*x[n] + x[n-1] + a*y[n-1] (magnitude 1 for
+ * |a| < 1); the LFO moves a between 0.25 and 0.75, so the notches
+ * drift slowly through the spectrum. Feedback 0.25 deepens the
+ * notches without ringing; wet/dry 50/50 keeps the voice present
+ * while the swirl moves around it. A few multiplies per sample per
+ * channel — the drift logs prove it stays cheap. The state is
+ * cleared by hook_phaser_reset(), called from hook_select() whenever
+ * the hook changes or stops, so no phaser tail leaks into the next
+ * hook or into generative-only playback. The ENGINE never passes
+ * through it: hook_mix only ever feeds it the summed hook voices,
+ * and the engine-only render is bit-identical to v17 (v18 proof). --- */
+#define HOOK_PH_STAGES 4
+#define HOOK_PH_LFO_HZ 0.15f
+#define HOOK_PH_FB 0.25f
+static float hook_ph_x[HOOK_PH_STAGES][2];   /* per-stage input delay, L/R */
+static float hook_ph_y[HOOK_PH_STAGES][2];   /* per-stage output delay, L/R */
+static float hook_ph_last[2];                /* previous wet output (feedback) */
+static float hook_ph_lfo;                    /* LFO phase 0..1 */
+static void hook_phaser_reset(void)
+{
+    for (int s = 0; s < HOOK_PH_STAGES; s++) {
+        hook_ph_x[s][0] = hook_ph_x[s][1] = 0.0f;
+        hook_ph_y[s][0] = hook_ph_y[s][1] = 0.0f;
+    }
+    hook_ph_last[0] = hook_ph_last[1] = 0.0f;
+    hook_ph_lfo = 0.0f;
+}
+static void hook_phaser_process(float in_l, float in_r, float *out_l, float *out_r)
+{
+    float a = 0.5f + 0.25f * hook_sine(hook_ph_lfo);   /* 0.25..0.75 */
+    hook_ph_lfo += HOOK_PH_LFO_HZ / 44100.0f;
+    if (hook_ph_lfo >= 1.0f) hook_ph_lfo -= 1.0f;
+    float xl = in_l + HOOK_PH_FB * hook_ph_last[0];
+    float xr = in_r + HOOK_PH_FB * hook_ph_last[1];
+    for (int s = 0; s < HOOK_PH_STAGES; s++) {
+        float yl = -a * xl + hook_ph_x[s][0] + a * hook_ph_y[s][0];
+        float yr = -a * xr + hook_ph_x[s][1] + a * hook_ph_y[s][1];
+        hook_ph_x[s][0] = xl; hook_ph_x[s][1] = xr;
+        hook_ph_y[s][0] = yl; hook_ph_y[s][1] = yr;
+        xl = yl; xr = yr;
+    }
+    hook_ph_last[0] = xl; hook_ph_last[1] = xr;
+    *out_l = in_l * 0.5f + xl * 0.5f;
+    *out_r = in_r * 0.5f + xr * 0.5f;
 }
 
 /* --- the scheduler: position in hook-ticks, driven by rendered frames. --- */
@@ -295,11 +387,99 @@ static void hook_select(int sel)
     hook_sel = sel;
     hooks_scroll_to_sel();
     hook_all_release();   /* the old hook's notes end cleanly, never hang */
+    hook_phaser_reset();  /* v18: no phaser tail into the next hook */
     hook_reset_pos();
     if (sel == HOOK_OFF)
         logmsg("hook: OFF (all notes off)\n");
     else
         logmsg("hook: selected %s (looping, full speed, 8 bars = 8 engine bars)\n", hook_name(sel));
+}
+/* --- rotation (v18): when AUTO PLAY is running and the engine moves
+ * to a new chapter, the host picks a random hook from the 24 and
+ * switches to it. The pool is the 24 hooks (OFF is never picked —
+ * every chapter gets a hook); the same hook is never picked twice
+ * in a row; the order varies between runs (the RNG is seeded from
+ * wall time + pid + the chapter count — the AUTO PLAY seed is not
+ * exposed to the host, and time+pid already varies every run). A
+ * ROTATE toggle on the HOOKS page (default ON, A toggles it)
+ * controls it: when ROTATE is OFF, manual selection works exactly
+ * as in v17; when AUTO PLAY is off, rotation does nothing. A manual
+ * pick while ROTATE is on plays until the next chapter change (it
+ * does not turn ROTATE off). Rotation only acts while the HOOKS page
+ * is open — the hook only sounds on the HOOKS page, and a pick made
+ * while the user is on another page would start a hook behind their
+ * back. The chapter is the engine's AUTO PLAY chapter (au.cur, via
+ * r36s_expect "chapter"); hooks_rotate_poll() is called next to
+ * hooks_poll() in both main loops, and hook_select() switches the
+ * hook cleanly (old voices released, phaser reset) at the boundary. */
+static int hooks_rotate = 1;            /* ROTATE toggle, default ON */
+static int hooks_rotate_auto = 0;       /* the current hook was picked by rotation */
+static int hooks_last_chapter = -1;     /* au.cur at the last poll (-1 = unset) */
+static uint32_t hooks_rng;              /* xorshift32 state (0 = unseeded) */
+static void hooks_rng_seed(int chap)
+{
+    if (hooks_rng) return;
+    hooks_rng = (uint32_t)(time(NULL) ^ (uint32_t)(getpid() << 16) ^ (uint32_t)(chap * 2654435761u) ^ 0x9E3779B9u);
+    if (!hooks_rng) hooks_rng = 0x1234567u;
+}
+static uint32_t hooks_rng_next(void)
+{
+    uint32_t x = hooks_rng;
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    hooks_rng = x;
+    return x;
+}
+static int hooks_rotate_pick(void)   /* a random hook 1..HOOK_N-1, never the current one */
+{
+    if (HOOK_N <= 2) return hook_sel;   /* degenerate: nothing to pick */
+    int pick;
+    do {
+        pick = 1 + (int)(hooks_rng_next() % (uint32_t)(HOOK_N - 1));
+    } while (pick == hook_sel);
+    return pick;
+}
+static void hooks_rotate_poll(void)
+{
+    if (!hooks_rotate) return;
+    if (!hooks_active) { hooks_last_chapter = -1; return; }   /* page closed: re-arm */
+    int au_on = 0, chap = -1;
+    r36s_expect("autoplay", &au_on);
+    if (!au_on) { hooks_last_chapter = -1; return; }
+    r36s_expect("chapter", &chap);
+    if (chap < 0) return;
+    hooks_rng_seed(chap);
+    if (hooks_last_chapter < 0) {
+        /* first sight of a chapter (page just opened, or AUTO PLAY
+         * just came on): remember it, and if nothing is selected
+         * yet, pick a hook for this chapter so the first chapter
+         * has one too. A manual pick already playing is left alone. */
+        hooks_last_chapter = chap;
+        if (hook_sel == HOOK_OFF) {
+            int pick = hooks_rotate_pick();
+            hooks_rotate_auto = 1;
+            hook_select(pick);
+            logmsg("hook: ROTATE picked %s for chapter %d\n", hook_name(pick), chap);
+        }
+        return;
+    }
+    if (chap != hooks_last_chapter) {
+        hooks_last_chapter = chap;
+        int pick = hooks_rotate_pick();
+        hooks_rotate_auto = 1;
+        hook_select(pick);
+        logmsg("hook: ROTATE picked %s for chapter %d\n", hook_name(pick), chap);
+    }
+}
+static void hooks_rotate_set(int on)
+{
+    hooks_rotate = on ? 1 : 0;
+    if (!hooks_rotate) hooks_rotate_auto = 0;
+    logmsg("hook: ROTATE %s\n", hooks_rotate ? "ON" : "OFF");
+    live_dirty = 1;
+}
+static void hooks_rotate_toggle(void)
+{
+    hooks_rotate_set(!hooks_rotate);
 }
 /* one block of hook audio, mixed into pcm (interleaved stereo s16).
  * Called after native_render, before gain_apply, in both main loops
@@ -367,28 +547,47 @@ static void hook_mix(int16_t *pcm, uint32_t frames)
             hook_voice_t *v = &hook_voices[i];
             if (v->state == HOOK_V_FREE) continue;
             if (v->state == HOOK_V_ON) {
-                /* attack 8 ms, then decay to the sustain level. */
+                /* v18: attack 60 ms to full, then hold at 1.0 — no
+                 * decay to a sustain level (v17's 0.65 sustain is
+                 * gone): the note blooms and stays, then releases
+                 * long. */
                 if (v->env < 1.0f) {
                     v->env += 1.0f / (float)HOOK_ATK_SAMPS;
                     if (v->env > 1.0f) v->env = 1.0f;
-                } else if (v->env > HOOK_SUSTAIN) {
-                    v->env -= (1.0f - HOOK_SUSTAIN) / (0.30f * 44100.0f);
-                    if (v->env < HOOK_SUSTAIN) v->env = HOOK_SUSTAIN;
                 }
-            } else {   /* releasing: 120 ms to silence, then free. */
+            } else {   /* releasing: 600 ms to silence, then free. */
                 v->env -= 1.0f / (float)HOOK_REL_SAMPS;
                 if (v->env <= 0.0f) { v->env = 0.0f; v->state = HOOK_V_FREE; continue; }
             }
+            /* v18: three detuned oscillators (centre + ±7 cents)
+             * with a subtle 5 Hz vibrato shared across them, and a
+             * 2nd harmonic at 0.08 that fades in with the envelope
+             * — so the attack is flute-pure and the harmonic only
+             * colours the body. */
+            float vib = 1.0f + HOOK_VIB_DEPTH * hook_sine(v->vib_phase);
+            v->vib_phase += HOOK_VIB_RATE / 44100.0f;
+            if (v->vib_phase >= 1.0f) v->vib_phase -= 1.0f;
             float s1 = hook_sine(v->phase);
-            float s2 = hook_sine(v->phase * 2.0f);
-            v->phase += v->step;
+            float s2 = hook_sine(v->ph2);
+            float s3 = hook_sine(v->ph3);
+            float h2 = hook_sine(v->phase * 2.0f);
+            v->phase += v->step * vib;
+            v->ph2 += v->step2 * vib;
+            v->ph3 += v->step3 * vib;
             if (v->phase >= 1.0f) v->phase -= 1.0f;
-            float sig = (s1 + 0.4f * s2) * v->env * v->peak;
+            if (v->ph2 >= 1.0f) v->ph2 -= 1.0f;
+            if (v->ph3 >= 1.0f) v->ph3 -= 1.0f;
+            float sig = (s1 + HOOK_DETUNE * (s2 + s3) + HOOK_HARM2 * v->env * h2) * v->env * v->peak;
             l += sig * (1.0f - (v->pan > 0.0f ? v->pan : 0.0f));
             r += sig * (1.0f - (v->pan < 0.0f ? -v->pan : 0.0f));
         }
-        int32_t sl = (int32_t)pcm[2 * s] + (int32_t)(l * 32767.0f);
-        int32_t sr = (int32_t)pcm[2 * s + 1] + (int32_t)(r * 32767.0f);
+        /* v18: the hook bus (summed voices) runs through the phaser
+         * before it is mixed with the engine — the engine never
+         * sees it. */
+        float pl, pr;
+        hook_phaser_process(l, r, &pl, &pr);
+        int32_t sl = (int32_t)pcm[2 * s] + (int32_t)(pl * 32767.0f);
+        int32_t sr = (int32_t)pcm[2 * s + 1] + (int32_t)(pr * 32767.0f);
         if (sl > 32767) sl = 32767; else if (sl < -32768) sl = -32768;
         if (sr > 32767) sr = 32767; else if (sr < -32768) sr = -32768;
         pcm[2 * s] = (int16_t)sl;
@@ -471,6 +670,7 @@ static int hooks_cycle_enc(int d)
 {
     if (!hooks_active) return 0;
     hook_select((hook_sel + d + HOOK_N) % HOOK_N);
+    hooks_rotate_auto = 0;   /* v18: a manual pick is not a rotation pick */
     live_dirty = 1;
     return 1;
 }
@@ -538,6 +738,15 @@ static void render_hooks(void)
                      hook_name(hook_sel), hook_artist(hook_sel), hook_loop + 1, hook_bar);
         ftext(8, 336, 2, C_TEXT, st);
     }
+    /* v18: ROTATE state — the toggle (A) and whether the current hook
+     * was picked by rotation, so the user can always see what is
+     * playing and why. */
+    {
+        char rb[64];
+        snprintf(rb, sizeof rb, "ROTATE %s%s", hooks_rotate ? "ON" : "OFF",
+                 (hooks_rotate && hooks_rotate_auto) ? " — this hook picked by rotation" : "");
+        ftext(8, 352, 2, hooks_rotate ? C_LATCH : C_DIMT, rb);
+    }
     /* info block: BPM, AUTO PLAY, selected knob (red, as v13). */
     {
         char buf[32];
@@ -545,6 +754,14 @@ static void render_hooks(void)
         r36s_expect("autoplay", &au_on);
         snprintf(buf, sizeof buf, "%d BPM", ps_bpm());
         ftext(8, 372, 2, C_TEXT, buf);
+        /* v18: battery, right of the BPM (nothing when there is no
+         * battery node — qemu, or a powered device). */
+        {
+            char bb[20];
+            battery_text(bb, sizeof bb);
+            if (bb[0])
+                ftext(8 + ftext_w(buf, 2) + 16, 372, 2, C_TEXT, bb);
+        }
         ftext(8, 392, 2, au_on ? C_LATCH : 0xF800u, au_on ? "AUTO PLAY ON" : "AUTO PLAY OFF");
         {
             const char *kname = r36s_knob_name(knob_sel);
@@ -554,6 +771,6 @@ static void render_hooks(void)
             if (kname && kname[0])
                 ftext(8 + ftext_w(kb, 2), 412, 2, 0xF800u, kname);
         }
-        ftext(8, 448, 1, C_DIMT, "D-PAD U/D SELECT HOOK   D-PAD L/R PAGE   R3 ECHO");
+        ftext(8, 448, 1, C_DIMT, "D-PAD U/D SELECT HOOK   A ROTATE   D-PAD L/R PAGE   R3 ECHO");
     }
 }
