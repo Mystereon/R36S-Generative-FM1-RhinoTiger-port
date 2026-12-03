@@ -1,0 +1,12 @@
+build/
+*.o
+*.a
+rhinotiger-host
+generated/
+out.wav
+out.ppm
+*.log
+*.zip
+rhinotiger.flash
+*.swp
+.DS_Store

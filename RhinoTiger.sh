@@ -1,5 +1,9 @@
 #!/bin/bash
-# RhinoTiger for the R36S (KNULLI) — launcher, v14 (NATIVE, visualisation page).
+# WARP for the R36S (KNULLI) — launcher, v15 (NATIVE, visualisation page,
+# WARP splash, real-music hooks). The port was RhinoTiger; the loader
+# now says WARP and the splash is the WARP globe, but the folder and
+# .sh keep the RhinoTiger names (the settings file path and the
+# install steps depend on them).
 # v12: the engine is compiled straight to ARM code now — no WASM
 # interpreter, no .rfm1 module. The host runs the firmware's own C
 # sources (app/app.c + app/dsp/psy.c) directly, so it should run at
@@ -175,12 +179,12 @@ else
   ( sleep 5; kill "$SCAN_PID" 2>/dev/null ) 2>/dev/null &
 fi
 {
-  echo "--- RhinoTiger launch: $(date 2>/dev/null || echo unknown) ---"
+  echo "--- WARP launch: $(date 2>/dev/null || echo unknown) ---"
   echo "pwd: $(pwd)"
   echo "launcher: $0  (HERE=$HERE)"
   ls -l
   echo "host executable? $(test -x ./rhinotiger-host && echo YES || echo NO)"
-  echo "native build (v14: no .rfm1 module — the engine is compiled in)"
+  echo "native build (v15 WARP: no .rfm1 module — the engine is compiled in)"
   echo "snd devices:"; ls /dev/snd 2>/dev/null || echo "(no /dev/snd)"
   echo "audio holder scan: backgrounded to holder-scan.log — host starts now (the host log has the primary holder scan)"
   # v8: what audio stack is on this device? PipeWire with
@@ -295,7 +299,7 @@ echo "host args:${HOST_ARGS:- (none)}" >> launch.log 2>&1
 HOST_RC=$?
 sync_loop_stop
 studio_off
-echo "RhinoTiger exited (code $HOST_RC) at $(date 2>/dev/null || echo unknown). See launch.log and rhinotiger-host.log in this folder." >> launch.log 2>&1
+echo "WARP exited (code $HOST_RC) at $(date 2>/dev/null || echo unknown). See launch.log and rhinotiger-host.log in this folder." >> launch.log 2>&1
 # v8: fold the background holder scan into launch.log if it produced
 # anything, so one file tells the story. holder-scan.log itself stays
 # on the card either way.

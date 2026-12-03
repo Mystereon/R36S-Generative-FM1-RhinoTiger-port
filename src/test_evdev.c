@@ -1,0 +1,1131 @@
+/* test_evdev.c — v10 regression tests. Compiles host.c into the test
+ * (host main renamed away) so the tests exercise the real
+ * ev_classify(), ev_bit(), alsa_build_hw_params(),
+ * alsa_is_playback_node(), alsa_scan_nodes_dir(), alsa_retry_busy(),
+ * gain_apply(), tape_feed() and tempo_update() — plus the v10-only
+ * pieces: the virtual headless clock, the live-layer latch/momentary
+ * logic and the script quirk fix, the FMB1 migration, and the v10
+ * defaults (gain 1.0, master 0..4096). Native build only; no hardware
+ * needed. The app itself is NOT linked — the app functions host.c
+ * calls are stubbed below (the real app is proven by the headless
+ * runs instead):
+ *   ./build.sh test
+ */
+#define main host_main_unused
+#include "host.c"
+#undef main
+
+#include <stdio.h>
+
+/* --- v10 stubs for the app (unity_r36s.c in the real build) --- */
+uint16_t r36s_lcd[240 * 240];
+uint32_t r36s_lcd_writes;
+static int stub_echo = 0;
+int r36s_page_is_echo(void) { return stub_echo; }
+void lcd_fill(int x, int y, int w, int h, uint16_t c) { (void)x; (void)y; (void)w; (void)h; (void)c; }
+void lcd_blit(int x, int y, int w, int h, const uint16_t *px) { (void)x; (void)y; (void)w; (void)h; (void)px; }
+void lcd_sync(void) {}
+void app_init(void) {}
+void app_splash(void) {}
+void app_ui_init(void) {}
+void app_frame(void) {}
+void app_input_only(void) {}
+void app_panic(void) {}
+void app_render(int32_t *lr, uint32_t n, uint32_t master_q12)
+{
+    (void)master_q12;
+    for (uint32_t i = 0; i < n * 2; i++) lr[i] = 0;
+}
+int ps_playing(void) { return 1; }
+int ps_world_now(void) { return 2; }
+const char *ps_world_name(int w) { (void)w; return "COLD SIGNAL"; }
+const char *ps_fx_name(int id)
+{
+    static const char *const names[16] = { "1/4", "1/4T", "1/8", "1/8T",
+        "LOW", "HIGH", "FLANGE", "BAND", "WASH", "DUB", "FREEZE", "REVERSE",
+        "TAPE", "RISER", "STAIRS", "GATE" };
+    return names[id & 15];
+}
+/* v13 stubs for the host's new unity accessors + the r36s_expect/ps_bpm
+ * calls part_main.c makes (the real app is proven by the headless runs
+ * instead). r36s_expect's stub always says 0 (logo still up) — the
+ * tests never need the real boot_hold/autoplay state. The knob names are the MAIN page's macros, as the firmware
+ * would return for them. */
+int ps_bpm(void) { return 136; }
+int ps_world_bpm(int w) { (void)w; return 136; }
+static int stub_expect_held;   /* v15: the splash test sets the logo state */
+int r36s_expect(const char *what, int *got)
+{
+    if (!strcmp(what, "held")) {
+        if (got) *got = stub_expect_held;
+        return 0;
+    }
+    if (got) *got = 0;
+    return 0;
+}
+void r36s_autoplay_start(void) {}
+int r36s_autoplay_on(void) { return 0; }
+static const char *stub_knob_names[4] = { "ENERGY", "DETAIL", "DARK", "DRIFT" };
+const char *r36s_knob_name(int k) { return (k >= 0 && k < 4) ? stub_knob_names[k] : ""; }
+int r36s_au_nch(void) { return 0; }
+int r36s_au_chapter_bpm(int i) { (void)i; return -1; }
+/* v14 stubs for the VIS accessors. stub_page is the firmware page the
+ * host sees (default GLOBAL = 16, the last page); stub_tick is the
+ * engine tick (24 per beat). Part colours return distinct values per
+ * part so the render test can tell the bars apart; the world-name
+ * colours differ per character index. */
+static int stub_page = 16;
+static uint32_t stub_tick;
+int r36s_page_now(void) { return stub_page; }
+int r36s_page_count(void) { return 17; }
+const char *r36s_page_name(void) { return stub_page == 16 ? "GLOBAL" : stub_page == 0 ? "MAIN" : "OTHER"; }
+uint32_t r36s_beat_tick(void) { return stub_tick; }
+uint16_t r36s_vis_part_col(int part, int v) { (void)v; return (uint16_t)(0x1000 + (part & 7) * 0x100); }
+uint16_t r36s_vis_hue(int32_t h, int32_t sat, int32_t v) { (void)h; (void)sat; (void)v; return 0xFFFF; }
+uint16_t r36s_vis_world_col(int i) { return (uint16_t)(0x2000 + (i & 15) * 0x100); }
+
+/* small CRC-32 (IEEE) for building synthetic FMB1 files */
+static uint32_t test_crc32(const uint8_t *p, size_t n)
+{
+    static uint32_t tab[256];
+    static int made = 0;
+    if (!made) {
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; k++) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            tab[i] = c;
+        }
+        made = 1;
+    }
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; i++) c = tab[(c ^ p[i]) & 0xFF] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFu;
+}
+
+static int failures;
+#define CHECK(cond, ...) do { \
+    if (cond) { printf("ok: "); printf(__VA_ARGS__); printf("\n"); } \
+    else { failures++; printf("FAIL: "); printf(__VA_ARGS__); printf("\n"); } \
+} while (0)
+
+static void set_bit(unsigned long *bits, int code)
+{
+    bits[code / 64] |= 1UL << (code % 64);
+}
+
+/* v7: mocks for alsa_retry_busy(). */
+static int mock_calls, mock_busy_left;
+static int mock_busy_then_ok(void *ctx)
+{
+    (void)ctx;
+    mock_calls++;
+    if (mock_busy_left > 0) { mock_busy_left--; return -EBUSY; }
+    return 0;
+}
+static int mock_always_busy(void *ctx)
+{
+    (void)ctx;
+    mock_calls++;
+    return -EBUSY;
+}
+static int mock_fail_fast(void *ctx)
+{
+    (void)ctx;
+    mock_calls++;
+    return -EIO;
+}
+
+int main(void)
+{
+    /* v10 default: gain 1.0x (MASTER is full now — v9's 2.0x boost is
+     * gone). Check before the gain tests below mutate audio_gain. */
+    CHECK(audio_gain == 1.0, "v10 default gain is 1.0x (was 2.0x in v9)");
+    /* --- the v5 bug, exactly: BTN_SOUTH (0x130) and BTN_DPAD_UP (0x220)
+     * in a 12-long array must classify as a gamepad. In v5 the array
+     * was 4 longs, so both reads were out of bounds (indices 4 and 8)
+     * and returned 0 from unpopulated stack. --- */
+    unsigned long kb[EV_KEY_LONGS] = {0};
+    unsigned long ab[EV_ABS_LONGS] = {0};
+    int gamepad, keyboard, anykey, hasabs;
+    set_bit(kb, BTN_SOUTH);
+    set_bit(kb, BTN_DPAD_UP);
+    ev_classify(kb, ab, &gamepad, &keyboard, &anykey, &hasabs);
+    CHECK(gamepad == 1, "BTN_SOUTH+BTN_DPAD_UP -> gamepad (v5 bug)");
+    CHECK(keyboard == 0, "BTN_SOUTH+BTN_DPAD_UP -> not keyboard");
+    CHECK(anykey == 1, "BTN_SOUTH+BTN_DPAD_UP -> anykey");
+    CHECK(0x130 / 64 >= 4, "BTN_SOUTH index %d is out of range for v5's 4-long array", 0x130 / 64);
+    CHECK(0x220 / 64 >= 4, "BTN_DPAD_UP index %d is out of range for v5's 4-long array", 0x220 / 64);
+    CHECK(EV_KEY_LONGS == 12, "EV_KEY_LONGS is 12 (KEY_MAX 0x2ff)");
+
+    /* every other gamepad button also classifies */
+    memset(kb, 0, sizeof kb);
+    set_bit(kb, BTN_START);
+    ev_classify(kb, ab, &gamepad, &keyboard, &anykey, &hasabs);
+    CHECK(gamepad == 1, "BTN_START -> gamepad");
+    memset(kb, 0, sizeof kb);
+    set_bit(kb, BTN_THUMBL);
+    ev_classify(kb, ab, &gamepad, &keyboard, &anykey, &hasabs);
+    CHECK(gamepad == 1, "BTN_THUMBL (L3) -> gamepad");
+
+    /* keyboard: KEY_A only */
+    memset(kb, 0, sizeof kb);
+    set_bit(kb, KEY_A);
+    ev_classify(kb, ab, &gamepad, &keyboard, &anykey, &hasabs);
+    CHECK(keyboard == 1 && gamepad == 0, "KEY_A -> keyboard only");
+
+    /* axes-only device (sticks, no buttons) is accepted via hasabs */
+    memset(kb, 0, sizeof kb);
+    memset(ab, 0, sizeof ab);
+    set_bit(ab, ABS_X);
+    ev_classify(kb, ab, &gamepad, &keyboard, &anykey, &hasabs);
+    CHECK(hasabs == 1 && anykey == 0, "ABS_X only -> hasabs, not anykey");
+
+    /* empty device is rejected by the caller (anykey==0 && hasabs==0) */
+    memset(kb, 0, sizeof kb);
+    memset(ab, 0, sizeof ab);
+    ev_classify(kb, ab, &gamepad, &keyboard, &anykey, &hasabs);
+    CHECK(anykey == 0 && hasabs == 0 && gamepad == 0 && keyboard == 0,
+          "empty bits -> nothing set");
+
+    /* top bit: KEY_MAX (0x2ff) fits inside the 12-long array */
+    memset(kb, 0, sizeof kb);
+    set_bit(kb, KEY_MAX);
+    ev_classify(kb, ab, &gamepad, &keyboard, &anykey, &hasabs);
+    CHECK(anykey == 1, "KEY_MAX bit fits (no overflow past 12 longs)");
+
+    /* power key: any EV_KEY bit counts for acceptance (rk8xx_pwrkey) */
+    memset(kb, 0, sizeof kb);
+    set_bit(kb, KEY_POWER);
+    ev_classify(kb, ab, &gamepad, &keyboard, &anykey, &hasabs);
+    CHECK(anykey == 1 && gamepad == 0, "KEY_POWER -> anykey, not gamepad");
+
+    /* --- ALSA hw_params construction --- */
+    struct snd_pcm_hw_params hp;
+    alsa_build_hw_params(&hp);
+    CHECK(hp.masks[SNDRV_PCM_HW_PARAM_ACCESS].bits[0] == (1u << SNDRV_PCM_ACCESS_RW_INTERLEAVED),
+          "access mask = RW_INTERLEAVED (%d)", SNDRV_PCM_ACCESS_RW_INTERLEAVED);
+    CHECK(hp.masks[SNDRV_PCM_HW_PARAM_FORMAT].bits[0] == (1u << SNDRV_PCM_FORMAT_S16_LE),
+          "format mask = S16_LE (%d)", SNDRV_PCM_FORMAT_S16_LE);
+    CHECK(hp.masks[SNDRV_PCM_HW_PARAM_SUBFORMAT].bits[0] == (1u << SNDRV_PCM_SUBFORMAT_STD),
+          "subformat mask = STD");
+    CHECK(hp.intervals[SNDRV_PCM_HW_PARAM_CHANNELS - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL].min == 2 &&
+          hp.intervals[SNDRV_PCM_HW_PARAM_CHANNELS - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL].max == 2,
+          "channels = 2");
+    CHECK(hp.intervals[SNDRV_PCM_HW_PARAM_RATE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL].min == 44100 &&
+          hp.intervals[SNDRV_PCM_HW_PARAM_RATE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL].max == 44100,
+          "rate = 44100");
+    CHECK(hp.intervals[SNDRV_PCM_HW_PARAM_PERIOD_SIZE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL].min == 1024,
+          "period = 1024");
+    CHECK(hp.intervals[SNDRV_PCM_HW_PARAM_BUFFER_SIZE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL].min == 8192,
+          "buffer = 8192");
+    CHECK(hp.rmask == ~0u, "rmask = all params");
+
+    /* interval helpers */
+    struct snd_interval iv = { .min = 512, .max = 2048, .integer = 1 };
+    CHECK(pcm_iv_pick(&iv, 1024) == 1024, "pick inside range");
+    CHECK(pcm_iv_pick(&iv, 100) == 512, "pick clamps to min");
+    CHECK(pcm_iv_pick(&iv, 9999) == 2048, "pick clamps to max");
+    CHECK(pcm_iv_contains(&iv, 1024) && !pcm_iv_contains(&iv, 100),
+          "contains() works");
+
+    /* UAPI struct sizes (the _Static_asserts in host.c already check
+     * these at compile time; repeat here so the test output shows them) */
+    CHECK(sizeof(struct snd_pcm_hw_params) == 608, "hw_params is 608 bytes");
+    CHECK(sizeof(struct snd_pcm_sw_params) == 136, "sw_params is 136 bytes");
+
+    /* --- v7: playback-node matcher (the double-probe bug) ---
+     * sscanf("pcmC0D0c", "pcmC%uD%up") returns 2 — both %u convert
+     * before the trailing literal 'p' fails — so v6 collected the
+     * CAPTURE node as a playback candidate and probed pcmC0D0p twice.
+     * The matcher must require the trailing 'p' and full consumption. */
+    CHECK(alsa_is_playback_node("pcmC0D0p") == 1, "pcmC0D0p is a playback node");
+    CHECK(alsa_is_playback_node("pcmC0D0c") == 0, "pcmC0D0c is NOT a playback node (v6 bug)");
+    CHECK(alsa_is_playback_node("pcmC10D2p") == 1, "pcmC10D2p is a playback node");
+    CHECK(alsa_is_playback_node("pcmC1D0c") == 0, "pcmC1D0c is NOT a playback node");
+    CHECK(alsa_is_playback_node("controlC0") == 0, "controlC0 is not a node");
+    CHECK(alsa_is_playback_node("pcmC0D0") == 0, "pcmC0D0 (no suffix) is not a node");
+    CHECK(alsa_is_playback_node("pcmC0D0pp") == 0, "pcmC0D0pp is not a node");
+    CHECK(alsa_is_playback_node("timer") == 0, "timer is not a node");
+    CHECK(alsa_is_playback_node("") == 0, "empty name is not a node");
+
+    /* --- v7: scan a fake /dev/snd (the R36S's exact listing) --- */
+    {
+        char dir[] = "/tmp/v7fakesndXXXXXX";
+        CHECK(mkdtemp(dir) != NULL, "mkdtemp for fake /dev/snd");
+        const char *entries[] = { "by-path", "pcmC0D0c", "pcmC0D0p", "controlC0", "seq", "timer" };
+        for (size_t k = 0; k < sizeof entries / sizeof *entries; k++) {
+            char p[128];
+            snprintf(p, sizeof p, "%s/%s", dir, entries[k]);
+            if (!strcmp(entries[k], "by-path")) mkdir(p, 0755);
+            else { int fd = open(p, O_CREAT | O_WRONLY, 0644); if (fd >= 0) close(fd); }
+        }
+        char nodes[8][64];
+        int n = alsa_scan_nodes_dir(dir, nodes, 8);
+        CHECK(n == 1, "fake R36S /dev/snd yields exactly 1 candidate (was 2 in v6)");
+        if (n == 1) {
+            char want[128];
+            snprintf(want, sizeof want, "%s/pcmC0D0p", dir);
+            CHECK(strcmp(nodes[0], want) == 0, "the 1 candidate is pcmC0D0p");
+        }
+        /* several cards/devices: sorted, capture nodes ignored */
+        char dir2[] = "/tmp/v7fakesndXXXXXX";
+        CHECK(mkdtemp(dir2) != NULL, "mkdtemp for second fake /dev/snd");
+        const char *e2[] = { "pcmC1D0p", "pcmC0D1p", "pcmC0D0p", "pcmC0D0c", "controlC1" };
+        for (size_t k = 0; k < sizeof e2 / sizeof *e2; k++) {
+            char p[128];
+            snprintf(p, sizeof p, "%s/%s", dir2, e2[k]);
+            int fd = open(p, O_CREAT | O_WRONLY, 0644); if (fd >= 0) close(fd);
+        }
+        n = alsa_scan_nodes_dir(dir2, nodes, 8);
+        CHECK(n == 3, "3 playback nodes found, capture ignored");
+        if (n == 3) {
+            char w0[128], w1[128], w2[128];
+            snprintf(w0, sizeof w0, "%s/pcmC0D0p", dir2);
+            snprintf(w1, sizeof w1, "%s/pcmC0D1p", dir2);
+            snprintf(w2, sizeof w2, "%s/pcmC1D0p", dir2);
+            CHECK(strcmp(nodes[0], w0) == 0 && strcmp(nodes[1], w1) == 0 &&
+                  strcmp(nodes[2], w2) == 0, "candidates sorted C0D0, C0D1, C1D0");
+        }
+    }
+
+    /* --- v7: EBUSY retry helper with mocks --- */
+    {
+        mock_calls = 0; mock_busy_left = 2;
+        int rc = alsa_retry_busy(mock_busy_then_ok, NULL, mono_ms() + 10000, "mock-node");
+        CHECK(rc == 0 && mock_calls == 3, "EBUSY twice then ok -> success in 3 attempts");
+    }
+    {
+        mock_calls = 0;
+        int rc = alsa_retry_busy(mock_always_busy, NULL, mono_ms() + 1200, "mock-node");
+        CHECK(rc == -EBUSY && mock_calls >= 3 && mock_calls <= 5,
+              "always busy -> -EBUSY at deadline (%d attempts)", mock_calls);
+    }
+    {
+        mock_calls = 0;
+        int rc = alsa_retry_busy(mock_fail_fast, NULL, mono_ms() + 10000, "mock-node");
+        CHECK(rc == -EIO && mock_calls == 1, "non-EBUSY error -> no retry, 1 attempt");
+    }
+
+    /* --- v9: software gain stage ---
+     * gain 1.0 must be a bit-identical no-op (the headless
+     * regression mode); 2.0 doubles and clamps at full scale. */
+    {
+        int16_t buf[8] = { 100, -100, 16000, -16000, 20000, -20000, 32767, -32768 };
+        int16_t orig[8];
+        memcpy(orig, buf, sizeof buf);
+        audio_gain = 1.0; gain_clips = 0; gain_peak = 0; gain_sum_sq = 0; gain_frames = 0;
+        gain_apply(buf, 4);
+        CHECK(memcmp(buf, orig, sizeof buf) == 0, "gain 1.0 leaves samples bit-identical");
+        CHECK(gain_clips == 0, "gain 1.0 clips nothing");
+        CHECK(gain_peak > 0.999 && gain_peak <= 1.0, "gain 1.0 measures peak %.3f", gain_peak);
+        CHECK(gain_frames == 4, "gain 1.0 counts 4 frames");
+        memcpy(buf, orig, sizeof buf);
+        audio_gain = 2.0; gain_clips = 0; gain_peak = 0; gain_sum_sq = 0; gain_frames = 0;
+        gain_apply(buf, 4);
+        CHECK(buf[0] == 200 && buf[1] == -200, "gain 2.0 doubles small samples");
+        CHECK(buf[2] == 32000 && buf[3] == -32000, "gain 2.0 doubles 16000 -> 32000");
+        CHECK(buf[4] == 32767 && buf[5] == -32768, "gain 2.0 clamps 20000 -> full scale");
+        CHECK(buf[6] == 32767 && buf[7] == -32768, "gain 2.0 keeps full scale clamped");
+        CHECK(gain_clips == 4, "gain 2.0 counts 4 clipped samples (got %llu)",
+              (unsigned long long)gain_clips);
+        CHECK(gain_peak > 0.999 && gain_peak <= 1.0, "gain 2.0 peak is full scale (%.5f)", gain_peak);
+    }
+
+    /* --- v9: slow-tape resampler ---
+     * Ramp input (L = i*100, R = -i*100), 128 frames per block. */
+    {
+        int16_t in[128 * 2], out[TAPE_OUT_FRAMES * 2];
+        for (int i = 0; i < 128; i++) { in[i * 2] = i * 100; in[i * 2 + 1] = -i * 100; }
+        /* ratio 1.0: identity except the last frame, which is held
+         * for the next block (it needs the next frame to interpolate). */
+        tape_ratio = 1.0; tape_target = 1.0; tape_active = 0;
+        tape_pos = 0.0; tape_base = 0; tape_prev[0] = tape_prev[1] = 0;
+        uint32_t n = tape_feed(in, 128, out, TAPE_OUT_FRAMES);
+        CHECK(n == 127, "tape ratio 1.0 yields 127 of 128 frames (last held)");
+        int ident = 1;
+        for (uint32_t i = 0; i < n; i++)
+            if (out[i * 2] != in[i * 2] || out[i * 2 + 1] != in[i * 2 + 1]) ident = 0;
+        CHECK(ident, "tape ratio 1.0 output == input (identity)");
+        /* ratio 2.0: 254 frames, interpolated halfway values. */
+        tape_ratio = 2.0; tape_target = 2.0; tape_active = 1;
+        tape_pos = 0.0; tape_base = 0; tape_prev[0] = tape_prev[1] = 0;
+        n = tape_feed(in, 128, out, TAPE_OUT_FRAMES);
+        CHECK(n == 254, "tape ratio 2.0 yields 254 frames from 128 (got %u)", n);
+        CHECK(out[0] == 0 && out[1] == 0, "tape 2.0 first frame is in[0]");
+        CHECK(out[2] == 50 && out[3] == -50, "tape 2.0 second frame is the 0.5 interpolation");
+        CHECK(out[4] == 100 && out[5] == -100, "tape 2.0 third frame is in[1]");
+        CHECK(out[2 * 253] == 12650 && out[2 * 253 + 1] == -12650,
+              "tape 2.0 last frame is the 126.5 interpolation");
+        /* cross-block continuity: the next block continues from the
+         * held position, interpolating across the block boundary. */
+        int16_t in2[128 * 2];
+        for (int i = 0; i < 128; i++) { in2[i * 2] = (128 + i) * 100; in2[i * 2 + 1] = -(128 + i) * 100; }
+        n = tape_feed(in2, 128, out, TAPE_OUT_FRAMES);
+        CHECK(n == 256, "tape 2.0 second block yields 256 frames (got %u)", n);
+        /* After block 1 the stream sits exactly at position 127.0
+         * (in[127] = 12700, held for this block), so the first
+         * outputs are 12700, 12750 (the -0.5 interpolation across
+         * the boundary), 12800 (in2[0]). */
+        CHECK(out[0] == 12700 && out[1] == -12700,
+              "tape 2.0 first frame of block 2 is the held in[127]");
+        CHECK(out[2] == 12750 && out[3] == -12750,
+              "tape 2.0 second frame of block 2 interpolates across the boundary (12700/12800)");
+        CHECK(out[4] == 12800 && out[5] == -12800,
+              "tape 2.0 third frame of block 2 is in2[0]");
+    }
+
+    /* --- v9: tempo mode selection (logmsg noise on mode change is
+     * expected — it goes to stderr in the test). --- */
+    {
+        tempo_opt = 0; tape_active = 0; tape_ratio = 1.0; tape_target = 1.0;
+        tempo_update(0.5);
+        CHECK(tape_active == 1 && tape_target == 2.0, "auto r=0.5 -> tape, ratio 2.0");
+        tempo_update(1.0);
+        CHECK(tape_active == 0 && tape_target == 1.0, "auto r=1.0 -> full");
+        tempo_update(0.85);
+        CHECK(tape_active == 1, "auto r=0.85 -> tape (threshold 0.9)");
+        tempo_update(0.95);
+        CHECK(tape_active == 0, "auto r=0.95 -> full");
+        tempo_opt = 1; /* --tempo full */
+        tempo_update(0.5);
+        CHECK(tape_active == 0 && tape_target == 1.0, "--tempo full never stretches, even at r=0.5");
+        tempo_opt = 2; /* --tempo tape */
+        tempo_update(1.0);
+        CHECK(tape_active == 0 && tape_target == 1.0, "--tempo tape at r=1.0 -> ratio 1 (no stretch needed)");
+        tempo_update(0.4);
+        CHECK(tape_active == 1 && tape_target == 2.5, "--tempo tape r=0.4 -> ratio 2.5");
+        tempo_update(0.1);
+        CHECK(tape_target == 4.0, "ratio clamped to 4.0 at r=0.1");
+        tempo_opt = 0;
+        tempo_update(1.0);
+        CHECK(tape_active == 0, "back to auto r=1.0 -> full");
+    }
+
+    /* --- v10: virtual headless clock ---
+     * plat_ms()/plat_ticks24() read the rendered ms when the virtual
+     * clock is on (headless), the wall clock when it is off. Without
+     * it the logo (timed by plat_ms) never finished in a headless run
+     * and boot_hold silenced everything. */
+    {
+        plat_set_virt_clock(1, 5000);
+        CHECK(plat_ms() == 5000, "virtual clock: plat_ms() == 5000");
+        CHECK(plat_ticks24() == 5000u * 24000u, "virtual clock: plat_ticks24() == 5000ms * 24 ticks/us");
+        plat_set_virt_clock(1, 0);
+        CHECK(plat_ms() == 0 && plat_ticks24() == 0, "virtual clock at 0 reads 0");
+        plat_set_virt_clock(0, 0);
+        CHECK(plat_ms() > 1000, "virtual clock off: plat_ms() is the wall clock (%u)", plat_ms());
+    }
+
+    /* --- v10: live layer latch / momentary ---
+     * Quick click (< 350 ms) toggles the latch; long press (>= 350 ms)
+     * is momentary and ends off. The boundary is exactly 350 ms. */
+    {
+        memset(live_latched, 0, sizeof live_latched);
+        memset(live_src_active, 0, sizeof live_src_active);
+        memset(live_key_down, 0, sizeof live_key_down);
+        live_cursor = 0;
+        now_ms = 1000; live_press(0, 3);
+        now_ms = 1100; live_release(0);
+        CHECK(live_latched[3] == 1, "quick click (100 ms) latches cell 3");
+        now_ms = 1200; live_press(0, 3);
+        now_ms = 1300; live_release(0);
+        CHECK(live_latched[3] == 0, "second quick click un-latches cell 3");
+        now_ms = 1400; live_press(0, 3);
+        now_ms = 2000; live_release(0);
+        CHECK(live_latched[3] == 0, "600 ms hold is momentary, ends off");
+        now_ms = 2100; live_press(0, 3);
+        now_ms = 2449; live_release(0);
+        CHECK(live_latched[3] == 1, "349 ms hold still counts as a click (boundary)");
+        now_ms = 2500; live_press(0, 3);
+        now_ms = 2850; live_release(0);
+        CHECK(live_latched[3] == 0, "350 ms hold is momentary (boundary)");
+        stub_echo = 1;
+        CHECK(live_grid_active() == 1, "grid active when the app is on the ECHO page");
+        stub_echo = 0;
+        CHECK(live_grid_active() == 0, "grid inactive off the ECHO page");
+        CHECK(live_playing() == 1, "live_playing() reads ps_playing()");
+    }
+
+    /* --- v10: script punches match the real buttons ---
+     * The evdev path is: A punches the cell under the cursor, B/X/Y
+     * punch fixed cells 1/2/3 (the G3/A3/B3 white keys). The script
+     * models exactly that (kind 6 passes the cursor for A, the
+     * button index for B/X/Y). This script moves the cursor to 2
+     * then clicks A, B, X, Y in turn: A latches cell 2, B latches
+     * cell 1, X un-latches cell 2, Y latches cell 3 — final mask
+     * 0x000A. (An earlier draft of this test "fixed" the script to
+     * punch the cursor for all four — that was wrong: it diverged
+     * from the hardware. Reverted; the v9 script was faithful.) */
+    {
+        memset(live_latched, 0, sizeof live_latched);
+        memset(live_src_active, 0, sizeof live_src_active);
+        memset(live_key_down, 0, sizeof live_key_down);
+        live_cursor = 0;
+        n_script_evs = 0;
+        script_parse("100:cur:2:0,200:aclick,300:bclick,400:xclick,500:yclick");
+        for (uint32_t ms = 100; ms <= 600; ms++) {
+            now_ms = ms;
+            script_apply(ms);
+        }
+        uint32_t mask = 0;
+        for (int i = 0; i < 16; i++) if (live_latched[i]) mask |= 1u << i;
+        CHECK(mask == 0x000a, "script: A->cursor, B/X/Y->cells 1/2/3 (mask 0x%04x, expected 0x000a)", mask);
+        CHECK(live_cursor == 2, "script: cursor is 2 after cur:2:0");
+    }
+
+    /* --- v10: FMB1 migration ---
+     * A v9 rhinotiger.flash (FMB1: magic, count, length, per-object
+     * number/length/bytes, CRC-32) beside the binary is copied once
+     * into rhinotiger.store0. The record here is a valid RHTD
+     * settings record (148 bytes incl. struct padding, world 5,
+     * all-zero params — 0 is in range for every parameter). */
+    {
+        char dir[] = "/tmp/v10migtestXXXXXX";
+        CHECK(mkdtemp(dir) != NULL, "mkdtemp for migration test");
+        snprintf(store_dir, sizeof store_dir, "%s", dir);
+        migrate_v9_flash();
+        char p0[600];
+        snprintf(p0, sizeof p0, "%s/rhinotiger.store0", dir);
+        CHECK(access(p0, F_OK) != 0, "no flash file -> no store0, no crash");
+        uint8_t rec[148];
+        memset(rec, 0, sizeof rec);
+        rec[0] = 'R'; rec[1] = 'H'; rec[2] = 'T'; rec[3] = 'D';
+        rec[4] = 5;    /* world */
+        rec[5] = 1;    /* lights */
+        rec[142] = 1;  /* auto_len */
+        rec[144] = 50; /* auto_perf */
+        uint8_t flash[12 + 8 + 148 + 8 + 4 + 4];
+        uint8_t *w = flash;
+        memcpy(w, "FMB1", 4); w += 4;
+        uint32_t cnt = 2, len = 8 + 148 + 8 + 4;
+        memcpy(w, &cnt, 4); w += 4;
+        memcpy(w, &len, 4); w += 4;
+        uint32_t on = 0, ol = 148;
+        memcpy(w, &on, 4); w += 4;
+        memcpy(w, &ol, 4); w += 4;
+        memcpy(w, rec, 148); w += 148;
+        on = 1; ol = 4;
+        memcpy(w, &on, 4); w += 4;
+        memcpy(w, &ol, 4); w += 4;
+        memcpy(w, "PNL!", 4); w += 4;
+        uint32_t crc = test_crc32(flash, (size_t)(w - flash));
+        memcpy(w, &crc, 4); w += 4;
+        CHECK((size_t)(w - flash) == sizeof flash, "synthetic FMB1 is %zu bytes", (size_t)(w - flash));
+        char fp[600];
+        snprintf(fp, sizeof fp, "%s/rhinotiger.flash", dir);
+        FILE *f = fopen(fp, "wb");
+        CHECK(f != NULL, "synthetic flash written");
+        if (f) { fwrite(flash, 1, sizeof flash, f); fclose(f); }
+        migrate_v9_flash();
+        CHECK(access(p0, F_OK) == 0, "valid flash -> store0 created");
+        if (access(p0, F_OK) == 0) {
+            FILE *sf = fopen(p0, "rb");
+            uint8_t got[148];
+            size_t n = sf ? fread(got, 1, sizeof got, sf) : 0;
+            if (sf) fclose(sf);
+            CHECK(n == 148 && got[4] == 5, "store0 is the 148-byte record, world byte 5");
+        }
+        /* a corrupted flash (one record byte flipped) must not migrate */
+        remove(p0);
+        f = fopen(fp, "r+b");
+        if (f) { fseek(f, 20, SEEK_SET); uint8_t b = 0xFF; fwrite(&b, 1, 1, f); fclose(f); }
+        migrate_v9_flash();
+        CHECK(access(p0, F_OK) != 0, "bad CRC -> no store0, no crash");
+    }
+
+    /* --- v13: knob select (L2/R2) + left stick X drives the selected knob --- */
+    knob_sel = 0;
+    knob_select_next();
+    CHECK(knob_sel == 1, "knob next: K1 -> K2");
+    knob_select_next();
+    CHECK(knob_sel == 2, "knob next: K2 -> K3");
+    knob_select_next();
+    CHECK(knob_sel == 3, "knob next: K3 -> K4");
+    knob_select_next();
+    CHECK(knob_sel == 0, "knob next: K4 wraps to K1");
+    knob_select_prev();
+    CHECK(knob_sel == 3, "knob prev: K1 wraps to K4");
+    knob_select_prev();
+    CHECK(knob_sel == 2, "knob prev: K4 -> K3");
+    /* L2/R2 buttons do the same, and octave is gone: no OCT button held */
+    knob_sel = 0;
+    buttons_held = 0;
+    ev_key(BTN_TR2, 1);
+    CHECK(knob_sel == 1, "R2 press selects next knob");
+    CHECK((buttons_held & (1u << B_OCTP)) == 0, "R2 no longer presses OCT+");
+    ev_key(BTN_TR2, 0);
+    ev_key(BTN_TL2, 1);
+    CHECK(knob_sel == 0, "L2 press selects previous knob");
+    CHECK((buttons_held & (1u << B_OCTM)) == 0, "L2 no longer presses OCT-");
+    ev_key(BTN_TL2, 0);
+    /* left stick X in MACRO mode drives the selected knob; other axes
+     * keep their fixed knobs; in GRID mode the stick moves the cursor */
+    live_mode = LIVE_MACRO;
+    memset(enc_acc, 0, sizeof enc_acc);
+    memset(stick_state, 0, sizeof stick_state);
+    knob_sel = 1;                       /* K2 */
+    ev_abs(ABS_X, 25000);
+    CHECK(enc_acc[E_K2] == 1, "left stick X in MACRO drives selected K2");
+    CHECK(enc_acc[E_K1] == 0, "left stick X no longer fixed to K1");
+    ev_abs(ABS_X, 0);
+    ev_abs(ABS_Y, 25000);
+    CHECK(enc_acc[E_K2] == 2, "left stick Y stays K2 (same knob, same direction)");
+    ev_abs(ABS_Y, 0);
+    knob_sel = 3;                       /* K4 */
+    ev_abs(ABS_X, 25000);
+    CHECK(enc_acc[E_K4] == 1, "left stick X drives selected K4");
+    ev_abs(ABS_X, 0);
+    ev_abs(ABS_RX, -25000);
+    CHECK(enc_acc[E_K3] == -1, "right stick X stays K3");
+    ev_abs(ABS_RX, 0);
+    ev_abs(ABS_RY, 25000);
+    CHECK(enc_acc[E_K4] == 2, "right stick Y stays K4");
+    ev_abs(ABS_RY, 0);
+    live_mode = LIVE_GRID;
+    live_cursor = 0;
+    memset(enc_acc, 0, sizeof enc_acc);
+    ev_abs(ABS_X, 25000);
+    CHECK(live_cursor == 1 && enc_acc[E_K1] == 0 && enc_acc[E_K2] == 0,
+          "left stick X in GRID mode moves the cursor, drives no knob");
+    ev_abs(ABS_X, 0);
+    /* script l2/r2 */
+    n_script_evs = 0;
+    knob_sel = 0;
+    script_parse("0:l2,100:r2,200:r2");
+    CHECK(n_script_evs == 3, "script l2/r2 parse to 3 events");
+    script_apply(0);
+    CHECK(knob_sel == 3, "script l2 selects previous knob");
+    script_apply(100);
+    CHECK(knob_sel == 0, "script r2 selects next knob (wrap)");
+    script_apply(200);
+    CHECK(knob_sel == 1, "script r2 selects next knob");
+    /* the red label: render the live panel with K2 selected and check
+     * the knob row band — red pixels in K2's column, none in K1's/K3's */
+    {
+        int red_k2 = 0, red_k1 = 0, red_k3 = 0;
+        knob_sel = 1;
+        memset(frame640, 0, sizeof frame640);
+        render_live();
+        for (int y = 388; y < 414; y++)
+            for (int x = 0; x < 480; x++) {
+                uint16_t px = frame640[y * 640 + x];
+                if (px == 0xF800u) {
+                    if (x >= 130 && x < 248) red_k2++;
+                    else if (x >= 12 && x < 130) red_k1++;
+                    else if (x >= 248 && x < 366) red_k3++;
+                }
+            }
+        CHECK(red_k2 > 0, "red label: red pixels in the selected K2 column (got %d)", red_k2);
+        CHECK(red_k1 == 0, "red label: no red pixels in the K1 column (got %d)", red_k1);
+        CHECK(red_k3 == 0, "red label: no red pixels in the K3 column (got %d)", red_k3);
+    }
+
+    /* --- v14: VIS page — FFT, beat pulse, navigation, render --- */
+    /* FFT: a sine at exactly bin 8 (8 cycles per 256 samples) peaks
+     * in bin 8; silence is ~0 everywhere; an impulse at the window
+     * peak is flat across bins. */
+    {
+        float in[256], mag[128];
+        int argmax = -1;
+        float mmax = -1.0f;
+        for (int n = 0; n < 256; n++)
+            in[n] = 16000.0f * sinf(2.0f * (float)M_PI * 8.0f * (float)n / 256.0f);
+        vis_fft(in, mag);
+        for (int k = 0; k < 128; k++)
+            if (mag[k] > mmax) { mmax = mag[k]; argmax = k; }
+        CHECK(argmax == 8, "FFT: sine at bin 8 peaks in bin 8 (got %d)", argmax);
+        CHECK(mag[8] > 4.0f * mag[4], "FFT: bin 8 dominates bin 4 (%.0f vs %.0f)", mag[8], mag[4]);
+        for (int n = 0; n < 256; n++) in[n] = 0.0f;
+        vis_fft(in, mag);
+        CHECK(mag[0] < 1.0f && mag[64] < 1.0f, "FFT: silence is ~0 (bin0 %.2f bin64 %.2f)", mag[0], mag[64]);
+        for (int n = 0; n < 256; n++) in[n] = 0.0f;
+        in[128] = 32767.0f;
+        vis_fft(in, mag);
+        {
+            float mn = 1e30f, mx = 0.0f;
+            for (int k = 0; k < 128; k++) { if (mag[k] < mn) mn = mag[k]; if (mag[k] > mx) mx = mag[k]; }
+            CHECK(mx > 0.0f && mx / mn < 1.5f, "FFT: impulse is flat (max/min %.2f)", mx / mn);
+        }
+        /* bands: the bin-8 sine lights the band that holds bin 8, and
+         * leaves the top band dark. */
+        for (int n = 0; n < 256; n++)
+            in[n] = 16000.0f * sinf(2.0f * (float)M_PI * 8.0f * (float)n / 256.0f);
+        vis_fft(in, mag);
+        memset(vis_bar, 0, sizeof vis_bar);
+        vis_bands_update(mag);
+        {
+            int lit = -1;
+            for (int b = 0; b < VIS_BARS; b++)
+                if (vis_band_lo[b] <= 8 && 8 < vis_band_hi[b]) lit = b;
+            CHECK(lit >= 0 && vis_bar[lit] > 0.5f, "bands: bin 8 lights its band (band %d height %.2f)", lit, lit >= 0 ? vis_bar[lit] : -1.0f);
+            CHECK(vis_bar[VIS_BARS - 1] < 0.1f, "bands: top band stays dark (%.2f)", vis_bar[VIS_BARS - 1]);
+        }
+    }
+    /* beat: the pulse fires exactly when tick/24 advances, and the
+     * envelope is 1 just after the beat, 0.25 half a beat later. */
+    {
+        float env = -1.0f;
+        vis_beat_seen = 0;
+        CHECK(vis_beat_update(0, &env) == 0 && env > 0.99f, "beat: first call at tick 0, env 1.0 (got %.2f)", env);
+        CHECK(vis_beat_update(12, &env) == 0 && env > 0.2f && env < 0.3f, "beat: tick 12, no new beat, env 0.25 (got %.2f)", env);
+        CHECK(vis_beat_update(24, &env) == 1 && env > 0.99f, "beat: tick 24 advances the beat, env back to 1.0");
+        CHECK(vis_beat_update(25, &env) == 0, "beat: tick 25, same beat");
+        CHECK(vis_beat_update(48, &env) == 1, "beat: tick 48 advances the beat again");
+    }
+    /* navigation: VIS sits one SELECT right past GLOBAL (16, the last
+     * page); SELECT left from VIS closes it; anywhere else the turn
+     * passes through; a firmware page change closes it too. */
+    vis_active = 0;
+    stub_page = 16;
+    CHECK(vis_select_enc(+1) == 1 && vis_active == 1, "VIS: SELECT right past GLOBAL opens VIS");
+    CHECK(vis_select_enc(+1) == 1 && vis_active == 1, "VIS: SELECT right while on VIS stays on VIS");
+    CHECK(vis_select_enc(-1) == 1 && vis_active == 0, "VIS: SELECT left from VIS closes it");
+    stub_page = 0;
+    CHECK(vis_select_enc(+1) == 0 && vis_active == 0, "VIS: SELECT right from MAIN passes through (no VIS)");
+    vis_active = 0;
+    stub_page = 16;
+    vis_select_enc(+1);
+    CHECK(vis_active == 1, "VIS: open again for the poll test");
+    stub_page = 15;
+    vis_poll();
+    CHECK(vis_active == 0, "VIS: firmware page change (GLOBAL->ECHO) closes VIS");
+    stub_page = 16;
+    vis_select_enc(+1);
+    vis_poll();
+    CHECK(vis_active == 1, "VIS: poll with the page unchanged keeps VIS");
+    /* D-pad and script go through the same gate */
+    vis_active = 0;
+    stub_page = 16;
+    ev_key(BTN_DPAD_RIGHT, 1);
+    CHECK(vis_active == 1, "VIS: D-pad right past GLOBAL opens VIS");
+    ev_key(BTN_DPAD_RIGHT, 0);
+    ev_key(BTN_DPAD_LEFT, 1);
+    CHECK(vis_active == 0, "VIS: D-pad left closes VIS");
+    ev_key(BTN_DPAD_LEFT, 0);
+    n_script_evs = 0;
+    stub_page = 16;
+    script_parse("0:enc:select:1,100:enc:select:-1");
+    CHECK(n_script_evs == 2, "VIS: script enc:select parses to 2 events");
+    script_apply(0);
+    CHECK(vis_active == 1, "VIS: script enc:select:1 opens VIS");
+    script_apply(100);
+    CHECK(vis_active == 0, "VIS: script enc:select:-1 closes VIS");
+    /* a SELECT turn that VIS does not consume must still reach the
+     * firmware (regression: the first draft swallowed it and the page
+     * never moved). */
+    vis_active = 0;
+    stub_page = 0;
+    memset(enc_acc, 0, sizeof enc_acc);
+    n_script_evs = 0;
+    script_parse("0:enc:select:1");
+    script_apply(0);
+    CHECK(enc_acc[E_SELECT] == 1, "VIS: script enc:select:1 from MAIN reaches the firmware (not swallowed)");
+    /* script "ppm" writes a numbered PPM of the current frame */
+    n_script_evs = 0;
+    vis_ppm_n = 0;
+    script_parse("0:ppm");
+    CHECK(n_script_evs == 1, "VIS: script ppm parses to 1 event");
+    script_apply(0);
+    {
+        FILE *pf = fopen("out-1.ppm", "rb");
+        char hdr[4] = {0};
+        size_t hn = pf ? fread(hdr, 1, 2, pf) : 0;
+        if (pf) fclose(pf);
+        CHECK(hn == 2 && hdr[0] == 'P' && hdr[1] == '6', "VIS: script ppm wrote out-1.ppm (P6)");
+        remove("out-1.ppm");
+    }
+    /* on VIS the left stick drives the selected knob whatever the
+     * mode is (in GRID mode it would otherwise move the cursor) */
+    vis_active = 1;
+    live_mode = LIVE_GRID;
+    live_cursor = 0;
+    knob_sel = 1;                       /* K2 */
+    memset(enc_acc, 0, sizeof enc_acc);
+    memset(stick_state, 0, sizeof stick_state);
+    ev_abs(ABS_X, 25000);
+    CHECK(enc_acc[E_K2] == 1 && live_cursor == 0, "VIS: left stick X in GRID mode drives selected K2, cursor unmoved");
+    ev_abs(ABS_X, 0);
+    vis_active = 0;
+    /* render: feed a sine, draw VIS, and check the frame actually
+     * shows the waveform, the spectrum (in the right band), and the
+     * beat ring — then feed a different sine and check the spectrum
+     * moves with it. */
+    {
+        int16_t pcm[512];
+        for (int i = 0; i < 256; i++) {
+            int16_t s = (int16_t)(12000.0f * sinf(2.0f * (float)M_PI * 8.0f * (float)i / 256.0f));
+            pcm[2 * i] = s; pcm[2 * i + 1] = s;
+        }
+        vis_feed(pcm, 256);
+        stub_tick = 0;                  /* on the beat: ring at full strength */
+        vis_active = 1;
+        memset(vis_bar, 0, sizeof vis_bar);
+        memset(frame640, 0, sizeof frame640);
+        render_vis();
+        /* waveform pixels (LINE's acid = stub part 3 -> 0x1300) in the top band */
+        int wave_px = 0, bar_px = 0, ring_px = 0;
+        for (int y = 26; y < 103; y++)
+            for (int x = 0; x < 640; x++)
+                if (frame640[y * 640 + x] == 0x1300u) wave_px++;
+        /* spectrum pixels in the band that holds bin 8 (any part colour) */
+        int lit = -1;
+        for (int b = 0; b < VIS_BARS; b++)
+            if (vis_band_lo[b] <= 8 && 8 < vis_band_hi[b]) lit = b;
+        int bx0 = 8 + lit * 26;
+        for (int y = 140; y < 350; y++)
+            for (int x = bx0; x < bx0 + 20; x++)
+                if (frame640[y * 640 + x] != 0x1100u && frame640[y * 640 + x] != 0) bar_px++;
+        /* beat ring: KICK's magenta = stub part 0 -> 0x1000 at the frame edge */
+        for (int y = 4; y < 476; y++)
+            if (frame640[y * 640 + 5] == 0x1000u) ring_px++;
+        CHECK(wave_px > 100, "VIS render: waveform drawn (got %d px)", wave_px);
+        CHECK(bar_px > 100, "VIS render: spectrum bar drawn in the bin-8 band (got %d px)", bar_px);
+        CHECK(ring_px > 100, "VIS render: beat ring drawn on the beat (got %d px)", ring_px);
+        /* a different sine moves the spectrum: bin 60 lights a high
+         * band and leaves the bin-8 band dark. */
+        for (int i = 0; i < 256; i++) {
+            int16_t s = (int16_t)(12000.0f * sinf(2.0f * (float)M_PI * 60.0f * (float)i / 256.0f));
+            pcm[2 * i] = s; pcm[2 * i + 1] = s;
+        }
+        vis_feed(pcm, 256);
+        memset(vis_bar, 0, sizeof vis_bar);
+        memset(frame640, 0, sizeof frame640);
+        render_vis();
+        int hi = -1;
+        for (int b = 0; b < VIS_BARS; b++)
+            if (vis_band_lo[b] <= 60 && 60 < vis_band_hi[b]) hi = b;
+        int bar_hi = 0, bar_lo = 0;
+        int hx0 = 8 + hi * 26;
+        for (int y = 140; y < 350; y++) {
+            for (int x = hx0; x < hx0 + 20; x++)
+                if (frame640[y * 640 + x] != 0x1100u && frame640[y * 640 + x] != 0) bar_hi++;
+            for (int x = bx0; x < bx0 + 20; x++)
+                if (frame640[y * 640 + x] != 0x1100u && frame640[y * 640 + x] != 0) bar_lo++;
+        }
+        CHECK(bar_hi > 100 && bar_lo < 20, "VIS render: bin-60 sine moves the spectrum to the high band (high %d px, low %d px)", bar_hi, bar_lo);
+        vis_active = 0;
+    }
+
+    /* --- v14 modes: cycling, the A button, script "vmode", renders --- */
+    vis_mode = 0;
+    CHECK(strcmp(vis_mode_name(), "SPECTRUM") == 0, "modes: mode 0 is SPECTRUM");
+    vis_mode_cycle();
+    CHECK(vis_mode == 1 && strcmp(vis_mode_name(), "SCOPE") == 0, "modes: cycle 0->1 SCOPE");
+    vis_mode_cycle();
+    CHECK(vis_mode == 2 && strcmp(vis_mode_name(), "PLASMA") == 0, "modes: cycle 1->2 PLASMA");
+    vis_mode_cycle();
+    CHECK(vis_mode == 3 && strcmp(vis_mode_name(), "VECTOR") == 0, "modes: cycle 2->3 VECTOR");
+    vis_mode_cycle();
+    CHECK(vis_mode == 4 && strcmp(vis_mode_name(), "PLANETS") == 0, "modes: cycle 3->4 PLANETS");
+    vis_mode_cycle();
+    CHECK(vis_mode == 5 && strcmp(vis_mode_name(), "ORGANIC") == 0, "modes: cycle 4->5 ORGANIC");
+    vis_mode_cycle();
+    CHECK(vis_mode == 0, "modes: cycle wraps 5->0 SPECTRUM");
+    /* A on VIS cycles the mode and plays no note; off VIS it does not
+     * cycle (it plays its white key as before) */
+    vis_active = 1;
+    vis_mode = 0;
+    keys_held = 0;
+    ev_key(BTN_SOUTH, 1);
+    CHECK(vis_mode == 1, "modes: A on VIS cycles SPECTRUM->SCOPE");
+    CHECK((keys_held & 1u) == 0, "modes: A on VIS plays no note (F3 not held)");
+    ev_key(BTN_SOUTH, 0);
+    CHECK(vis_mode == 1, "modes: A release on VIS does not cycle again");
+    vis_active = 0;
+    vis_mode = 0;
+    keys_held = 0;
+    ev_key(BTN_SOUTH, 1);
+    CHECK(vis_mode == 0, "modes: A off VIS does not cycle the mode");
+    CHECK((keys_held & 1u) != 0, "modes: A off VIS still plays its white key (F3 held)");
+    ev_key(BTN_SOUTH, 0);
+    keys_held = 0;
+    /* script "vmode" cycles the mode */
+    vis_mode = 0;
+    n_script_evs = 0;
+    script_parse("0:vmode,100:vmode");
+    CHECK(n_script_evs == 2, "modes: script vmode parses to 2 events");
+    script_apply(0);
+    CHECK(vis_mode == 1, "modes: script vmode cycles to SCOPE");
+    script_apply(100);
+    CHECK(vis_mode == 2, "modes: script vmode cycles to PLASMA");
+    /* every mode renders something audio-driven and distinct: one
+     * stereo sine pair (L bin 8, R bin 13 — the Lissajous opens up),
+     * each mode rendered into a fresh frame, hash-checked distinct. */
+    {
+        int16_t pcm[512];
+        for (int i = 0; i < 256; i++) {
+            pcm[2 * i] = (int16_t)(30000.0f * sinf(2.0f * (float)M_PI * 8.0f * (float)i / 256.0f));
+            pcm[2 * i + 1] = (int16_t)(30000.0f * sinf(2.0f * (float)M_PI * 13.0f * (float)i / 256.0f));
+        }
+        vis_feed(pcm, 256);
+        stub_tick = 0;                  /* on the beat: ring at full strength */
+        vis_active = 1;
+        uint64_t hashes[6] = { 0 };
+        for (int m = 0; m < 6; m++) {
+            vis_mode = m;
+            memset(frame640, 0, sizeof frame640);
+            render_vis();
+            uint64_t h = 146959ULL;
+            for (int p = 0; p < 640 * 480; p++) { h ^= frame640[p]; h *= 1099511628211ULL; }
+            hashes[m] = h;
+        }
+        {
+            int distinct = 1;
+            for (int a = 0; a < 6 && distinct; a++)
+                for (int b = a + 1; b < 6; b++)
+                    if (hashes[a] == hashes[b]) distinct = 0;
+            CHECK(distinct, "modes render: all six modes draw a distinct frame");
+        }
+        /* SCOPE: the acid waveform fills the content area (tall span) */
+        vis_mode = VIS_SCOPE;
+        memset(frame640, 0, sizeof frame640);
+        render_vis();
+        {
+            int scope_px = 0, scope_ymin = 480, scope_ymax = 0;
+            for (int y = 26; y < 361; y++)
+                for (int x = 0; x < 640; x++)
+                    if (frame640[y * 640 + x] == 0x1300u) {
+                        scope_px++;
+                        if (y < scope_ymin) scope_ymin = y;
+                        if (y > scope_ymax) scope_ymax = y;
+                    }
+            CHECK(scope_px > 500 && scope_ymax - scope_ymin > 100, "modes render: SCOPE waveform fills the area (%d px, span %d)", scope_px, scope_ymax - scope_ymin);
+        }
+        /* PLASMA: the field covers the content area in the part hues */
+        vis_mode = VIS_PLASMA;
+        memset(frame640, 0, sizeof frame640);
+        render_vis();
+        {
+            int plasma_px = 0, plasma_parts = 0;
+            for (int y = 26; y < 362; y++)
+                for (int x = 0; x < 640; x++)
+                    if (frame640[y * 640 + x] != 0x1100u) plasma_px++;
+            for (int p = 0; p < 6; p++) {
+                if (p == 1) continue;   /* part 1 IS the background colour in the stub */
+                int found = 0;
+                for (int y = 26; y < 362 && !found; y++)
+                    for (int x = 0; x < 640; x++)
+                        if (frame640[y * 640 + x] == (uint16_t)(0x1000u + p * 0x100)) { found = 1; break; }
+                if (found) plasma_parts++;
+            }
+            CHECK(plasma_px > 100000 && plasma_parts == 5, "modes render: PLASMA field covers the area (%d px, %d/5 part hues)", plasma_px, plasma_parts);
+        }
+        /* VECTOR: the magenta Lissajous, inside the frame (the beat
+         * ring is magenta too, so the border is excluded) */
+        vis_mode = VIS_VECTOR;
+        memset(frame640, 0, sizeof frame640);
+        render_vis();
+        {
+            int vec_px = 0;
+            for (int y = 30; y < 360; y++)
+                for (int x = 20; x < 620; x++)
+                    if (frame640[y * 640 + x] == 0x1000u) vec_px++;
+            CHECK(vec_px > 100, "modes render: VECTOR Lissajous drawn (%d px)", vec_px);
+        }
+        /* PLANETS: sun, bodies and trails in the part hues (not the
+         * background part 1, not the border ring) */
+        vis_mode = VIS_PLANETS;
+        memset(frame640, 0, sizeof frame640);
+        render_vis();
+        {
+            int planet_px = 0;
+            for (int y = 26; y < 361; y++)
+                for (int x = 12; x < 628; x++) {
+                    uint16_t px = frame640[y * 640 + x];
+                    if (px == 0x1000u || px == 0x1200u || px == 0x1300u || px == 0x1400u || px == 0x1500u) planet_px++;
+                }
+            CHECK(planet_px > 300, "modes render: PLANETS bodies+sun+trails drawn (%d px)", planet_px);
+        }
+        /* ORGANIC: big blobs in the part hues */
+        vis_mode = VIS_ORGANIC;
+        memset(frame640, 0, sizeof frame640);
+        render_vis();
+        {
+            int org_px = 0;
+            for (int y = 26; y < 361; y++)
+                for (int x = 12; x < 628; x++) {
+                    uint16_t px = frame640[y * 640 + x];
+                    if (px == 0x1000u || px == 0x1200u || px == 0x1300u) org_px++;
+                }
+            CHECK(org_px > 5000, "modes render: ORGANIC blobs drawn (%d px)", org_px);
+        }
+        vis_active = 0;
+        vis_mode = 0;
+    }
+
+    /* --- v15: WARP splash — the logo header converts cleanly --- */
+    stub_expect_held = 0;
+    CHECK(warp_splash_on() == 0, "splash: off when the logo is down");
+    stub_expect_held = 1;
+    CHECK(warp_splash_on() == 1, "splash: on while the logo is up");
+    stub_expect_held = 0;
+    {
+        memset(frame640, 0, sizeof frame640);
+        render_warp_splash();
+        CHECK(frame640[0] == 0x0000u && frame640[639] == 0x0000u &&
+              frame640[479 * 640] == 0x0000u && frame640[479 * 640 + 639] == 0x0000u,
+              "splash: corners black");
+        CHECK(frame640[240 * 640 + 320] == 0x07FFu,
+              "splash: centre of the W is bright cyan (got 0x%04x)", frame640[240 * 640 + 320]);
+        CHECK(frame640[67 * 640 + 315] == 0x27FFu,
+              "splash: globe's brightest pixel (got 0x%04x)", frame640[67 * 640 + 315]);
+        int splash_nz = 0;
+        for (int i = 0; i < 640 * 480; i++) if (frame640[i]) splash_nz++;
+        CHECK(splash_nz > 100000, "splash: %d non-black pixels", splash_nz);
+    }
+
+    /* --- v15: HOOKS — half-time scheduling, loop wrap, clean stop --- */
+    /* Half-time, exactly: one engine beat (136 BPM) is 240 hook-ticks,
+     * so the 256-frame block advances 240*256/(44100*60/136) ticks. */
+    CHECK(fabsf(HOOK_TICKS_PER_FRAME * 44100.0f * 60.0f / 136.0f - 240.0f) < 0.001f,
+          "hook: one engine beat is 240 hook-ticks (half-time, got %.4f)",
+          HOOK_TICKS_PER_FRAME * 44100.0f * 60.0f / 136.0f);
+    {
+        int16_t hbuf[512];
+        memset(hbuf, 0, sizeof hbuf);
+        hook_sel = HOOK_OFF;
+        hook_select(HOOK_FLIM);
+        CHECK(hook_sel == HOOK_FLIM, "hook: select FLIM");
+        hook_mix(hbuf, 256);   /* block 0: the tick-0 pad chord */
+        CHECK(hook_note_on(70) && hook_note_on(74), "hook: FLIM first chord (70/74) sounds in block 0");
+        CHECK(!hook_note_on(35) && !hook_note_on(42) && !hook_note_on(38) && !hook_note_on(44),
+              "hook: drum notes never sound (role 4 skipped)");
+        CHECK(hook_voices_active() == 2, "hook: exactly 2 voices for the first chord (got %d)", hook_voices_active());
+        for (int b = 1; b < 300; b++) hook_mix(hbuf, 256);
+        CHECK(!hook_note_on(62) && !hook_note_on(65),
+              "hook: second chord NOT sounding after 300 blocks (tick 960 needs 304 — half-time)");
+        for (int b = 300; b < 330; b++) hook_mix(hbuf, 256);
+        CHECK(hook_note_on(62) && hook_note_on(65), "hook: second chord (62/65) sounds by block 330");
+        CHECK(!hook_note_on(70) && !hook_note_on(74), "hook: first chord released and faded by block 330");
+        /* a full loop: 15360 ticks / 3.158 ticks per block = 4864 blocks */
+        for (int b = 330; b < 4870; b++) hook_mix(hbuf, 256);
+        CHECK(hook_loop == 1, "hook: loop count is 1 after a full loop (got %d)", hook_loop);
+        CHECK(hook_note_on(70) && hook_note_on(74), "hook: first chord sounds again in loop 2");
+        /* deselect: every voice releases, none hangs */
+        hook_select(HOOK_OFF);
+        CHECK(hook_sel == HOOK_OFF, "hook: deselect sets OFF");
+        for (int b = 0; b < 40; b++) hook_mix(hbuf, 256);   /* 232 ms > 120 ms release */
+        CHECK(hook_voices_active() == 0, "hook: all voices silent 232 ms after deselect (got %d)", hook_voices_active());
+        /* HELIOSPHAN: tick-0 pad + lead, drums skipped */
+        hook_select(HOOK_HELIOSPHAN);
+        hook_mix(hbuf, 256);
+        CHECK(hook_note_on(41) && hook_note_on(53) && hook_note_on(65),
+              "hook: HELIOSPHAN first chord (41/53/65) sounds in block 0");
+        CHECK(!hook_note_on(35) && !hook_note_on(42) && !hook_note_on(69),
+              "hook: HELIOSPHAN drum notes never sound");
+        CHECK(hook_voices_active() == 3, "hook: 3 voices for HELIOSPHAN's first chord (got %d)", hook_voices_active());
+        hook_select(HOOK_OFF);
+        for (int b = 0; b < 40; b++) hook_mix(hbuf, 256);
+        CHECK(hook_voices_active() == 0, "hook: HELIOSPHAN voices silent after deselect");
+        /* the mix actually adds samples: a silent buffer gains energy */
+        hook_select(HOOK_FLIM);
+        memset(hbuf, 0, sizeof hbuf);
+        hook_mix(hbuf, 256);
+        int32_t energy = 0;
+        for (int i = 0; i < 512; i++) energy += hbuf[i] < 0 ? -hbuf[i] : hbuf[i];
+        CHECK(energy > 1000, "hook: the mix writes audible samples into a silent buffer (energy %d)", energy);
+        hook_select(HOOK_OFF);
+        for (int b = 0; b < 40; b++) hook_mix(hbuf, 256);
+    }
+    /* navigation: GLOBAL -> VIS -> HOOKS -> VIS -> GLOBAL, and leaving
+     * the page stops the hook. */
+    vis_active = 0; hooks_active = 0; stub_page = 16; hook_sel = HOOK_OFF;
+    CHECK(hostpage_select_enc(+1) == 1 && vis_active == 1 && hooks_active == 0,
+          "HOOKS: SELECT right past GLOBAL opens VIS");
+    CHECK(hostpage_select_enc(+1) == 1 && vis_active == 0 && hooks_active == 1,
+          "HOOKS: SELECT right from VIS opens HOOKS");
+    CHECK(hostpage_select_enc(+1) == 1 && hooks_active == 1,
+          "HOOKS: SELECT right on HOOKS stays on HOOKS");
+    hook_select(HOOK_FLIM);
+    CHECK(hostpage_select_enc(-1) == 1 && hooks_active == 0 && vis_active == 1,
+          "HOOKS: SELECT left from HOOKS goes back to VIS");
+    CHECK(hook_sel == HOOK_OFF, "HOOKS: leaving the page stops the hook");
+    CHECK(hostpage_select_enc(-1) == 1 && vis_active == 0 && hooks_active == 0,
+          "HOOKS: SELECT left from VIS closes it");
+    /* D-pad and script go through the same gate */
+    vis_active = 0; hooks_active = 0; stub_page = 16; hook_sel = HOOK_OFF;
+    ev_key(BTN_DPAD_RIGHT, 1);
+    CHECK(vis_active == 1, "HOOKS: D-pad right past GLOBAL opens VIS");
+    ev_key(BTN_DPAD_RIGHT, 0);
+    ev_key(BTN_DPAD_RIGHT, 1);
+    CHECK(hooks_active == 1, "HOOKS: D-pad right from VIS opens HOOKS");
+    ev_key(BTN_DPAD_RIGHT, 0);
+    ev_key(BTN_DPAD_UP, 1);
+    CHECK(hook_sel == HOOK_FLIM, "HOOKS: D-pad up selects FLIM");
+    ev_key(BTN_DPAD_UP, 0);
+    ev_key(BTN_DPAD_UP, 1);
+    CHECK(hook_sel == HOOK_HELIOSPHAN, "HOOKS: D-pad up selects HELIOSPHAN");
+    ev_key(BTN_DPAD_UP, 0);
+    ev_key(BTN_DPAD_UP, 1);
+    CHECK(hook_sel == HOOK_OFF, "HOOKS: D-pad up wraps to OFF");
+    ev_key(BTN_DPAD_UP, 0);
+    ev_key(BTN_DPAD_DOWN, 1);
+    CHECK(hook_sel == HOOK_HELIOSPHAN, "HOOKS: D-pad down wraps to HELIOSPHAN");
+    ev_key(BTN_DPAD_DOWN, 0);
+    ev_key(BTN_DPAD_LEFT, 1);
+    CHECK(hooks_active == 0 && vis_active == 1 && hook_sel == HOOK_OFF,
+          "HOOKS: D-pad left leaves HOOKS for VIS and stops the hook");
+    ev_key(BTN_DPAD_LEFT, 0);
+    ev_key(BTN_DPAD_LEFT, 1);
+    CHECK(vis_active == 0, "HOOKS: D-pad left closes VIS");
+    ev_key(BTN_DPAD_LEFT, 0);
+    /* D-pad U/D off HOOKS still drives PRESET, hook untouched */
+    hook_sel = HOOK_OFF;
+    memset(enc_acc, 0, sizeof enc_acc);
+    ev_key(BTN_DPAD_UP, 1);
+    CHECK(enc_acc[E_PRESET] == 1 && hook_sel == HOOK_OFF,
+          "HOOKS: D-pad up off HOOKS drives PRESET, hook untouched");
+    ev_key(BTN_DPAD_UP, 0);
+    /* a firmware page change closes HOOKS too */
+    vis_active = 0; hooks_active = 0; stub_page = 16;
+    hostpage_select_enc(+1);
+    hostpage_select_enc(+1);
+    CHECK(hooks_active == 1, "HOOKS: open again for the poll test");
+    stub_page = 15;
+    hooks_poll();
+    CHECK(hooks_active == 0, "HOOKS: firmware page change closes HOOKS");
+    stub_page = 16;
+    /* script "hook:NAME" */
+    n_script_evs = 0; hook_sel = HOOK_OFF;
+    script_parse("0:hook:FLIM,100:hook:OFF,200:hook:BOGUS");
+    CHECK(n_script_evs == 2, "HOOKS: script hook:FLIM/hook:OFF parse to 2 events (BOGUS ignored)");
+    script_apply(0);
+    CHECK(hook_sel == HOOK_FLIM, "HOOKS: script hook:FLIM selects FLIM");
+    script_apply(100);
+    CHECK(hook_sel == HOOK_OFF, "HOOKS: script hook:OFF deselects");
+    /* on HOOKS the left stick drives the selected knob whatever the
+     * mode is (in GRID mode it would otherwise move the cursor) */
+    hooks_active = 1;
+    live_mode = LIVE_GRID;
+    live_cursor = 0;
+    knob_sel = 1;                       /* K2 */
+    memset(enc_acc, 0, sizeof enc_acc);
+    memset(stick_state, 0, sizeof stick_state);
+    ev_abs(ABS_X, 25000);
+    CHECK(enc_acc[E_K2] == 1 && live_cursor == 0, "HOOKS: left stick X in GRID mode drives selected K2, cursor unmoved");
+    ev_abs(ABS_X, 0);
+    hooks_active = 0;
+    /* render: the selected row is red, the others are not */
+    {
+        hooks_active = 1; hook_sel = HOOK_FLIM; hook_loop = 1; hook_bar = 3;
+        memset(frame640, 0, sizeof frame640);
+        render_hooks();
+        int red_off = 0, red_flim = 0, red_hel = 0;
+        for (int y = 88; y < 112; y++)
+            for (int x = 0; x < 640; x++)
+                if (frame640[y * 640 + x] == 0xF800u) red_off++;
+        for (int y = 148; y < 172; y++)
+            for (int x = 0; x < 640; x++)
+                if (frame640[y * 640 + x] == 0xF800u) red_flim++;
+        for (int y = 208; y < 232; y++)
+            for (int x = 0; x < 640; x++)
+                if (frame640[y * 640 + x] == 0xF800u) red_hel++;
+        CHECK(red_flim > 0, "HOOKS render: selected FLIM row is red (got %d px)", red_flim);
+        CHECK(red_off == 0, "HOOKS render: OFF row is not red (got %d px)", red_off);
+        CHECK(red_hel == 0, "HOOKS render: HELIOSPHAN row is not red (got %d px)", red_hel);
+        hooks_active = 0;
+    }
+
+    printf(failures ? "%d FAILURES\n" : "all tests passed\n", failures);
+    return failures ? 1 : 0;
+}
