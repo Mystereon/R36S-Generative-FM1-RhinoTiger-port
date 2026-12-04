@@ -52,6 +52,13 @@ static const char *calib_key_name(int code)
     case BTN_MODE: return "MENU";
     case BTN_THUMBL: return "L3";
     case BTN_THUMBR: return "R3";
+    /* v21: the GO-Super Gamepad's system buttons (0x2c0..0x2c4) — named
+     * here so CALIB shows START/SELECT/MENU/L3/R3 instead of bare codes. */
+    case BTN_TRIGGER_HAPPY1: return "SELECT";
+    case BTN_TRIGGER_HAPPY2: return "START";
+    case BTN_TRIGGER_HAPPY3: return "L3";
+    case BTN_TRIGGER_HAPPY4: return "R3";
+    case BTN_TRIGGER_HAPPY5: return "MENU";
     case BTN_DPAD_UP: return "D-UP";
     case BTN_DPAD_DOWN: return "D-DOWN";
     case BTN_DPAD_LEFT: return "D-LEFT";

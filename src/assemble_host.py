@@ -1202,6 +1202,97 @@ rep("""        case 17: calib_open(); break;   /* v19: script "calib" */""",
 """        case 17: calib_open(); break;   /* v19: script "calib" */
         case 18: ev_key(script_evs[i].a, 1); break;   /* v20: evdev key press (start/select) */
         case 19: ev_key(script_evs[i].a, 0); break;   /* v20: evdev key release */""")
+# --- v21 edits to the spliced v9 code ---
+# The button-reading fix (part 3 of the v20 brief). The R36S's own
+# pad (/dev/input/event2, "GO-Super Gamepad") does not send the
+# standard codes for its system buttons: START/SELECT/MENU/L3/R3
+# arrive as BTN_TRIGGER_HAPPY1..5 (0x2c0..0x2c4), which ev_key did
+# not map — the v20 device log proved it ("input: unmapped EV_KEY
+# code 0x2c1 value 1 (GO-Super Gamepad)"), so PLAY and START+SELECT
+# did nothing on the device. Map them to the same actions as the
+# standard codes, and keep the standard codes mapped too, so the port
+# still works on a device that sends them (e.g. ArkOS). The mapping:
+#   0x2c0 BTN_TRIGGER_HAPPY1 = SELECT (B_SAVE + quit bit 1)
+#   0x2c1 BTN_TRIGGER_HAPPY2 = START  (B_PLAY + quit bit 0)
+#   0x2c2 BTN_TRIGGER_HAPPY3 = L3     (GRID/MACRO toggle)
+#   0x2c3 BTN_TRIGGER_HAPPY4 = R3     (ECHO page jump)
+#   0x2c4 BTN_TRIGGER_HAPPY5 = FN/MENU (B_GLO)
+# START/SELECT/FN are high-confidence (FN was confirmed on the
+# device; START/SELECT come from two independent docs that agree).
+# L3/R3 (0x2c2/0x2c3) are medium-confidence — the device log shows
+# them beside stick deflections and the SDL order agrees — so they
+# are the ones to confirm on the device.
+# The quit-confirm cancel check must treat the GO-Super codes as
+# the quit buttons too, or a lone START/SELECT press while armed
+# would cancel the confirmation instead of confirming it.
+rep("""    if (quit_confirm_armed && press && code != BTN_START && code != BTN_SELECT)
+        quit_cancel("other input");""",
+"""    /* v21: the GO-Super Gamepad sends START/SELECT as
+     * BTN_TRIGGER_HAPPY2/1 (0x2c1/0x2c0) — a lone press of either is
+     * part of the dual-press dance, not a cancel, exactly like the
+     * standard codes. Any other press (including FN, 0x2c4) cancels. */
+    if (quit_confirm_armed && press && code != BTN_START && code != BTN_SELECT && code != BTN_TRIGGER_HAPPY1 && code != BTN_TRIGGER_HAPPY2)
+        quit_cancel("other input");""")
+# The ev_key cases: fall through to the standard code's action, so
+# the behaviour is identical by construction (same B_PLAY/B_SAVE
+# press/release, same quit bits, same GRID/MACRO toggle, same ECHO
+# jump, same B_GLO).
+rep("""    case BTN_START: bit = 1u << 0; if (press) panel_press_button(B_PLAY); else if (release) panel_release_button(B_PLAY); break;
+    case BTN_SELECT: bit = 1u << 1; if (press) panel_press_button(B_SAVE); else if (release) panel_release_button(B_SAVE); break;""",
+"""    case BTN_TRIGGER_HAPPY2:
+    case BTN_START: bit = 1u << 0; if (press) panel_press_button(B_PLAY); else if (release) panel_release_button(B_PLAY); break;   /* v21: 0x2c1 = START on the GO-Super Gamepad */
+    case BTN_TRIGGER_HAPPY1:
+    case BTN_SELECT: bit = 1u << 1; if (press) panel_press_button(B_SAVE); else if (release) panel_release_button(B_SAVE); break;   /* v21: 0x2c0 = SELECT on the GO-Super Gamepad */""")
+rep("""    case BTN_MODE:  if (press) panel_press_button(B_GLO); else if (release) panel_release_button(B_GLO); break;
+    case BTN_THUMBL: if (press) { live_mode = live_mode == LIVE_GRID ? LIVE_MACRO : LIVE_GRID; live_dirty = 1; logmsg("live: mode %s\\n", live_mode == LIVE_GRID ? "GRID" : "MACRO"); } break; /* L3: grid/macro */
+    case BTN_THUMBR: if (press) { panel_press_button(B_FX); sched_release_button(B_FX, now_ms + 50); logmsg("live: FX page (ECHO)\\n"); } break; /* R3: ECHO page */""",
+"""    case BTN_TRIGGER_HAPPY5:
+    case BTN_MODE:  if (press) panel_press_button(B_GLO); else if (release) panel_release_button(B_GLO); break;   /* v21: 0x2c4 = FN/MENU on the GO-Super Gamepad */
+    case BTN_TRIGGER_HAPPY3:
+    case BTN_THUMBL: if (press) { live_mode = live_mode == LIVE_GRID ? LIVE_MACRO : LIVE_GRID; live_dirty = 1; logmsg("live: mode %s\\n", live_mode == LIVE_GRID ? "GRID" : "MACRO"); } break; /* L3: grid/macro (v21: 0x2c2 = L3 on the GO-Super Gamepad) */
+    case BTN_TRIGGER_HAPPY4:
+    case BTN_THUMBR: if (press) { panel_press_button(B_FX); sched_release_button(B_FX, now_ms + 50); logmsg("live: FX page (ECHO)\\n"); } break; /* R3: ECHO page (v21: 0x2c3 = R3 on the GO-Super Gamepad) */""")
+# Gamepad detection: a pad that only sent the TRIGGER_HAPPY codes
+# must still classify as a gamepad (this one also sends the standard
+# codes, so it was already classified; this is belt and braces).
+rep("""    *gamepad = ev_bit(keybits, BTN_DPAD_UP) || ev_bit(keybits, BTN_DPAD_DOWN) ||
+               ev_bit(keybits, BTN_DPAD_LEFT) || ev_bit(keybits, BTN_DPAD_RIGHT) ||
+               ev_bit(keybits, BTN_SOUTH) || ev_bit(keybits, BTN_EAST) ||
+               ev_bit(keybits, BTN_NORTH) || ev_bit(keybits, BTN_WEST) ||
+               ev_bit(keybits, BTN_TL) || ev_bit(keybits, BTN_TR) ||
+               ev_bit(keybits, BTN_TL2) || ev_bit(keybits, BTN_TR2) ||
+               ev_bit(keybits, BTN_THUMBL) || ev_bit(keybits, BTN_THUMBR) ||
+               ev_bit(keybits, BTN_START) || ev_bit(keybits, BTN_SELECT) ||
+               ev_bit(keybits, BTN_MODE);""",
+"""    /* v21: the GO-Super Gamepad's system buttons (BTN_TRIGGER_HAPPY1..5)
+     * count as gamepad buttons too. */
+    *gamepad = ev_bit(keybits, BTN_DPAD_UP) || ev_bit(keybits, BTN_DPAD_DOWN) ||
+               ev_bit(keybits, BTN_DPAD_LEFT) || ev_bit(keybits, BTN_DPAD_RIGHT) ||
+               ev_bit(keybits, BTN_SOUTH) || ev_bit(keybits, BTN_EAST) ||
+               ev_bit(keybits, BTN_NORTH) || ev_bit(keybits, BTN_WEST) ||
+               ev_bit(keybits, BTN_TL) || ev_bit(keybits, BTN_TR) ||
+               ev_bit(keybits, BTN_TL2) || ev_bit(keybits, BTN_TR2) ||
+               ev_bit(keybits, BTN_THUMBL) || ev_bit(keybits, BTN_THUMBR) ||
+               ev_bit(keybits, BTN_START) || ev_bit(keybits, BTN_SELECT) ||
+               ev_bit(keybits, BTN_MODE) || ev_bit(keybits, BTN_TRIGGER_HAPPY1) ||
+               ev_bit(keybits, BTN_TRIGGER_HAPPY2) || ev_bit(keybits, BTN_TRIGGER_HAPPY3) ||
+               ev_bit(keybits, BTN_TRIGGER_HAPPY4) || ev_bit(keybits, BTN_TRIGGER_HAPPY5);""")
+# Script actions for the GO-Super codes, through the same real ev_key
+# path — the headless proof drives these, since they are the codes
+# the device actually sends. The BTN_START/BTN_SELECT actions stay.
+rep("""        if (!done && !strcmp(act, "start")) { script_add(ms, 18, BTN_START, 0); script_add(ms + 100, 19, BTN_START, 0); done = 1; }   /* v20: evdev START (press, release 100 ms later) */
+        if (!done && !strcmp(act, "select")) { script_add(ms, 18, BTN_SELECT, 0); script_add(ms + 100, 19, BTN_SELECT, 0); done = 1; }   /* v20: evdev SELECT */""",
+"""        if (!done && !strcmp(act, "start")) { script_add(ms, 18, BTN_START, 0); script_add(ms + 100, 19, BTN_START, 0); done = 1; }   /* v20: evdev START (press, release 100 ms later) */
+        if (!done && !strcmp(act, "select")) { script_add(ms, 18, BTN_SELECT, 0); script_add(ms + 100, 19, BTN_SELECT, 0); done = 1; }   /* v20: evdev SELECT */
+        /* v21: the GO-Super Gamepad's own codes (0x2c0..0x2c4) through
+         * the same real ev_key path. */
+        if (!done && !strcmp(act, "gstart")) { script_add(ms, 18, BTN_TRIGGER_HAPPY2, 0); script_add(ms + 100, 19, BTN_TRIGGER_HAPPY2, 0); done = 1; }   /* v21: GO-Super START (0x2c1) */
+        if (!done && !strcmp(act, "gselect")) { script_add(ms, 18, BTN_TRIGGER_HAPPY1, 0); script_add(ms + 100, 19, BTN_TRIGGER_HAPPY1, 0); done = 1; }   /* v21: GO-Super SELECT (0x2c0) */
+        if (!done && !strcmp(act, "gmenu")) { script_add(ms, 18, BTN_TRIGGER_HAPPY5, 0); script_add(ms + 100, 19, BTN_TRIGGER_HAPPY5, 0); done = 1; }   /* v21: GO-Super FN/MENU (0x2c4) */
+        if (!done && !strcmp(act, "gl3")) { script_add(ms, 18, BTN_TRIGGER_HAPPY3, 0); script_add(ms + 100, 19, BTN_TRIGGER_HAPPY3, 0); done = 1; }   /* v21: GO-Super L3 (0x2c2) */
+        if (!done && !strcmp(act, "gr3")) { script_add(ms, 18, BTN_TRIGGER_HAPPY4, 0); script_add(ms + 100, 19, BTN_TRIGGER_HAPPY4, 0); done = 1; }   /* v21: GO-Super R3 (0x2c3) */""")
+rep("""        case 18: ev_key(script_evs[i].a, 1); break;   /* v20: evdev key press (start/select) */""",
+"""        case 18: ev_key(script_evs[i].a, 1); break;   /* v20: evdev key press (start/select; v21: gstart/gselect/gmenu/gl3/gr3 too) */""")
 
 OUT.write_text(host)
 print(f"wrote {OUT} ({OUT.stat().st_size} bytes)")

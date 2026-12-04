@@ -2194,6 +2194,149 @@ int main(void)
         stub_playing = 1; stub_autoplay_on = 0;
     }
 
+    /* --- v21: the GO-Super Gamepad's system buttons (0x2c0..0x2c4) --- */
+    {
+        idle_active = 0;
+        vis_active = 0; hooks_active = 0; calib_active = 0; stub_page = 16;
+        quit_confirm_armed = 0; quit_flag = 0; quit_cause = NULL;
+        buttons_held = 0; buttons_want = 0; held_buttons = 0;
+        stub_playing = 1; stub_autoplay_on = 1; stub_autoplay_stop_calls = 0;
+        stub_autoplay_start_calls = 0;
+        now_ms = 1000;
+        /* 0x2c1 (START) presses B_PLAY, exactly like BTN_START —
+         * including the AUTO PLAY off on stop. */
+        ev_key(BTN_TRIGGER_HAPPY2, 1);
+        CHECK((buttons_held & (1u << B_PLAY)) != 0, "v21 map: 0x2c1 (START) presses B_PLAY");
+        CHECK(stub_autoplay_stop_calls == 1, "v21 map: 0x2c1 (START) while playing with AUTO PLAY on turns AUTO PLAY off");
+        ev_key(BTN_TRIGGER_HAPPY2, 0);
+        plat_buttons_sync();
+        CHECK((buttons_held & (1u << B_PLAY)) == 0, "v21 map: 0x2c1 (START) release applies after the sample");
+        buttons_held = 0; buttons_want = 0; held_buttons = 0;
+        /* 0x2c0 (SELECT) presses B_SAVE, like BTN_SELECT. */
+        ev_key(BTN_TRIGGER_HAPPY1, 1);
+        CHECK((buttons_held & (1u << B_SAVE)) != 0, "v21 map: 0x2c0 (SELECT) presses B_SAVE");
+        ev_key(BTN_TRIGGER_HAPPY1, 0);
+        plat_buttons_sync();
+        CHECK((buttons_held & (1u << B_SAVE)) == 0, "v21 map: 0x2c0 (SELECT) release applies after the sample");
+        buttons_held = 0; buttons_want = 0; held_buttons = 0;
+        /* the standard codes still work (a pad that sends them, e.g. ArkOS). */
+        ev_key(BTN_START, 1);
+        CHECK((buttons_held & (1u << B_PLAY)) != 0, "v21 map: BTN_START still presses B_PLAY");
+        ev_key(BTN_START, 0);
+        ev_key(BTN_SELECT, 1);
+        CHECK((buttons_held & (1u << B_SAVE)) != 0, "v21 map: BTN_SELECT still presses B_SAVE");
+        ev_key(BTN_SELECT, 0);
+        plat_buttons_sync();
+        buttons_held = 0; buttons_want = 0; held_buttons = 0;
+        /* the dual press on the GO-Super codes arms and quits, like
+         * the standard codes — and a single one never arms. */
+        ev_key(BTN_TRIGGER_HAPPY2, 1);
+        ev_key(BTN_TRIGGER_HAPPY1, 1);
+        CHECK(quit_confirm_armed == 1 && quit_flag == 0, "v21 quit: first 0x2c1+0x2c0 dual press arms, does not quit");
+        CHECK(quit_confirm_until == 1000 + 5000, "v21 quit: the GO-Super arm window is 5 s (until %u)", quit_confirm_until);
+        ev_key(BTN_TRIGGER_HAPPY2, 0);
+        ev_key(BTN_TRIGGER_HAPPY1, 0);
+        CHECK(quit_confirm_armed == 1, "v21 quit: releasing the GO-Super pair does not cancel the confirmation");
+        now_ms = 2000;
+        ev_key(BTN_TRIGGER_HAPPY2, 1);
+        ev_key(BTN_TRIGGER_HAPPY1, 1);
+        CHECK(quit_flag == 1 && quit_cause && !strcmp(quit_cause, "START+SELECT"),
+              "v21 quit: second 0x2c1+0x2c0 dual press within 5 s quits (cause %s)", quit_cause ? quit_cause : "?");
+        quit_flag = 0; quit_cause = NULL; quit_confirm_armed = 0;
+        buttons_held = 0; buttons_want = 0; held_buttons = 0;
+        now_ms = 3000;
+        ev_key(BTN_TRIGGER_HAPPY2, 1);
+        ev_key(BTN_TRIGGER_HAPPY2, 0);
+        CHECK(quit_confirm_armed == 0, "v21 quit: a lone 0x2c1 (START) never arms");
+        ev_key(BTN_TRIGGER_HAPPY1, 1);
+        ev_key(BTN_TRIGGER_HAPPY1, 0);
+        CHECK(quit_confirm_armed == 0, "v21 quit: a lone 0x2c0 (SELECT) never arms");
+        buttons_held = 0; buttons_want = 0; held_buttons = 0;
+        /* FN (0x2c4) cancels the confirmation (it is other input)
+         * and fires B_GLO, like BTN_MODE. */
+        now_ms = 4000;
+        ev_key(BTN_TRIGGER_HAPPY2, 1);
+        ev_key(BTN_TRIGGER_HAPPY1, 1);
+        CHECK(quit_confirm_armed == 1, "v21 quit: re-arm for the FN cancel test");
+        ev_key(BTN_TRIGGER_HAPPY2, 0);
+        ev_key(BTN_TRIGGER_HAPPY1, 0);
+        buttons_held = 0; buttons_want = 0; held_buttons = 0;
+        ev_key(BTN_TRIGGER_HAPPY5, 1);
+        CHECK(quit_confirm_armed == 0, "v21 quit: 0x2c4 (FN) cancels the confirmation");
+        CHECK((buttons_held & (1u << B_GLO)) != 0, "v21 map: 0x2c4 (FN) presses B_GLO");
+        ev_key(BTN_TRIGGER_HAPPY5, 0);
+        plat_buttons_sync();
+        CHECK((buttons_held & (1u << B_GLO)) == 0, "v21 map: 0x2c4 (FN) release applies after the sample");
+        buttons_held = 0; buttons_want = 0; held_buttons = 0;
+        /* L3 (0x2c2) toggles GRID/MACRO, like BTN_THUMBL. */
+        live_mode = LIVE_GRID;
+        ev_key(BTN_TRIGGER_HAPPY3, 1);
+        CHECK(live_mode == LIVE_MACRO, "v21 map: 0x2c2 (L3) toggles GRID -> MACRO");
+        ev_key(BTN_TRIGGER_HAPPY3, 0);
+        ev_key(BTN_TRIGGER_HAPPY3, 1);
+        CHECK(live_mode == LIVE_GRID, "v21 map: 0x2c2 (L3) toggles MACRO -> GRID");
+        ev_key(BTN_TRIGGER_HAPPY3, 0);
+        /* R3 (0x2c3) jumps to the ECHO page, like BTN_THUMBR. */
+        ev_key(BTN_TRIGGER_HAPPY4, 1);
+        CHECK((buttons_held & (1u << B_FX)) != 0, "v21 map: 0x2c3 (R3) presses B_FX (ECHO jump)");
+        ev_key(BTN_TRIGGER_HAPPY4, 0);
+        plat_buttons_sync();
+        buttons_held = 0; buttons_want = 0; held_buttons = 0;
+        /* CALIB names the GO-Super codes. */
+        CHECK(calib_key_name(0x2c0) && !strcmp(calib_key_name(0x2c0), "SELECT"), "v21 calib: 0x2c0 is named SELECT");
+        CHECK(calib_key_name(0x2c1) && !strcmp(calib_key_name(0x2c1), "START"), "v21 calib: 0x2c1 is named START");
+        CHECK(calib_key_name(0x2c2) && !strcmp(calib_key_name(0x2c2), "L3"), "v21 calib: 0x2c2 is named L3");
+        CHECK(calib_key_name(0x2c3) && !strcmp(calib_key_name(0x2c3), "R3"), "v21 calib: 0x2c3 is named R3");
+        CHECK(calib_key_name(0x2c4) && !strcmp(calib_key_name(0x2c4), "MENU"), "v21 calib: 0x2c4 is named MENU");
+        /* CALIB records a GO-Super press with its code, and the page
+         * renders it (the event row draws). The list caps at 18, so
+         * check the newest slot, not the count. */
+        calib_open();
+        ev_key(BTN_TRIGGER_HAPPY2, 1);
+        CHECK(calib_evs[calib_nev - 1].code == BTN_TRIGGER_HAPPY2 && calib_evs[calib_nev - 1].value == 1,
+              "v21 calib: a 0x2c1 press is recorded with its code");
+        ev_key(BTN_TRIGGER_HAPPY2, 0);
+        memset(frame640, 0, sizeof frame640);
+        render_calib();
+        int calib_px = 0;
+        for (int i = 0; i < 640 * 480; i++) if (frame640[i]) calib_px++;
+        CHECK(calib_px > 100, "v21 calib: the page renders with the recorded event (got %d px)", calib_px);
+        calib_close();
+        /* a pad that only sends the TRIGGER_HAPPY codes still
+         * classifies as a gamepad. */
+        memset(kb, 0, sizeof kb);
+        set_bit(kb, BTN_TRIGGER_HAPPY1);
+        set_bit(kb, BTN_TRIGGER_HAPPY2);
+        ev_classify(kb, ab, &gamepad, &keyboard, &anykey, &hasabs);
+        CHECK(gamepad == 1, "v21 classify: TRIGGER_HAPPY-only bits -> gamepad");
+        /* the script actions drive the GO-Super codes through the
+         * real ev_key path (the headless proof uses them). */
+        n_script_evs = 0;
+        script_parse("0:gstart,0:gselect,1000:gstart,1000:gselect");
+        CHECK(n_script_evs == 8, "v21 script: \"gstart\"/\"gselect\" parse to 8 events (got %d)", n_script_evs);
+        quit_flag = 0; quit_cause = NULL; quit_confirm_armed = 0;
+        buttons_held = 0; buttons_want = 0; held_buttons = 0;
+        stub_playing = 1; stub_autoplay_on = 1;
+        now_ms = 0;
+        script_apply(0);
+        CHECK(quit_confirm_armed == 1 && quit_flag == 0, "v21 script: the first GO-Super dual press arms (no quit)");
+        now_ms = 1000;
+        script_apply(1000);
+        CHECK(quit_flag == 1, "v21 script: the second GO-Super dual press within 5 s quits");
+        quit_flag = 0; quit_cause = NULL; quit_confirm_armed = 0;
+        buttons_held = 0; buttons_want = 0; held_buttons = 0;
+        n_script_evs = 0;
+        script_parse("0:gmenu,0:gl3,0:gr3");
+        CHECK(n_script_evs == 6, "v21 script: \"gmenu\"/\"gl3\"/\"gr3\" parse to 6 events (got %d)", n_script_evs);
+        live_mode = LIVE_GRID;
+        script_apply(0);
+        CHECK((buttons_held & (1u << B_GLO)) != 0, "v21 script: \"gmenu\" presses B_GLO");
+        CHECK(live_mode == LIVE_MACRO, "v21 script: \"gl3\" toggles GRID -> MACRO");
+        CHECK((buttons_held & (1u << B_FX)) != 0, "v21 script: \"gr3\" presses B_FX");
+        buttons_held = 0; buttons_want = 0; held_buttons = 0;
+        stub_playing = 1; stub_autoplay_on = 0;
+    }
+
     printf(failures ? "%d FAILURES\n" : "all tests passed\n", failures);
     return failures ? 1 : 0;
 }

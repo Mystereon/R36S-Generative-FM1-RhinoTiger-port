@@ -1,8 +1,49 @@
-# RhinoTiger on the R36S (KNULLI port) — v20 (two-step quit, play/pause indicator)
+# RhinoTiger on the R36S (KNULLI port) — v21 (the button-reading fix)
 
 Generative psytrance firmware **RhinoTiger v1.2** by hacha, running on the
 R36S. It plays by itself — dark psy to hi-tech, 8 worlds, 4 macros — and
 you steer it with the R36S controls.
+
+## What's new in v21 — please read
+
+v21 is v20 with one change, and it is the one that matters most: the
+buttons finally work. Same engine, same hooks, same AUTO PLAY, same 26
+VIS modes, same CALIB page, same two-step quit and play indicator —
+the music itself is unchanged, but START now stops and starts the
+music, and START+SELECT now quits.
+
+**The fault, and the fix.** The R36S's own gamepad does not send the
+standard button codes for its system buttons. START, SELECT, the FN
+button and the two stick clicks arrive as BTN_TRIGGER_HAPPY codes
+(0x2c0–0x2c4), which the port was not reading — so on the device,
+START did nothing and START+SELECT never fired, even though every
+other button worked. The v20 CALIB log proved it (the "unmapped
+EV_KEY" lines), and the CALIB page showed the codes with no names.
+v21 maps those codes to the same actions as the standard ones:
+
+- 0x2c1 = **START** — stops/starts the music (the play/pause toggle)
+- 0x2c0 = **SELECT** — saves on GLOBAL, and the second half of the quit
+- 0x2c4 = **FN** — the menu/glow button
+- 0x2c2 = **L3** (left stick click) — toggles GRID/MACRO on the ECHO page
+- 0x2c3 = **R3** (right stick click) — jumps to the ECHO page
+
+The standard codes (BTN_START, BTN_SELECT, BTN_MODE, BTN_THUMBL,
+BTN_THUMBR) are still mapped too, so the port still works on a device
+that sends them. CALIB now names these buttons — START, SELECT, MENU,
+L3, R3 — instead of bare codes, so the page reads properly.
+
+**Please check L3 and R3.** The START, SELECT and FN assignments are
+certain (FN was confirmed on the device). The L3/R3 pair (0x2c2/0x2c3)
+is the one to confirm: press the left stick in and the grid/macro
+mode should toggle; press the right stick in and the ECHO page should
+open. If they feel swapped, or one of them does nothing, say so and
+it is a one-line fix.
+
+**What to try first.** Press START once: the music stops and the
+indicator shows the red circle + STOPPED. Press it again: the music
+restarts, green triangle + PLAYING. Hold START+SELECT: the red
+confirmation box appears ("PRESS START+SELECT AGAIN TO QUIT"); press
+them again within 5 seconds and you are back at the Ports menu.
 
 ## What's new in v20 — please read
 
@@ -34,16 +75,12 @@ green triangle + "PLAYING" while the engine plays, a red circle +
 tells the truth even when the START button does not. The toggle input
 is still START itself, once the button-reading fix below lands.
 
-**START (PLAY) — the button-reading fix still waits for the CALIB
-log.** The two-step quit and the indicator above both depend on the
-port actually reading START and SELECT, and that is still the open
-fault: on the device, START does not stop/start the music and
-START+SELECT does not quit, because the port is not seeing the
-buttons. The CALIB page (one SELECT right past HOOKS) is the
-diagnostic — open it, press START and SELECT, and send the host log
-(the `calib: key START ...` lines and any `unmapped EV_KEY` lines say
-exactly what the buttons emit). The mapping fix will follow from
-that log; nothing was guessed here.
+**START (PLAY) — fixed in v21.** The two-step quit and the indicator
+above both depend on the port actually reading START and SELECT, and
+in v20 that was still the open fault: on the device, START did not
+stop/start the music and START+SELECT did not quit, because the port
+was not seeing the buttons. v21 is the fix for exactly that — see
+"What's new in v21" above.
 
 ## What's new in v19 — please read
 

@@ -1,8 +1,8 @@
 #!/bin/bash
-# WARP for the R36S (KNULLI) — launcher, v20 (NATIVE, 26 VIS modes, WARP splash,
+# WARP for the R36S (KNULLI) — launcher, v21 (NATIVE, 26 VIS modes, WARP splash,
 # real-music hooks at full speed — 24 hooks, CALIB page, global tempo 50..250 BPM,
 # USB MIDI clock out when the kernel offers a MIDI device, two-step quit,
-# play/pause indicator).
+# play/pause indicator, GO-Super button mapping).
 # now says WARP and the splash is the WARP globe, but the folder and
 # .sh keep the RhinoTiger names (the settings file path and the
 # install steps depend on them).

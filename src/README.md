@@ -1,4 +1,4 @@
-# rhinotiger-host v20 — harness + native engine source
+# rhinotiger-host v21 — harness + native engine source
 
 `host.c` is the whole harness, assembled from the parts by
 `assemble_host.py` — **never edit `host.c` directly**; edit a part
@@ -9,7 +9,7 @@ reproducible). `build.sh` builds it:
 ```
 ./build.sh          # native x86_64  -> build/host-x86_64
 ./build.sh arm64    # aarch64, DYNAMIC (links libasound.so.2) -> build/host-aarch64
-./build.sh test     # 493 regression tests -> build/test_evdev
+./build.sh test     # 528 regression tests -> build/test_evdev
 ```
 
 Needs only a C compiler + libasound (native) or the bundled
@@ -20,6 +20,52 @@ Pillow) from the Barlow fonts in `rt/base/assets/fonts/`. The
 WARP splash header (`generated/warp_splash.h`) is bundled the
 same way; if it is missing, `build.sh` regenerates it with
 `tools/gen_splash.py` from `warp-logo-indy-640x480.png`.
+
+## v21 (2026-12-04) — the button-reading fix (GO-Super mapping)
+
+One change on top of v20. Same engine, same hooks, same AUTO PLAY,
+same 26 VIS modes, same CALIB page, same two-step quit, same play
+indicator — the music itself is unchanged.
+
+The device log showed the fault: the R36S's gamepad ("GO-Super
+Gamepad", /dev/input/event2) sends its system buttons as
+BTN_TRIGGER_HAPPY codes, not the standard codes, and the host's
+`ev_key` handler did not map them — so START/SELECT/FN/L3/R3 were
+logged as `input: unmapped EV_KEY code 0x2c0..0x2c4` and dropped.
+The mapping (`assemble_host.py` v21 reps + `part_calib.c`):
+
+- 0x2c0 (704, BTN_TRIGGER_HAPPY1) → SELECT → B_SAVE + quit bit 1
+  (same action as BTN_SELECT 0x13a).
+- 0x2c1 (705, BTN_TRIGGER_HAPPY2) → START → B_PLAY + quit bit 0
+  (same action as BTN_START 0x13b).
+- 0x2c2 (706, BTN_TRIGGER_HAPPY3) → L3 → GRID/MACRO toggle (same
+  action as BTN_THUMBL).
+- 0x2c3 (707, BTN_TRIGGER_HAPPY4) → R3 → ECHO page jump (same
+  action as BTN_THUMBR).
+- 0x2c4 (708, BTN_TRIGGER_HAPPY5) → FN/MENU → B_GLO (same action
+  as BTN_MODE).
+
+Both the press and the release go through the same path
+(`panel_press`/`panel_release`, the `held_buttons` quit bits). The
+standard codes stay mapped alongside, so the port still works on a
+device that sends them. The quit-confirm cancel check now exempts
+0x2c0/0x2c1 as well as BTN_START/BTN_SELECT (a lone GO-Super START
+or SELECT while armed is part of the dual-press dance, not a
+cancel); 0x2c4 still cancels. The CALIB name table gained all five
+codes (START/SELECT/L3/R3/MENU). The `ev_classify` gamepad check
+gained the five TRIGGER_HAPPY bits (belt and braces — the device
+also sends standard codes so it already classified). New script
+actions `gstart`/`gselect`/`gmenu`/`gl3`/`gr3` (kinds 18/19 with
+the HAPPY codes, press + release 100 ms later) drive the real
+`ev_key` path for the headless proof; the existing `start`/`select`
+actions (BTN_START/BTN_SELECT) are kept.
+
+Confidence: START/SELECT/FN are high (FN confirmed on the device;
+START/SELECT from pocket-clawd + GrainBrick/SDL ordering agreeing,
+anchored by FN=708). L3/R3 (0x2c2/0x2c3) are medium — the same
+ordering (SDL leftstick:b14/rightstick:b15) plus both codes
+appearing in the device log alongside stick deflections — and are
+the assignment to confirm on the device.
 
 ## v20 (2026-12-03) — two-step quit, play/pause indicator
 

@@ -4992,6 +4992,13 @@ static const char *calib_key_name(int code)
     case BTN_MODE: return "MENU";
     case BTN_THUMBL: return "L3";
     case BTN_THUMBR: return "R3";
+    /* v21: the GO-Super Gamepad's system buttons (0x2c0..0x2c4) — named
+     * here so CALIB shows START/SELECT/MENU/L3/R3 instead of bare codes. */
+    case BTN_TRIGGER_HAPPY1: return "SELECT";
+    case BTN_TRIGGER_HAPPY2: return "START";
+    case BTN_TRIGGER_HAPPY3: return "L3";
+    case BTN_TRIGGER_HAPPY4: return "R3";
+    case BTN_TRIGGER_HAPPY5: return "MENU";
     case BTN_DPAD_UP: return "D-UP";
     case BTN_DPAD_DOWN: return "D-DOWN";
     case BTN_DPAD_LEFT: return "D-LEFT";
@@ -6876,6 +6883,8 @@ static int ev_bit(const unsigned long *bits, int code)
 static void ev_classify(const unsigned long *keybits, const unsigned long *absbits,
                         int *gamepad, int *keyboard, int *anykey, int *hasabs)
 {
+    /* v21: the GO-Super Gamepad's system buttons (BTN_TRIGGER_HAPPY1..5)
+     * count as gamepad buttons too. */
     *gamepad = ev_bit(keybits, BTN_DPAD_UP) || ev_bit(keybits, BTN_DPAD_DOWN) ||
                ev_bit(keybits, BTN_DPAD_LEFT) || ev_bit(keybits, BTN_DPAD_RIGHT) ||
                ev_bit(keybits, BTN_SOUTH) || ev_bit(keybits, BTN_EAST) ||
@@ -6884,7 +6893,9 @@ static void ev_classify(const unsigned long *keybits, const unsigned long *absbi
                ev_bit(keybits, BTN_TL2) || ev_bit(keybits, BTN_TR2) ||
                ev_bit(keybits, BTN_THUMBL) || ev_bit(keybits, BTN_THUMBR) ||
                ev_bit(keybits, BTN_START) || ev_bit(keybits, BTN_SELECT) ||
-               ev_bit(keybits, BTN_MODE);
+               ev_bit(keybits, BTN_MODE) || ev_bit(keybits, BTN_TRIGGER_HAPPY1) ||
+               ev_bit(keybits, BTN_TRIGGER_HAPPY2) || ev_bit(keybits, BTN_TRIGGER_HAPPY3) ||
+               ev_bit(keybits, BTN_TRIGGER_HAPPY4) || ev_bit(keybits, BTN_TRIGGER_HAPPY5);
     *keyboard = ev_bit(keybits, KEY_A);
     *anykey = 0;
     for (int i = 0; i < EV_KEY_LONGS; i++) if (keybits[i]) { *anykey = 1; break; }
@@ -7004,12 +7015,18 @@ static void ev_key(int code, int value)
     /* v20: two-step quit — any input other than the START/SELECT
      * dual press cancels the confirmation (a lone START or SELECT
      * is part of the dual-press dance, not a cancel). */
-    if (quit_confirm_armed && press && code != BTN_START && code != BTN_SELECT)
+    /* v21: the GO-Super Gamepad sends START/SELECT as
+     * BTN_TRIGGER_HAPPY2/1 (0x2c1/0x2c0) — a lone press of either is
+     * part of the dual-press dance, not a cancel, exactly like the
+     * standard codes. Any other press (including FN, 0x2c4) cancels. */
+    if (quit_confirm_armed && press && code != BTN_START && code != BTN_SELECT && code != BTN_TRIGGER_HAPPY1 && code != BTN_TRIGGER_HAPPY2)
         quit_cancel("other input");
     int bit = 0;
     switch (code) {
-    case BTN_START: bit = 1u << 0; if (press) panel_press_button(B_PLAY); else if (release) panel_release_button(B_PLAY); break;
-    case BTN_SELECT: bit = 1u << 1; if (press) panel_press_button(B_SAVE); else if (release) panel_release_button(B_SAVE); break;
+    case BTN_TRIGGER_HAPPY2:
+    case BTN_START: bit = 1u << 0; if (press) panel_press_button(B_PLAY); else if (release) panel_release_button(B_PLAY); break;   /* v21: 0x2c1 = START on the GO-Super Gamepad */
+    case BTN_TRIGGER_HAPPY1:
+    case BTN_SELECT: bit = 1u << 1; if (press) panel_press_button(B_SAVE); else if (release) panel_release_button(B_SAVE); break;   /* v21: 0x2c0 = SELECT on the GO-Super Gamepad */
     case BTN_SOUTH: if (calib_active) { if (press) calib_clear(); break; } if (vis_active) { if (press) vis_mode_cycle(); break; } if (hooks_active) { if (press) hooks_rotate_toggle(); break; } if (press) live_press(0, live_cursor); else if (release) live_release(0); break; /* A -> cursor cell (on CALIB: clear the event list, on VIS: cycle the visual mode, on HOOKS: toggle ROTATE, no note) */
     case BTN_EAST:  if (press) live_press(1, 1); else if (release) live_release(1); break;   /* B -> FX 1 (G3) */
     case BTN_NORTH: if (press) live_press(2, 2); else if (release) live_release(2); break;   /* X -> FX 2 (A3) */
@@ -7018,9 +7035,12 @@ static void ev_key(int code, int value)
     case BTN_TR:    if (press) panel_enc(E_ALGO, +1); break;
     case BTN_TL2:   if (press) knob_select_prev(); break;   /* v13: L2 = previous knob (octave +/- removed) */
     case BTN_TR2:   if (press) knob_select_next(); break;   /* v13: R2 = next knob */
-    case BTN_MODE:  if (press) panel_press_button(B_GLO); else if (release) panel_release_button(B_GLO); break;
-    case BTN_THUMBL: if (press) { live_mode = live_mode == LIVE_GRID ? LIVE_MACRO : LIVE_GRID; live_dirty = 1; logmsg("live: mode %s\n", live_mode == LIVE_GRID ? "GRID" : "MACRO"); } break; /* L3: grid/macro */
-    case BTN_THUMBR: if (press) { panel_press_button(B_FX); sched_release_button(B_FX, now_ms + 50); logmsg("live: FX page (ECHO)\n"); } break; /* R3: ECHO page */
+    case BTN_TRIGGER_HAPPY5:
+    case BTN_MODE:  if (press) panel_press_button(B_GLO); else if (release) panel_release_button(B_GLO); break;   /* v21: 0x2c4 = FN/MENU on the GO-Super Gamepad */
+    case BTN_TRIGGER_HAPPY3:
+    case BTN_THUMBL: if (press) { live_mode = live_mode == LIVE_GRID ? LIVE_MACRO : LIVE_GRID; live_dirty = 1; logmsg("live: mode %s\n", live_mode == LIVE_GRID ? "GRID" : "MACRO"); } break; /* L3: grid/macro (v21: 0x2c2 = L3 on the GO-Super Gamepad) */
+    case BTN_TRIGGER_HAPPY4:
+    case BTN_THUMBR: if (press) { panel_press_button(B_FX); sched_release_button(B_FX, now_ms + 50); logmsg("live: FX page (ECHO)\n"); } break; /* R3: ECHO page (v21: 0x2c3 = R3 on the GO-Super Gamepad) */
     case BTN_DPAD_LEFT:  if (press && !hostpage_select_enc(-1)) panel_enc(E_SELECT, -1); break;   /* v15: GLOBAL -> VIS -> HOOKS */
     case BTN_DPAD_RIGHT: if (press && !hostpage_select_enc(+1)) panel_enc(E_SELECT, +1); break;
     case BTN_DPAD_UP:    if (press && !hooks_cycle_enc(+1)) panel_enc(E_PRESET, +1); break;   /* v15: on HOOKS, cycle the hook */
@@ -7295,6 +7315,13 @@ static void script_parse(const char *s)
         if (!done && !strcmp(act, "calib")) { script_add(ms, 17, 0, 0); done = 1; }   /* v19: open the CALIB page */
         if (!done && !strcmp(act, "start")) { script_add(ms, 18, BTN_START, 0); script_add(ms + 100, 19, BTN_START, 0); done = 1; }   /* v20: evdev START (press, release 100 ms later) */
         if (!done && !strcmp(act, "select")) { script_add(ms, 18, BTN_SELECT, 0); script_add(ms + 100, 19, BTN_SELECT, 0); done = 1; }   /* v20: evdev SELECT */
+        /* v21: the GO-Super Gamepad's own codes (0x2c0..0x2c4) through
+         * the same real ev_key path. */
+        if (!done && !strcmp(act, "gstart")) { script_add(ms, 18, BTN_TRIGGER_HAPPY2, 0); script_add(ms + 100, 19, BTN_TRIGGER_HAPPY2, 0); done = 1; }   /* v21: GO-Super START (0x2c1) */
+        if (!done && !strcmp(act, "gselect")) { script_add(ms, 18, BTN_TRIGGER_HAPPY1, 0); script_add(ms + 100, 19, BTN_TRIGGER_HAPPY1, 0); done = 1; }   /* v21: GO-Super SELECT (0x2c0) */
+        if (!done && !strcmp(act, "gmenu")) { script_add(ms, 18, BTN_TRIGGER_HAPPY5, 0); script_add(ms + 100, 19, BTN_TRIGGER_HAPPY5, 0); done = 1; }   /* v21: GO-Super FN/MENU (0x2c4) */
+        if (!done && !strcmp(act, "gl3")) { script_add(ms, 18, BTN_TRIGGER_HAPPY3, 0); script_add(ms + 100, 19, BTN_TRIGGER_HAPPY3, 0); done = 1; }   /* v21: GO-Super L3 (0x2c2) */
+        if (!done && !strcmp(act, "gr3")) { script_add(ms, 18, BTN_TRIGGER_HAPPY4, 0); script_add(ms + 100, 19, BTN_TRIGGER_HAPPY4, 0); done = 1; }   /* v21: GO-Super R3 (0x2c3) */
         if (!done && !strncmp(act, "rotate:", 7)) {   /* v18: rotate:on/off/toggle */
             if (!strcmp(act + 7, "on")) { script_add(ms, 16, 1, 0); done = 1; }
             else if (!strcmp(act + 7, "off")) { script_add(ms, 16, 0, 0); done = 1; }
@@ -7334,7 +7361,7 @@ static void script_apply(uint32_t ms)
         case 15: hook_select(script_evs[i].a); hooks_rotate_auto = 0; break;   /* v15: script "hook:NAME" (a manual pick, not a rotation pick) */
         case 16: if (script_evs[i].a == 2) hooks_rotate_toggle(); else hooks_rotate_set(script_evs[i].a); break;   /* v18: script "rotate:on/off/toggle" */
         case 17: calib_open(); break;   /* v19: script "calib" */
-        case 18: ev_key(script_evs[i].a, 1); break;   /* v20: evdev key press (start/select) */
+        case 18: ev_key(script_evs[i].a, 1); break;   /* v20: evdev key press (start/select; v21: gstart/gselect/gmenu/gl3/gr3 too) */
         case 19: ev_key(script_evs[i].a, 0); break;   /* v20: evdev key release */
         }
         script_evs[i].ms = 0xFFFFFFFFu;   /* v14: fired — never re-fire on a later pass */
@@ -7457,11 +7484,11 @@ int main(int argc, char **argv)
         }
         else if (!strcmp(argv[i], "--help")) {
             printf("usage: %s [--headless SECONDS] [--wav F] [--ppm F] [--audio DEV] [--fb DEV] [--log F] [--no-log] [--safe-video] [--no-audio] [--test-segfault] [--gain G] [--tempo full|tape|auto] [--master V]\n", argv[0]);
-            printf("v20 WARP native: no .rfm1 module file (the engine is compiled in).\n");
+            printf("v21 WARP native: no .rfm1 module file (the engine is compiled in).\n");
             fflush(stdout);
             return 0;
         } else if (argv[i][0] != '-') {
-            fprintf(stderr, "v20 WARP native: no module file — just run %s (a .rfm1 is not used anymore)\n", argv[0]);
+            fprintf(stderr, "v21 WARP native: no module file — just run %s (a .rfm1 is not used anymore)\n", argv[0]);
             return 2;
         }
         else { fprintf(stderr, "unknown option: %s\n", argv[i]); return 2; }
@@ -7526,8 +7553,8 @@ int main(int argc, char **argv)
         *(volatile unsigned char *)0xdead0000UL = 0;
         _exit(42);
     }
-    logmsg("WARP host v20 native starting, pid %d\n", (int)getpid());
-    fprintf(stderr, "WARP host v20 native starting, pid %d\n", (int)getpid());
+    logmsg("WARP host v21 native starting, pid %d\n", (int)getpid());
+    fprintf(stderr, "WARP host v21 native starting, pid %d\n", (int)getpid());
     fflush(stderr);
     /* v18: keep the device awake while the port runs (consoleblank +
      * autosleep off), restored on clean exit. */
@@ -7543,7 +7570,7 @@ int main(int argc, char **argv)
     panel_master(master_arg >= 0 ? master_arg : 4096);
     logmsg("panel ready: master %d, world %d %s\n", panel_master_get(),
            ps_world_now(), ps_world_name(ps_world_now()));
-logmsg("v20: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
+logmsg("v21: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
            tempo_opt == 0 ? "auto" : tempo_opt == 1 ? "full" : "tape",
            panel_master_get());
     /* v19: ONE global tempo, 50..250 BPM, default 136 (the GROOVE
