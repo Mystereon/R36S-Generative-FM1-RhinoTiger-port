@@ -978,6 +978,93 @@ static uint16_t dim565(uint16_t c) { return (uint16_t)((c >> 1) & 0x7BEF); }
 #define C_HELD  0xFDE0u   /* amber: held (momentary) */
 #define C_LATCH 0x07E0u   /* green: latched */
 static const uint16_t ROW_COL[4] = { 0xF800u, 0x07FFu, 0xF81Fu, 0xFFE0u };
+/* v20: play/pause indicator shapes + the two-step quit. The shapes
+ * are shared by the live panel (render_live, below) and the VIS /
+ * HOOKS / CALIB info blocks (part_vis.c / part_hooks.c /
+ * part_calib.c, later in this file), so they live here, next to
+ * frect/fborder/ftext. */
+static void ftri(int x, int y, int w, int h, uint16_t c)
+{
+    /* filled right-pointing triangle: vertical left edge, apex at
+     * mid-height on the right (the "play" glyph). */
+    for (int i = 0; i < h; i++) {
+        int d = 2 * i - (h - 1);
+        if (d < 0) d = -d;
+        int ww = 1 + ((w - 1) * ((h - 1) - d)) / (h - 1);
+        frect(x, y + i, ww, 1, c);
+    }
+}
+static void fdisc(int x, int y, int r, uint16_t c)
+{
+    /* filled disc of radius r centred on (x, y) (the "stop" glyph). */
+    for (int dy = -r; dy <= r; dy++) {
+        int hw = (int)sqrtf((float)(r * r - dy * dy));
+        frect(x - hw, y + dy, 2 * hw + 1, 1, c);
+    }
+}
+/* v20: the play/pause state indicator — a green triangle + PLAYING
+ * while the engine plays, a red circle + STOPPED while it rests.
+ * Drawn in the shared info block on every page (live panel, VIS,
+ * HOOKS, CALIB). The state is the engine's own ps_playing(). */
+static void play_ind_draw(int x, int y, int sc)
+{
+    if (ps_playing()) {
+        ftri(x, y + 1, 5 * sc, 6 * sc, C_LATCH);
+        ftext(x + 8 * sc, y, sc, C_LATCH, "PLAYING");
+    } else {
+        fdisc(x + 3 * sc, y + 3 * sc + 1, 3 * sc, 0xF800u);
+        ftext(x + 8 * sc, y, sc, 0xF800u, "STOPPED");
+    }
+}
+/* v20: two-step quit (KNULLI's normal flow). Holding START+SELECT
+ * together arms a confirmation instead of quitting at once: the
+ * screen shows "PRESS START+SELECT AGAIN TO QUIT", a second dual
+ * press within QUIT_CONFIRM_MS quits cleanly, and any other input
+ * or the window expiring cancels it and returns to normal play.
+ * Cancelling restores the play state (and AUTO PLAY) from before the
+ * first dual press, so arming the confirmation never leaves the
+ * music stopped. */
+#define QUIT_CONFIRM_MS 5000u
+static int quit_confirm_armed;
+static uint32_t quit_confirm_until;
+static int quit_arm_playing;
+static int quit_arm_autoplay;
+static void quit_cancel(const char *why)
+{
+    if (!quit_confirm_armed) return;
+    quit_confirm_armed = 0;
+    logmsg("quit: confirmation cancelled (%s)\n", why);
+    /* restore the transport from before the first dual press: the
+     * START press that armed it toggled play (and, if it was playing
+     * with AUTO PLAY on, turned AUTO PLAY off). Play first (its
+     * press does not touch AUTO PLAY while stopped), then AUTO PLAY. */
+    if (ps_playing() != quit_arm_playing) {
+        panel_press_button(B_PLAY);
+        panel_release_button(B_PLAY);
+        logmsg("quit: play state restored (%s)\n", quit_arm_playing ? "PLAYING" : "STOPPED");
+    }
+    if (quit_arm_autoplay && !r36s_autoplay_on()) {
+        r36s_autoplay_start();
+        logmsg("quit: AUTO PLAY restored\n");
+    }
+}
+static void quit_poll(uint32_t now)
+{
+    if (quit_confirm_armed && (int32_t)(now - quit_confirm_until) >= 0)
+        quit_cancel("timeout");
+}
+static void quit_confirm_draw(void)
+{
+    if (!quit_confirm_armed) return;
+    /* centred box, red border, one line — on top of whatever page
+     * is showing (render_frame calls this after the page render). */
+    const char *msg = "PRESS START+SELECT AGAIN TO QUIT";
+    int mw = ftext_w(msg, 2);
+    int bx = (640 - 460) / 2, by = 200, bw = 460, bh = 60;
+    frect(bx, by, bw, bh, 0x0000u);
+    fborder(bx, by, bw, bh, 2, 0xF800u);
+    ftext((640 - mw) / 2, by + 23, 2, C_TEXT, msg);
+}
 /* REPEAT red, FILTER cyan, SPACE magenta, MOTION yellow */
 
 static void render_live(void)
@@ -1036,7 +1123,7 @@ static void render_live(void)
     ftext(486, hy += 12, 2, C_DIMT, "A PUNCH CELL");
     ftext(486, hy += 12, 2, C_DIMT, "CLICK LATCH");
     ftext(486, hy += 12, 2, C_DIMT, "HOLD MOMENT");
-    ftext(486, hy += 12, 2, C_DIMT, "START+SEL QUIT");
+    ftext(486, hy += 12, 2, C_DIMT, "START+SEL 2x QUIT");   /* v20: two-step quit — press twice */
     /* v13: which knob L2/R2 has chosen (its name in red, matching the
      * knob row above) — also visible when the row overlay cannot draw
      * (logo up, or the knob has no name on this page). */
@@ -1060,6 +1147,10 @@ static void render_live(void)
         battery_text(bb, sizeof bb);
         if (bb[0]) ftext(486, 440, 2, C_TEXT, bb);
     }
+    /* v20: play/pause state indicator, above the battery — visible
+     * on every firmware page (VIS/HOOKS/CALIB draw it in their own
+     * info blocks). */
+    play_ind_draw(486, 420, 2);
     /* v13: the selected knob's name in red on the firmware's knob row
      * (the chosen knob's text goes red). The firmware draws each
      * knob's name at LCD (6+i*59, 194) in FONT_XS; the LCD is copied x2
@@ -1110,24 +1201,29 @@ static void render_frame(void)
      * the HOOKS page owns it while it is on — same host-page pattern
      * as VIS below. The splash replaces the firmware's kanji logo on
      * screen; the firmware's logo timing underneath is untouched. */
-    if (warp_splash_on()) { render_warp_splash(); return; }
+    /* v20: no early returns — the quit confirmation is drawn on top
+     * of every page, so the page render falls through to it. */
+    if (warp_splash_on()) { render_warp_splash(); }
     /* v14: VIS owns the whole frame while it is on — the firmware LCD
      * and the live panel are not drawn. */
-    if (vis_active) { render_vis(); return; }
-    if (hooks_active) { render_hooks(); return; }
-    if (calib_active) { render_calib(); return; }   /* v19: CALIB owns the frame while it is on */
+    else if (vis_active) { render_vis(); }
+    else if (hooks_active) { render_hooks(); }
+    else if (calib_active) { render_calib(); }   /* v19: CALIB owns the frame while it is on */
+    else {
     /* v10: the LCD is r36s_lcd (true RGB565 — lcd_blit already swapped
      * gfx.c's byte-swapped canvas back). Copy it x2 into the left
      * 480x480 of the frame with no further swap: v9 read the wasm
      * LCD buffer raw here, which is why its colours came out R/B
      * swapped. */
-    const uint16_t *lcd = r36s_lcd;
-    for (int y = 0; y < 480; y++) {
-        const uint16_t *src = lcd + (y / 2) * 240;
-        uint16_t *row = frame640 + y * 640;
-        for (int x = 0; x < 480; x++) row[x] = src[x / 2];
+        const uint16_t *lcd = r36s_lcd;
+        for (int y = 0; y < 480; y++) {
+            const uint16_t *src = lcd + (y / 2) * 240;
+            uint16_t *row = frame640 + y * 640;
+            for (int x = 0; x < 480; x++) row[x] = src[x / 2];
+        }
+        render_live();
     }
-    render_live();
+    quit_confirm_draw();   /* v20: two-step quit confirmation, on top of every page */
 }
 /* ------------------------------------------------------------- VIS page (v14) --- */
 /* The visualisation page — added in v14. A HOST-owned page, like the ECHO live
@@ -3906,11 +4002,13 @@ static void render_vis(void)
         ftext(8, 372, 2, C_TEXT, buf);
         /* v18: battery, right of the BPM (nothing when there is no
          * battery node — qemu, or a powered device). */
+        /* v20: play/pause state indicator, right of the battery. */
         {
             char bb[20];
+            int px = 8 + ftext_w(buf, 2) + 16;
             battery_text(bb, sizeof bb);
-            if (bb[0])
-                ftext(8 + ftext_w(buf, 2) + 16, 372, 2, C_TEXT, bb);
+            if (bb[0]) { ftext(px, 372, 2, C_TEXT, bb); px += ftext_w(bb, 2) + 16; }
+            play_ind_draw(px, 372, 2);
         }
         ftext(8, 392, 2, au_on ? C_LATCH : 0xF800u, au_on ? "AUTO PLAY ON" : "AUTO PLAY OFF");
         {
@@ -4729,11 +4827,13 @@ static void render_hooks(void)
         ftext(8, 372, 2, C_TEXT, buf);
         /* v18: battery, right of the BPM (nothing when there is no
          * battery node — qemu, or a powered device). */
+        /* v20: play/pause state indicator, right of the battery. */
         {
             char bb[20];
+            int px = 8 + ftext_w(buf, 2) + 16;
             battery_text(bb, sizeof bb);
-            if (bb[0])
-                ftext(8 + ftext_w(buf, 2) + 16, 372, 2, C_TEXT, bb);
+            if (bb[0]) { ftext(px, 372, 2, C_TEXT, bb); px += ftext_w(bb, 2) + 16; }
+            play_ind_draw(px, 372, 2);
         }
         ftext(8, 392, 2, au_on ? C_LATCH : 0xF800u, au_on ? "AUTO PLAY ON" : "AUTO PLAY OFF");
         {
@@ -5069,7 +5169,9 @@ static void render_calib(void)
             ftext(8, 308 + a * 12, 1, C_TEXT, buf);
         }
     }
-    ftext(8, 448, 1, C_DIMT, "D-PAD L/R PAGE   A CLEAR   START+SEL QUIT");
+    /* v20: play/pause state indicator, above the footer. */
+    play_ind_draw(8, 432, 1);
+    ftext(8, 448, 1, C_DIMT, "D-PAD L/R PAGE   A CLEAR   START+SEL 2x QUIT");   /* v20: two-step quit — press twice */
 }
 /* -------------------------------------------------------- midi (v19) --- */
 /* USB MIDI clock out: the port sends MIDI clock (0xF8, 24 ppq) so
@@ -6899,6 +7001,11 @@ static void ev_key(int code, int value)
      * idle, A cycles the VIS mode and any other input exits idle (and
      * is swallowed). idle_on_input() returns 1 when it consumed it. */
     if (idle_on_input(code, press)) return;
+    /* v20: two-step quit — any input other than the START/SELECT
+     * dual press cancels the confirmation (a lone START or SELECT
+     * is part of the dual-press dance, not a cancel). */
+    if (quit_confirm_armed && press && code != BTN_START && code != BTN_SELECT)
+        quit_cancel("other input");
     int bit = 0;
     switch (code) {
     case BTN_START: bit = 1u << 0; if (press) panel_press_button(B_PLAY); else if (release) panel_release_button(B_PLAY); break;
@@ -6943,7 +7050,21 @@ static void ev_key(int code, int value)
     }
     if (bit) {
         if (press) held_buttons |= bit; else if (release) held_buttons &= ~bit;
-        if ((held_buttons & 0x3u) == 0x3u) { quit_cause = "START+SELECT"; quit_flag = 1; }   /* START+SELECT */
+        /* v20: two-step quit — the first dual press arms a
+         * confirmation, the second (within QUIT_CONFIRM_MS) quits.
+         * The quit itself is unchanged (clean exit, same cause). */
+        if ((held_buttons & 0x3u) == 0x3u) {
+            if (quit_confirm_armed && (int32_t)(now_ms - quit_confirm_until) < 0) {
+                quit_cause = "START+SELECT"; quit_flag = 1;
+            } else {
+                if (quit_confirm_armed) quit_cancel("expired");
+                quit_confirm_armed = 1;
+                quit_confirm_until = now_ms + QUIT_CONFIRM_MS;
+                quit_arm_playing = ps_playing();
+                quit_arm_autoplay = r36s_autoplay_on();
+                logmsg("quit: START+SELECT — press again within %u s to quit\n", QUIT_CONFIRM_MS / 1000u);
+            }
+        }
     }
 }
 static void ev_abs(int code, int value)
@@ -7002,6 +7123,9 @@ static void ev_abs(int code, int value)
     calib_note_abs(code, value, state,
                    ev_abs_min[ev_cur_dev][axis], ev_abs_max[ev_cur_dev][axis],
                    ev_abs_flat[ev_cur_dev][axis], ev_abs_have[ev_cur_dev][axis]);
+    /* v20: two-step quit — a real stick deflection (past the
+     * deadzone) is other input, it cancels the confirmation. */
+    if (quit_confirm_armed && state != 0) quit_cancel("stick");
     /* v19: the left stick is page-dependent now (the 19:47 refinement
      * of the 19:44 remap):
      *  - ECHO in GRID mode: the grid cursor, exactly as in v18 (A
@@ -7107,7 +7231,7 @@ static uint64_t mono_ms(void)
  *          keyN (N=0..26)  enc:ROLE:DELTA (ROLE=select|algo|preset|k1|k2|k3|k4)
  *          master:V (0..1023)  l2 r2 (v13: knob select prev/next)
  * Buttons/keys press at ms and release 50 ms (keys 150 ms) later. */
-struct script_ev { uint32_t ms; int kind; int a; int b; }; /* kind 0 press btn, 1 release btn, 2 press key, 3 release key, 4 enc, 5 master, 6 punch press, 7 punch release, 8 cursor move, 9 L3, 10 R3, 11 L2 (knob prev), 12 R2 (knob next), 13 ppm, 14 vmode (cycle the VIS mode), 15 hook (select hook by index), 16 rotate (set/toggle ROTATE: a 0/1/2 = off/on/toggle), 17 calib (open the CALIB page) */
+struct script_ev { uint32_t ms; int kind; int a; int b; }; /* kind 0 press btn, 1 release btn, 2 press key, 3 release key, 4 enc, 5 master, 6 punch press, 7 punch release, 8 cursor move, 9 L3, 10 R3, 11 L2 (knob prev), 12 R2 (knob next), 13 ppm, 14 vmode (cycle the VIS mode), 15 hook (select hook by index), 16 rotate (set/toggle ROTATE: a 0/1/2 = off/on/toggle), 17 calib (open the CALIB page), 18 evkey press (a=code), 19 evkey release (a=code) */
 static struct script_ev script_evs[256];
 static int n_script_evs;
 static const char *btn_names[NBTN] = { "fx", "sel", "env", "lfo", "edit", "glo", "home", "save", "arp", "seq", "play", "rec", "oct-", "oct+" };
@@ -7169,6 +7293,8 @@ static void script_parse(const char *s)
             if (!done) logmsg("script: unknown hook '%s'\n", act + 5);
         }
         if (!done && !strcmp(act, "calib")) { script_add(ms, 17, 0, 0); done = 1; }   /* v19: open the CALIB page */
+        if (!done && !strcmp(act, "start")) { script_add(ms, 18, BTN_START, 0); script_add(ms + 100, 19, BTN_START, 0); done = 1; }   /* v20: evdev START (press, release 100 ms later) */
+        if (!done && !strcmp(act, "select")) { script_add(ms, 18, BTN_SELECT, 0); script_add(ms + 100, 19, BTN_SELECT, 0); done = 1; }   /* v20: evdev SELECT */
         if (!done && !strncmp(act, "rotate:", 7)) {   /* v18: rotate:on/off/toggle */
             if (!strcmp(act + 7, "on")) { script_add(ms, 16, 1, 0); done = 1; }
             else if (!strcmp(act + 7, "off")) { script_add(ms, 16, 0, 0); done = 1; }
@@ -7208,6 +7334,8 @@ static void script_apply(uint32_t ms)
         case 15: hook_select(script_evs[i].a); hooks_rotate_auto = 0; break;   /* v15: script "hook:NAME" (a manual pick, not a rotation pick) */
         case 16: if (script_evs[i].a == 2) hooks_rotate_toggle(); else hooks_rotate_set(script_evs[i].a); break;   /* v18: script "rotate:on/off/toggle" */
         case 17: calib_open(); break;   /* v19: script "calib" */
+        case 18: ev_key(script_evs[i].a, 1); break;   /* v20: evdev key press (start/select) */
+        case 19: ev_key(script_evs[i].a, 0); break;   /* v20: evdev key release */
         }
         script_evs[i].ms = 0xFFFFFFFFu;   /* v14: fired — never re-fire on a later pass */
     }
@@ -7329,11 +7457,11 @@ int main(int argc, char **argv)
         }
         else if (!strcmp(argv[i], "--help")) {
             printf("usage: %s [--headless SECONDS] [--wav F] [--ppm F] [--audio DEV] [--fb DEV] [--log F] [--no-log] [--safe-video] [--no-audio] [--test-segfault] [--gain G] [--tempo full|tape|auto] [--master V]\n", argv[0]);
-            printf("v19 WARP native: no .rfm1 module file (the engine is compiled in).\n");
+            printf("v20 WARP native: no .rfm1 module file (the engine is compiled in).\n");
             fflush(stdout);
             return 0;
         } else if (argv[i][0] != '-') {
-            fprintf(stderr, "v19 WARP native: no module file — just run %s (a .rfm1 is not used anymore)\n", argv[0]);
+            fprintf(stderr, "v20 WARP native: no module file — just run %s (a .rfm1 is not used anymore)\n", argv[0]);
             return 2;
         }
         else { fprintf(stderr, "unknown option: %s\n", argv[i]); return 2; }
@@ -7398,8 +7526,8 @@ int main(int argc, char **argv)
         *(volatile unsigned char *)0xdead0000UL = 0;
         _exit(42);
     }
-    logmsg("WARP host v19 native starting, pid %d\n", (int)getpid());
-    fprintf(stderr, "WARP host v19 native starting, pid %d\n", (int)getpid());
+    logmsg("WARP host v20 native starting, pid %d\n", (int)getpid());
+    fprintf(stderr, "WARP host v20 native starting, pid %d\n", (int)getpid());
     fflush(stderr);
     /* v18: keep the device awake while the port runs (consoleblank +
      * autosleep off), restored on clean exit. */
@@ -7415,7 +7543,7 @@ int main(int argc, char **argv)
     panel_master(master_arg >= 0 ? master_arg : 4096);
     logmsg("panel ready: master %d, world %d %s\n", panel_master_get(),
            ps_world_now(), ps_world_name(ps_world_now()));
-logmsg("v19: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
+logmsg("v20: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
            tempo_opt == 0 ? "auto" : tempo_opt == 1 ? "full" : "tape",
            panel_master_get());
     /* v19: ONE global tempo, 50..250 BPM, default 136 (the GROOVE
@@ -7460,6 +7588,7 @@ logmsg("v19: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
             calib_poll();   /* v19: a firmware page change closes CALIB */
             hooks_rotate_poll();   /* v18: a new AUTO PLAY chapter picks a random hook */
             idle_poll(now_ms);   /* v18: 60 s no input -> VIS screensaver */
+            quit_poll(now_ms);   /* v20: two-step quit confirmation expires after 5 s */
             /* v13: tempo proof — log the BPM every 5 s of rendered time,
              * so a long run shows it holds the set tempo across world
              * changes and AUTO PLAY chapters (v19: the global tempo,
@@ -7557,7 +7686,7 @@ logmsg("v19: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
     uint64_t last_beat_ms = 0;   /* v12: heartbeat (see loop) */
     int r_measured = 0;
     const double block_ms = (double)APP_BLOCK * 1000.0 / 44100.0;
-    logmsg("interactive: running (START+SELECT quits)\n");
+    logmsg("interactive: running (START+SELECT x2 quits)\n");
     while (!quit_flag) {
         uint64_t wall_now = mono_ms() - t0;
         now_ms = (uint32_t)wall_now;
@@ -7601,6 +7730,7 @@ logmsg("v19: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
         calib_poll();   /* v19: a firmware page change closes CALIB */
         hooks_rotate_poll();   /* v18: a new AUTO PLAY chapter picks a random hook */
         idle_poll(now_ms);   /* v18: 60 s no input -> VIS screensaver */
+        quit_poll(now_ms);   /* v20: two-step quit confirmation expires after 5 s */
         t = mono_ns();
         {
             uint32_t got = native_render(abuf);

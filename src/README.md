@@ -1,4 +1,4 @@
-# rhinotiger-host v18 — harness + native engine source
+# rhinotiger-host v20 — harness + native engine source
 
 `host.c` is the whole harness, assembled from the parts by
 `assemble_host.py` — **never edit `host.c` directly**; edit a part
@@ -9,7 +9,7 @@ reproducible). `build.sh` builds it:
 ```
 ./build.sh          # native x86_64  -> build/host-x86_64
 ./build.sh arm64    # aarch64, DYNAMIC (links libasound.so.2) -> build/host-aarch64
-./build.sh test     # 401 regression tests -> build/test_evdev
+./build.sh test     # 493 regression tests -> build/test_evdev
 ```
 
 Needs only a C compiler + libasound (native) or the bundled
@@ -20,6 +20,93 @@ Pillow) from the Barlow fonts in `rt/base/assets/fonts/`. The
 WARP splash header (`generated/warp_splash.h`) is bundled the
 same way; if it is missing, `build.sh` regenerates it with
 `tools/gen_splash.py` from `warp-logo-indy-640x480.png`.
+
+## v20 (2026-12-03) — two-step quit, play/pause indicator
+
+Two changes on top of v19. Same engine, same hooks, same AUTO PLAY,
+same 26 VIS modes, same CALIB page — the music itself is unchanged.
+
+- **Two-step quit** (`assemble_host.py` v20 reps + `part_main.c`).
+  Holding START+SELECT together no longer quits at once: the first
+  dual press arms a confirmation (`quit_confirm_armed`,
+  `quit_confirm_until = now_ms + QUIT_CONFIRM_MS`, 5000 ms) and
+  `quit_confirm_draw()` puts a centred red-bordered box on top of
+  whatever page is showing ("PRESS START+SELECT AGAIN TO QUIT").
+  A second dual press inside the window quits cleanly with the same
+  cause (`START+SELECT`) and the same clean exit (consoleblank /
+  autosleep, CPU governor, DRM all restored, cause logged). Any other
+  input, or the window expiring, cancels it and returns to normal
+  play: `quit_cancel()` restores the play state (and AUTO PLAY) from
+  before the first dual press, so arming the confirmation by accident
+  never leaves the music stopped — the restore presses B_PLAY only
+  if `ps_playing()` changed, then restarts AUTO PLAY if it was on
+  at arm time (play first, then AUTO PLAY: the B_PLAY press only
+  touches AUTO PLAY while playing). Cancel triggers: any press of a
+  non-START/SELECT key in `ev_key` (a lone START or SELECT is part
+  of the dual-press dance, not a cancel), any real stick deflection
+  in `ev_abs` (state != 0), and `quit_poll(now_ms)` next to
+  `idle_poll` in both main loops (headless + interactive). From the
+  idle screensaver the first dual press just wakes it (swallowed, as
+  the existing idle rule says), then the normal two-step applies.
+  ESC quit unchanged. `render_frame` was restructured from early
+  returns to an if/else-if chain so `quit_confirm_draw()` runs on
+  top of every page (splash, VIS, HOOKS, CALIB, firmware). Help text:
+  "START+SEL QUIT" -> "START+SEL 2x QUIT" (live panel + CALIB
+  footer). Script actions `start` / `select` (kinds 18/19 — an evdev
+  press, release 100 ms later) drive the real evdev path for the
+  headless quit proof.
+- **Play/pause indicator** (`assemble_host.py` v20 reps +
+  `part_vis.c` / `part_hooks.c` / `part_calib.c`). Shared helpers
+  `ftri` (filled right-pointing triangle) and `fdisc` (filled disc)
+  plus `play_ind_draw(x, y, sc)`: a green triangle + "PLAYING" in
+  `C_LATCH` green while the engine plays, a red circle + "STOPPED"
+  in `0xF800` red while it rests. The state is the engine's own
+  `ps_playing()`. Drawn in all four info blocks so it is visible on
+  every page: live panel at (486, 420, sc=2) (above the battery),
+  VIS and HOOKS on the BPM line at y=372 after the battery (x
+  computed dynamically), CALIB at (8, 432, sc=1) above the footer.
+  The toggle input is still START itself, once the button-reading
+  fix lands (part 3, below).
+- **The button-reading fix is NOT in v20.** It waits for the CALIB
+  log from the device (what codes START and SELECT actually emit).
+  Nothing was guessed: the quit and the indicator both depend on
+  the buttons being read, so on the device they only work once part
+  3 lands.
+
+## v19 (2026-12-03) — 13 more VIS modes, CALIB page, stick remap, global tempo, MIDI clock
+
+Five changes on top of v18. Same engine, same hooks, same AUTO PLAY
+— the music itself is unchanged.
+
+- **13 more VIS modes — 26 in all** (`part_vis.c`, now 2,797
+  lines). SYNTHWAVE, RADAR, INVADERS, MAZE, VECTCUBE, HELIX, VORTEX,
+  LISSAJOUS, WARP, WAVEFORM, MILKDROP, MATRIX, CONWAY. A cycles all
+  26 (`VIS_NMODES` 26); the plasma-ball rendering (additive, edges
+  merge) is used for the four LED-cube modes. `vis_polyfill` was
+  added with the modes.
+- **CALIB page** (`part_calib.c`). One SELECT right past HOOKS
+  (GLOBAL -> VIS -> HOOKS -> CALIB). Shows key name + evdev code +
+  PRESS/RELEASE and axis name + raw value + min/max/centre, all
+  fsync-logged; A clears; a firmware page change closes it. Script
+  action `calib` (kind 17).
+- **Stick remap** (the 19:47 refinement). The left stick is
+  page-dependent: ECHO/GRID moves the cursor (MACRO punches);
+  LINE_SEQ steps the line's STYLE (AUTO/SPARSE/RIFF) via the ALGO
+  encoder; everywhere else it punches UP=STAIRS, DOWN=REVERSE,
+  LEFT=TAPE, RIGHT=RISER (sources 4-7, quick flick latches, hold
+  momentary). Right stick Y drives the selected knob's level.
+- **Global tempo 50-250 BPM, default 136** (replaces the v13 pin:
+  `src/patches/tempo-global.patch` — P_TEMPO -86..+114, `au.base`
+  clamped 50-250, chapters inherit `au.base`). Control is the
+  GROOVE page's TEMPO knob.
+- **USB MIDI clock — investigated, verdict: NOT feasible from the
+  port alone on stock KNULLI** (no F_MIDI/g_midi/snd-usb-audio in
+  the 4.4 BSP config — the verdict rests on a proxy config; the
+  launcher now greps `/proc/config.gz` into launch.log so the
+  device's own config settles it). Implemented anyway: clock engine
+  driven by the beat tick (24 ppq, 0xFA start / 0xFC stop) with
+  pluggable output — rawmidi if a device appears, else
+  `midi-clock.bin` (1 MB cap).
 
 ## v18 (2026-12-03) — dark-red border, hook rotation, lush hooks, keep-awake, battery, idle screensaver, stick + START fixes
 

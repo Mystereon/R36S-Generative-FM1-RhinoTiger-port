@@ -1,8 +1,49 @@
-# RhinoTiger on the R36S (KNULLI port) — v19 (13 more VIS modes, CALIB page, stick remap, global tempo, MIDI clock)
+# RhinoTiger on the R36S (KNULLI port) — v20 (two-step quit, play/pause indicator)
 
 Generative psytrance firmware **RhinoTiger v1.2** by hacha, running on the
 R36S. It plays by itself — dark psy to hi-tech, 8 worlds, 4 macros — and
 you steer it with the R36S controls.
+
+## What's new in v20 — please read
+
+v20 is v19 with two changes. Same engine, same hooks, same AUTO PLAY,
+same 26 VIS modes, same CALIB page — the music itself is unchanged, but
+quitting now works the way KNULLI expects, and you can finally see
+whether the music is playing or stopped.
+
+**Two-step quit — START+SELECT, then START+SELECT again.** Quitting
+used to happen the instant you held START+SELECT together, with no
+confirmation — and since START itself is not being read on the device
+yet, it never fired at all. Now the first dual press shows a
+confirmation box in the middle of the screen — "PRESS START+SELECT
+AGAIN TO QUIT" — and a second dual press within 5 seconds quits
+cleanly back to the Ports menu. Any other input, or the 5 seconds
+running out, cancels the confirmation and returns to normal play —
+and cancelling puts the music (and AUTO PLAY) back exactly as it was
+before the first press, so arming the confirmation by accident never
+leaves the music stopped. The clean exit is unchanged: it restores the
+console blanking and auto-sleep, the CPU governor and the display,
+and logs the quit cause (`START+SELECT`) as before. ESC still quits
+immediately. The help text now reads "START+SEL 2x QUIT".
+
+**Play/pause indicator — green triangle + PLAYING, red circle +
+STOPPED.** The shared info block at the bottom right (where BAT and
+LATCHED already live) now shows the transport state on every page: a
+green triangle + "PLAYING" while the engine plays, a red circle +
+"STOPPED" while it rests. It reads the engine's own play state, so it
+tells the truth even when the START button does not. The toggle input
+is still START itself, once the button-reading fix below lands.
+
+**START (PLAY) — the button-reading fix still waits for the CALIB
+log.** The two-step quit and the indicator above both depend on the
+port actually reading START and SELECT, and that is still the open
+fault: on the device, START does not stop/start the music and
+START+SELECT does not quit, because the port is not seeing the
+buttons. The CALIB page (one SELECT right past HOOKS) is the
+diagnostic — open it, press START and SELECT, and send the host log
+(the `calib: key START ...` lines and any `unmapped EV_KEY` lines say
+exactly what the buttons emit). The mapping fix will follow from
+that log; nothing was guessed here.
 
 ## What's new in v19 — please read
 
@@ -110,7 +151,7 @@ dominating it. Same notes, same timing, same full speed.
 
 **The device stays awake while the port runs.** The port disables
 console blanking and the kernel auto-sleep while it runs, and restores
-both when you quit (START+SELECT or power). It no longer goes to sleep
+both when you quit (START+SELECT twice, or power). It no longer goes to sleep
 mid-set.
 
 **Battery monitor.** The info block now shows `BAT 78%` (plus `CHG`
@@ -590,7 +631,7 @@ playing underneath; the live layer is how you play *on top of it*.
 | R3 (right stick click) | FX | jump to the ECHO page (the FX grid) |
 | MENU | GLO | global page |
 | Volume + / - | MASTER | volume |
-| **START+SELECT** | - | **quit back to the Ports menu** |
+| **START+SELECT twice** | - | **quit back to the Ports menu** (first press shows a confirmation — press again within 5 seconds to quit) |
 
 ## Test steps (first run)
 
@@ -620,7 +661,11 @@ playing underneath; the live layer is how you play *on top of it*.
    reverse, LEFT/RIGHT sweep — quick flick latches, hold is momentary).
    The selected knob is now the right stick up/down. Press **L3** again
    — back to `LIVE GRID`, and the left stick moves the cursor again.
-10. Press **START+SELECT** — it should quit back to the Ports menu.
+10. Press **START+SELECT** — a confirmation box appears in the
+   middle of the screen ("PRESS START+SELECT AGAIN TO QUIT"). Press
+   **START+SELECT** again within 5 seconds — it should quit back to
+   the Ports menu. (Press any other button instead and the box goes
+   away, back to normal play.)
 
 ## Test steps — the VIS page (v14, twenty-six modes since v19)
 
@@ -669,6 +714,25 @@ playing underneath; the live layer is how you play *on top of it*.
     (raw MIDI clock bytes: 0xFA, then 0xF8 ticks, then 0xFC) and the
     log should have `midi: probe:` lines saying what MIDI the device
     has (expect: no MIDI device on stock KNULLI).
+
+## Test steps — v20 (two-step quit, play indicator)
+
+18. While the music is playing, the bottom right of the screen should
+    show a green triangle + `PLAYING` (on every page — the live panel,
+    VIS, HOOKS and CALIB all carry it). Press **START** — the music
+    should stop and the indicator should turn into a red circle +
+    `STOPPED`. Press **START** again — back to green `PLAYING`.
+    (If START still does nothing on the device, the indicator still
+    tells the truth — it reads the engine, not the button — and the
+    CALIB step above is the one that diagnoses it.)
+19. Press **START+SELECT** together — a red-bordered box should
+    appear in the middle of the screen: "PRESS START+SELECT AGAIN TO
+    QUIT". Press **any other button** — the box should go away and the
+    music should carry on exactly as before. Press **START+SELECT**
+    again — the box appears again; press **START+SELECT** a second
+    time within 5 seconds — it should quit back to the Ports menu.
+    Wait 5 seconds with the box up instead — it should disappear on
+    its own and the music should carry on.
 
 ## What to report back
 

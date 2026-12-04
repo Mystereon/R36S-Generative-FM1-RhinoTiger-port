@@ -983,6 +983,226 @@ rep("""        case 16: if (script_evs[i].a == 2) hooks_rotate_toggle(); else ho
 """        case 16: if (script_evs[i].a == 2) hooks_rotate_toggle(); else hooks_rotate_set(script_evs[i].a); break;   /* v18: script "rotate:on/off/toggle" */
         case 17: calib_open(); break;   /* v19: script "calib" */""")
 
+# --- v20 edits to the spliced v9 code ---
+# Two-step quit (KNULLI's normal flow: START+SELECT arms a
+# confirmation, a second dual press within 5 s quits cleanly, any
+# other input or the window expiring cancels and restores the play
+# state), the play/pause indicator (green triangle + PLAYING / red
+# circle + STOPPED in the shared info block on every page), and the
+# script "start"/"select" actions (evdev START/SELECT for the
+# headless quit proof). The button-reading fix itself is NOT here —
+# it waits for the CALIB log from the device (no guessing).
+# The shared v20 helpers + quit state live next to frect/fborder/
+# ftext (before render_live/render_frame and before part_vis.c,
+# part_hooks.c, part_calib.c, so all of them can use them).
+rep("""#define C_LATCH 0x07E0u   /* green: latched */
+static const uint16_t ROW_COL[4] = { 0xF800u, 0x07FFu, 0xF81Fu, 0xFFE0u };""",
+"""#define C_LATCH 0x07E0u   /* green: latched */
+static const uint16_t ROW_COL[4] = { 0xF800u, 0x07FFu, 0xF81Fu, 0xFFE0u };
+/* v20: play/pause indicator shapes + the two-step quit. The shapes
+ * are shared by the live panel (render_live, below) and the VIS /
+ * HOOKS / CALIB info blocks (part_vis.c / part_hooks.c /
+ * part_calib.c, later in this file), so they live here, next to
+ * frect/fborder/ftext. */
+static void ftri(int x, int y, int w, int h, uint16_t c)
+{
+    /* filled right-pointing triangle: vertical left edge, apex at
+     * mid-height on the right (the "play" glyph). */
+    for (int i = 0; i < h; i++) {
+        int d = 2 * i - (h - 1);
+        if (d < 0) d = -d;
+        int ww = 1 + ((w - 1) * ((h - 1) - d)) / (h - 1);
+        frect(x, y + i, ww, 1, c);
+    }
+}
+static void fdisc(int x, int y, int r, uint16_t c)
+{
+    /* filled disc of radius r centred on (x, y) (the "stop" glyph). */
+    for (int dy = -r; dy <= r; dy++) {
+        int hw = (int)sqrtf((float)(r * r - dy * dy));
+        frect(x - hw, y + dy, 2 * hw + 1, 1, c);
+    }
+}
+/* v20: the play/pause state indicator — a green triangle + PLAYING
+ * while the engine plays, a red circle + STOPPED while it rests.
+ * Drawn in the shared info block on every page (live panel, VIS,
+ * HOOKS, CALIB). The state is the engine's own ps_playing(). */
+static void play_ind_draw(int x, int y, int sc)
+{
+    if (ps_playing()) {
+        ftri(x, y + 1, 5 * sc, 6 * sc, C_LATCH);
+        ftext(x + 8 * sc, y, sc, C_LATCH, "PLAYING");
+    } else {
+        fdisc(x + 3 * sc, y + 3 * sc + 1, 3 * sc, 0xF800u);
+        ftext(x + 8 * sc, y, sc, 0xF800u, "STOPPED");
+    }
+}
+/* v20: two-step quit (KNULLI's normal flow). Holding START+SELECT
+ * together arms a confirmation instead of quitting at once: the
+ * screen shows "PRESS START+SELECT AGAIN TO QUIT", a second dual
+ * press within QUIT_CONFIRM_MS quits cleanly, and any other input
+ * or the window expiring cancels it and returns to normal play.
+ * Cancelling restores the play state (and AUTO PLAY) from before the
+ * first dual press, so arming the confirmation never leaves the
+ * music stopped. */
+#define QUIT_CONFIRM_MS 5000u
+static int quit_confirm_armed;
+static uint32_t quit_confirm_until;
+static int quit_arm_playing;
+static int quit_arm_autoplay;
+static void quit_cancel(const char *why)
+{
+    if (!quit_confirm_armed) return;
+    quit_confirm_armed = 0;
+    logmsg("quit: confirmation cancelled (%s)\\n", why);
+    /* restore the transport from before the first dual press: the
+     * START press that armed it toggled play (and, if it was playing
+     * with AUTO PLAY on, turned AUTO PLAY off). Play first (its
+     * press does not touch AUTO PLAY while stopped), then AUTO PLAY. */
+    if (ps_playing() != quit_arm_playing) {
+        panel_press_button(B_PLAY);
+        panel_release_button(B_PLAY);
+        logmsg("quit: play state restored (%s)\\n", quit_arm_playing ? "PLAYING" : "STOPPED");
+    }
+    if (quit_arm_autoplay && !r36s_autoplay_on()) {
+        r36s_autoplay_start();
+        logmsg("quit: AUTO PLAY restored\\n");
+    }
+}
+static void quit_poll(uint32_t now)
+{
+    if (quit_confirm_armed && (int32_t)(now - quit_confirm_until) >= 0)
+        quit_cancel("timeout");
+}
+static void quit_confirm_draw(void)
+{
+    if (!quit_confirm_armed) return;
+    /* centred box, red border, one line — on top of whatever page
+     * is showing (render_frame calls this after the page render). */
+    const char *msg = "PRESS START+SELECT AGAIN TO QUIT";
+    int mw = ftext_w(msg, 2);
+    int bx = (640 - 460) / 2, by = 200, bw = 460, bh = 60;
+    frect(bx, by, bw, bh, 0x0000u);
+    fborder(bx, by, bw, bh, 2, 0xF800u);
+    ftext((640 - mw) / 2, by + 23, 2, C_TEXT, msg);
+}""")
+# v20: render_frame — no early returns, so the quit confirmation is
+# drawn on top of every page (splash, VIS, HOOKS, CALIB, firmware).
+rep("""    if (warp_splash_on()) { render_warp_splash(); return; }
+    /* v14: VIS owns the whole frame while it is on — the firmware LCD
+     * and the live panel are not drawn. */
+    if (vis_active) { render_vis(); return; }
+    if (hooks_active) { render_hooks(); return; }
+    if (calib_active) { render_calib(); return; }   /* v19: CALIB owns the frame while it is on */""",
+"""    /* v20: no early returns — the quit confirmation is drawn on top
+     * of every page, so the page render falls through to it. */
+    if (warp_splash_on()) { render_warp_splash(); }
+    /* v14: VIS owns the whole frame while it is on — the firmware LCD
+     * and the live panel are not drawn. */
+    else if (vis_active) { render_vis(); }
+    else if (hooks_active) { render_hooks(); }
+    else if (calib_active) { render_calib(); }   /* v19: CALIB owns the frame while it is on */
+    else {""")
+rep("""    const uint16_t *lcd = r36s_lcd;
+    for (int y = 0; y < 480; y++) {
+        const uint16_t *src = lcd + (y / 2) * 240;
+        uint16_t *row = frame640 + y * 640;
+        for (int x = 0; x < 480; x++) row[x] = src[x / 2];
+    }
+    render_live();
+}""",
+"""        const uint16_t *lcd = r36s_lcd;
+        for (int y = 0; y < 480; y++) {
+            const uint16_t *src = lcd + (y / 2) * 240;
+            uint16_t *row = frame640 + y * 640;
+            for (int x = 0; x < 480; x++) row[x] = src[x / 2];
+        }
+        render_live();
+    }
+    quit_confirm_draw();   /* v20: two-step quit confirmation, on top of every page */
+}""")
+# v20: live panel — the quit hint is two-step now, and the play/pause
+# indicator sits above the battery (visible on every firmware page;
+# VIS/HOOKS/CALIB draw it in their own info blocks).
+rep("""    ftext(486, hy += 12, 2, C_DIMT, "START+SEL QUIT");""",
+"""    ftext(486, hy += 12, 2, C_DIMT, "START+SEL 2x QUIT");   /* v20: two-step quit — press twice */""")
+rep("""    /* v18: battery, above the LATCHED count (nothing when there is no
+     * battery node — qemu, or a powered device). */
+    {
+        char bb[20];
+        battery_text(bb, sizeof bb);
+        if (bb[0]) ftext(486, 440, 2, C_TEXT, bb);
+    }""",
+"""    /* v18: battery, above the LATCHED count (nothing when there is no
+     * battery node — qemu, or a powered device). */
+    {
+        char bb[20];
+        battery_text(bb, sizeof bb);
+        if (bb[0]) ftext(486, 440, 2, C_TEXT, bb);
+    }
+    /* v20: play/pause state indicator, above the battery — visible
+     * on every firmware page (VIS/HOOKS/CALIB draw it in their own
+     * info blocks). */
+    play_ind_draw(486, 420, 2);""")
+# v20: ev_key — any input other than the START/SELECT dual press
+# cancels the confirmation (a lone START or SELECT is part of the
+# dual-press dance, not a cancel), and the dual press itself is
+# two-step now (first arms, second within QUIT_CONFIRM_MS quits).
+rep("""    if (idle_on_input(code, press)) return;
+    int bit = 0;""",
+"""    if (idle_on_input(code, press)) return;
+    /* v20: two-step quit — any input other than the START/SELECT
+     * dual press cancels the confirmation (a lone START or SELECT
+     * is part of the dual-press dance, not a cancel). */
+    if (quit_confirm_armed && press && code != BTN_START && code != BTN_SELECT)
+        quit_cancel("other input");
+    int bit = 0;""")
+rep("""    if (bit) {
+        if (press) held_buttons |= bit; else if (release) held_buttons &= ~bit;
+        if ((held_buttons & 0x3u) == 0x3u) { quit_cause = "START+SELECT"; quit_flag = 1; }   /* START+SELECT */
+    }""",
+"""    if (bit) {
+        if (press) held_buttons |= bit; else if (release) held_buttons &= ~bit;
+        /* v20: two-step quit — the first dual press arms a
+         * confirmation, the second (within QUIT_CONFIRM_MS) quits.
+         * The quit itself is unchanged (clean exit, same cause). */
+        if ((held_buttons & 0x3u) == 0x3u) {
+            if (quit_confirm_armed && (int32_t)(now_ms - quit_confirm_until) < 0) {
+                quit_cause = "START+SELECT"; quit_flag = 1;
+            } else {
+                if (quit_confirm_armed) quit_cancel("expired");
+                quit_confirm_armed = 1;
+                quit_confirm_until = now_ms + QUIT_CONFIRM_MS;
+                quit_arm_playing = ps_playing();
+                quit_arm_autoplay = r36s_autoplay_on();
+                logmsg("quit: START+SELECT — press again within %u s to quit\\n", QUIT_CONFIRM_MS / 1000u);
+            }
+        }
+    }""")
+# v20: ev_abs — a real stick deflection (past the deadzone) is other
+# input, it cancels the confirmation.
+rep("""    calib_note_abs(code, value, state,
+                   ev_abs_min[ev_cur_dev][axis], ev_abs_max[ev_cur_dev][axis],
+                   ev_abs_flat[ev_cur_dev][axis], ev_abs_have[ev_cur_dev][axis]);""",
+"""    calib_note_abs(code, value, state,
+                   ev_abs_min[ev_cur_dev][axis], ev_abs_max[ev_cur_dev][axis],
+                   ev_abs_flat[ev_cur_dev][axis], ev_abs_have[ev_cur_dev][axis]);
+    /* v20: two-step quit — a real stick deflection (past the
+     * deadzone) is other input, it cancels the confirmation. */
+    if (quit_confirm_armed && state != 0) quit_cancel("stick");""")
+# v20: script "start"/"select" — evdev START/SELECT (press, release
+# 100 ms later), so the headless proof can drive the real quit path.
+rep("""15 hook (select hook by index), 16 rotate (set/toggle ROTATE: a 0/1/2 = off/on/toggle), 17 calib (open the CALIB page) */""",
+"""15 hook (select hook by index), 16 rotate (set/toggle ROTATE: a 0/1/2 = off/on/toggle), 17 calib (open the CALIB page), 18 evkey press (a=code), 19 evkey release (a=code) */""")
+rep("""        if (!done && !strcmp(act, "calib")) { script_add(ms, 17, 0, 0); done = 1; }   /* v19: open the CALIB page */""",
+"""        if (!done && !strcmp(act, "calib")) { script_add(ms, 17, 0, 0); done = 1; }   /* v19: open the CALIB page */
+        if (!done && !strcmp(act, "start")) { script_add(ms, 18, BTN_START, 0); script_add(ms + 100, 19, BTN_START, 0); done = 1; }   /* v20: evdev START (press, release 100 ms later) */
+        if (!done && !strcmp(act, "select")) { script_add(ms, 18, BTN_SELECT, 0); script_add(ms + 100, 19, BTN_SELECT, 0); done = 1; }   /* v20: evdev SELECT */""")
+rep("""        case 17: calib_open(); break;   /* v19: script "calib" */""",
+"""        case 17: calib_open(); break;   /* v19: script "calib" */
+        case 18: ev_key(script_evs[i].a, 1); break;   /* v20: evdev key press (start/select) */
+        case 19: ev_key(script_evs[i].a, 0); break;   /* v20: evdev key release */""")
+
 OUT.write_text(host)
 print(f"wrote {OUT} ({OUT.stat().st_size} bytes)")
 for name, text in chunks:

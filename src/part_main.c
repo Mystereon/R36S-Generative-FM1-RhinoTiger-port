@@ -115,11 +115,11 @@ int main(int argc, char **argv)
         }
         else if (!strcmp(argv[i], "--help")) {
             printf("usage: %s [--headless SECONDS] [--wav F] [--ppm F] [--audio DEV] [--fb DEV] [--log F] [--no-log] [--safe-video] [--no-audio] [--test-segfault] [--gain G] [--tempo full|tape|auto] [--master V]\n", argv[0]);
-            printf("v19 WARP native: no .rfm1 module file (the engine is compiled in).\n");
+            printf("v20 WARP native: no .rfm1 module file (the engine is compiled in).\n");
             fflush(stdout);
             return 0;
         } else if (argv[i][0] != '-') {
-            fprintf(stderr, "v19 WARP native: no module file — just run %s (a .rfm1 is not used anymore)\n", argv[0]);
+            fprintf(stderr, "v20 WARP native: no module file — just run %s (a .rfm1 is not used anymore)\n", argv[0]);
             return 2;
         }
         else { fprintf(stderr, "unknown option: %s\n", argv[i]); return 2; }
@@ -184,8 +184,8 @@ int main(int argc, char **argv)
         *(volatile unsigned char *)0xdead0000UL = 0;
         _exit(42);
     }
-    logmsg("WARP host v19 native starting, pid %d\n", (int)getpid());
-    fprintf(stderr, "WARP host v19 native starting, pid %d\n", (int)getpid());
+    logmsg("WARP host v20 native starting, pid %d\n", (int)getpid());
+    fprintf(stderr, "WARP host v20 native starting, pid %d\n", (int)getpid());
     fflush(stderr);
     /* v18: keep the device awake while the port runs (consoleblank +
      * autosleep off), restored on clean exit. */
@@ -201,7 +201,7 @@ int main(int argc, char **argv)
     panel_master(master_arg >= 0 ? master_arg : 4096);
     logmsg("panel ready: master %d, world %d %s\n", panel_master_get(),
            ps_world_now(), ps_world_name(ps_world_now()));
-logmsg("v19: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
+logmsg("v20: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
            tempo_opt == 0 ? "auto" : tempo_opt == 1 ? "full" : "tape",
            panel_master_get());
     /* v19: ONE global tempo, 50..250 BPM, default 136 (the GROOVE
@@ -246,6 +246,7 @@ logmsg("v19: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
             calib_poll();   /* v19: a firmware page change closes CALIB */
             hooks_rotate_poll();   /* v18: a new AUTO PLAY chapter picks a random hook */
             idle_poll(now_ms);   /* v18: 60 s no input -> VIS screensaver */
+            quit_poll(now_ms);   /* v20: two-step quit confirmation expires after 5 s */
             /* v13: tempo proof — log the BPM every 5 s of rendered time,
              * so a long run shows it holds the set tempo across world
              * changes and AUTO PLAY chapters (v19: the global tempo,
@@ -343,7 +344,7 @@ logmsg("v19: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
     uint64_t last_beat_ms = 0;   /* v12: heartbeat (see loop) */
     int r_measured = 0;
     const double block_ms = (double)APP_BLOCK * 1000.0 / 44100.0;
-    logmsg("interactive: running (START+SELECT quits)\n");
+    logmsg("interactive: running (START+SELECT x2 quits)\n");
     while (!quit_flag) {
         uint64_t wall_now = mono_ms() - t0;
         now_ms = (uint32_t)wall_now;
@@ -387,6 +388,7 @@ logmsg("v19: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
         calib_poll();   /* v19: a firmware page change closes CALIB */
         hooks_rotate_poll();   /* v18: a new AUTO PLAY chapter picks a random hook */
         idle_poll(now_ms);   /* v18: 60 s no input -> VIS screensaver */
+        quit_poll(now_ms);   /* v20: two-step quit confirmation expires after 5 s */
         t = mono_ns();
         {
             uint32_t got = native_render(abuf);

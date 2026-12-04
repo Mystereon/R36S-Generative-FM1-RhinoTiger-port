@@ -77,7 +77,8 @@ int r36s_expect(const char *what, int *got)
     if (got) *got = 0;
     return 0;
 }
-void r36s_autoplay_start(void) {}
+static int stub_autoplay_start_calls;   /* v20: the quit-cancel test counts the restore */
+void r36s_autoplay_start(void) { stub_autoplay_start_calls++; }
 static int stub_autoplay_on;   /* v18: the PLAY test sets AUTO PLAY on/off */
 static int stub_autoplay_stop_calls;   /* v18: counts r36s_autoplay_stop() calls */
 int r36s_autoplay_on(void) { return stub_autoplay_on; }
@@ -1975,6 +1976,222 @@ int main(void)
         CHECK(hashes[0] != hashes[1] && hashes[0] != hashes[2] && hashes[1] != hashes[2],
               "v19 render: the three new modes draw differently (hashes %08x/%08x/%08x)", hashes[0], hashes[1], hashes[2]);
         vis_active = 0; vis_mode = 0;
+    }
+
+    /* --- v20: two-step quit + play/pause indicator --- */
+    {
+        idle_active = 0;
+        vis_active = 0; hooks_active = 0; calib_active = 0; stub_page = 16;
+        quit_confirm_armed = 0; quit_flag = 0; quit_cause = NULL;
+        buttons_held = 0; buttons_want = 0;
+        stub_playing = 1; stub_autoplay_on = 1; stub_autoplay_stop_calls = 0;
+        stub_autoplay_start_calls = 0;
+        now_ms = 1000;
+        /* first dual press arms the confirmation, does NOT quit. */
+        ev_key(BTN_START, 1);
+        ev_key(BTN_SELECT, 1);
+        CHECK(quit_flag == 0, "v20 quit: first START+SELECT arms, does not quit");
+        CHECK(quit_confirm_armed == 1, "v20 quit: first dual press arms the confirmation");
+        CHECK(quit_confirm_until == 1000 + 5000, "v20 quit: the window is 5 s (until %u)", quit_confirm_until);
+        CHECK(quit_arm_playing == 1 && quit_arm_autoplay == 1, "v20 quit: the arm records playing + AUTO PLAY");
+        /* the confirmation draws: a red-bordered box with the text. */
+        memset(frame640, 0, sizeof frame640);
+        quit_confirm_draw();
+        int q_red = 0, q_white = 0;
+        for (int y = 200; y < 260; y++)
+            for (int x = 90; x < 550; x++) {
+                uint16_t px = frame640[y * 640 + x];
+                if (px == 0xF800u) q_red++;
+                if (px == 0xFFFFu) q_white++;
+            }
+        CHECK(q_red > 100, "v20 quit: the confirmation box has a red border (got %d px)", q_red);
+        CHECK(q_white > 10, "v20 quit: the confirmation text draws (got %d px)", q_white);
+        /* a lone START or SELECT release does not cancel it. */
+        ev_key(BTN_START, 0);
+        ev_key(BTN_SELECT, 0);
+        CHECK(quit_confirm_armed == 1, "v20 quit: releasing START/SELECT does not cancel the confirmation");
+        /* second dual press within the window quits. */
+        now_ms = 2000;
+        ev_key(BTN_START, 1);
+        ev_key(BTN_SELECT, 1);
+        CHECK(quit_flag == 1 && quit_cause && !strcmp(quit_cause, "START+SELECT"),
+              "v20 quit: second START+SELECT within 5 s quits (cause %s)", quit_cause ? quit_cause : "?");
+        quit_flag = 0; quit_cause = NULL; quit_confirm_armed = 0;
+        buttons_held = 0; buttons_want = 0;
+        /* other input cancels and restores the transport. Re-arm,
+         * then simulate the firmware having stopped (the START press
+         * that armed it toggled play off and AUTO PLAY off). */
+        now_ms = 10000;
+        stub_playing = 1; stub_autoplay_on = 1;
+        stub_autoplay_stop_calls = 0; stub_autoplay_start_calls = 0;
+        ev_key(BTN_START, 1);
+        ev_key(BTN_SELECT, 1);
+        CHECK(quit_confirm_armed == 1, "v20 quit: re-arm for the cancel test");
+        ev_key(BTN_START, 0);
+        ev_key(BTN_SELECT, 0);
+        buttons_held = 0; buttons_want = 0;   /* clear the arm's own presses */
+        stub_playing = 0; stub_autoplay_on = 0;   /* the firmware stopped */
+        stub_autoplay_start_calls = 0;
+        ev_key(BTN_SOUTH, 1);   /* A — other input */
+        CHECK(quit_confirm_armed == 0, "v20 quit: another key cancels the confirmation");
+        CHECK((buttons_held & (1u << B_PLAY)) != 0, "v20 quit: cancelling restores play (B_PLAY pressed)");
+        CHECK(stub_autoplay_start_calls == 1, "v20 quit: cancelling restores AUTO PLAY");
+        ev_key(BTN_SOUTH, 0);
+        plat_buttons_sync();
+        buttons_held = 0; buttons_want = 0;
+        /* expiry cancels via quit_poll (and restores the transport). */
+        now_ms = 20000;
+        stub_playing = 1; stub_autoplay_on = 1;
+        stub_autoplay_start_calls = 0;
+        ev_key(BTN_START, 1);
+        ev_key(BTN_SELECT, 1);
+        CHECK(quit_confirm_armed == 1, "v20 quit: re-arm for the expiry test");
+        ev_key(BTN_START, 0);
+        ev_key(BTN_SELECT, 0);
+        quit_poll(20000 + 4000);   /* inside the window: still armed */
+        CHECK(quit_confirm_armed == 1, "v20 quit: quit_poll inside the window does not cancel");
+        buttons_held = 0; buttons_want = 0;
+        stub_playing = 0; stub_autoplay_on = 0;
+        stub_autoplay_start_calls = 0;
+        quit_poll(20000 + 5000);   /* at the deadline: cancels */
+        CHECK(quit_confirm_armed == 0, "v20 quit: quit_poll at the 5 s deadline cancels");
+        CHECK((buttons_held & (1u << B_PLAY)) != 0, "v20 quit: expiry restores play");
+        CHECK(stub_autoplay_start_calls == 1, "v20 quit: expiry restores AUTO PLAY");
+        plat_buttons_sync();
+        buttons_held = 0; buttons_want = 0;
+        /* a single START or SELECT alone never arms. */
+        quit_confirm_armed = 0; quit_flag = 0;
+        now_ms = 30000;
+        ev_key(BTN_START, 1);
+        CHECK(quit_confirm_armed == 0, "v20 quit: START alone does not arm");
+        ev_key(BTN_START, 0);
+        ev_key(BTN_SELECT, 1);
+        CHECK(quit_confirm_armed == 0, "v20 quit: SELECT alone does not arm");
+        ev_key(BTN_SELECT, 0);
+        /* a second dual press AFTER the window re-arms instead of quitting. */
+        now_ms = 40000;
+        ev_key(BTN_START, 1);
+        ev_key(BTN_SELECT, 1);
+        CHECK(quit_confirm_armed == 1 && quit_flag == 0, "v20 quit: a dual press arms again");
+        ev_key(BTN_START, 0);
+        ev_key(BTN_SELECT, 0);
+        now_ms = 46000;   /* past the 5 s window */
+        ev_key(BTN_START, 1);
+        ev_key(BTN_SELECT, 1);
+        CHECK(quit_flag == 0 && quit_confirm_armed == 1, "v20 quit: a dual press after expiry re-arms, does not quit");
+        CHECK(quit_confirm_until == 46000 + 5000, "v20 quit: the re-arm sets a fresh 5 s window");
+        ev_key(BTN_START, 0);
+        ev_key(BTN_SELECT, 0);
+        quit_confirm_armed = 0; quit_flag = 0; quit_cause = NULL;
+        buttons_held = 0; buttons_want = 0;
+        /* ESC still quits immediately (unchanged). */
+        ev_key(KEY_ESC, 1);
+        CHECK(quit_flag == 1 && quit_cause && !strcmp(quit_cause, "ESC key"), "v20 quit: ESC still quits immediately");
+        quit_flag = 0; quit_cause = NULL;
+        ev_key(KEY_ESC, 0);
+        buttons_held = 0; buttons_want = 0;
+        /* a real stick deflection cancels the confirmation. */
+        now_ms = 50000;
+        stub_playing = 1; stub_autoplay_on = 1;
+        ev_key(BTN_START, 1);
+        ev_key(BTN_SELECT, 1);
+        CHECK(quit_confirm_armed == 1, "v20 quit: re-arm for the stick test");
+        ev_key(BTN_START, 0);
+        ev_key(BTN_SELECT, 0);
+        buttons_held = 0; buttons_want = 0;
+        stub_playing = 0; stub_autoplay_on = 0;
+        stub_autoplay_start_calls = 0;
+        for (int a = 0; a < 4; a++) { ev_abs_have[0][a] = 1; ev_abs_min[0][a] = 0; ev_abs_max[0][a] = 4095; ev_abs_flat[0][a] = 0; }
+        ev_abs(ABS_X, 4095);   /* full deflection: state 1 */
+        CHECK(quit_confirm_armed == 0, "v20 quit: a stick deflection cancels the confirmation");
+        CHECK((buttons_held & (1u << B_PLAY)) != 0, "v20 quit: stick cancel restores play");
+        CHECK(stub_autoplay_start_calls == 1, "v20 quit: stick cancel restores AUTO PLAY");
+        for (int a = 0; a < 4; a++) ev_abs_have[0][a] = 0;
+        plat_buttons_sync();
+        buttons_held = 0; buttons_want = 0;
+        ev_abs(ABS_X, 2047);   /* back to rest (state 0) — no effect */
+        /* the play/pause indicator: green triangle + PLAYING while
+         * playing, red circle + STOPPED while resting. */
+        stub_playing = 1;
+        memset(frame640, 0, sizeof frame640);
+        play_ind_draw(100, 100, 2);
+        int ind_green = 0, ind_red = 0;
+        for (int i = 0; i < 640 * 480; i++) {
+            if (frame640[i] == 0x07E0u) ind_green++;
+            if (frame640[i] == 0xF800u) ind_red++;
+        }
+        CHECK(ind_green > 10 && ind_red == 0, "v20 play: playing draws a green triangle + PLAYING (got %d green, %d red)", ind_green, ind_red);
+        stub_playing = 0;
+        memset(frame640, 0, sizeof frame640);
+        play_ind_draw(100, 100, 2);
+        ind_green = 0; ind_red = 0;
+        for (int i = 0; i < 640 * 480; i++) {
+            if (frame640[i] == 0x07E0u) ind_green++;
+            if (frame640[i] == 0xF800u) ind_red++;
+        }
+        CHECK(ind_red > 10 && ind_green == 0, "v20 play: resting draws a red circle + STOPPED (got %d red, %d green)", ind_red, ind_green);
+        /* the indicator is in the live panel (firmware pages). */
+        stub_playing = 1;
+        memset(frame640, 0, sizeof frame640);
+        render_live();
+        int live_green = 0;
+        for (int y = 420; y < 435; y++)
+            for (int x = 486; x < 640; x++)
+                if (frame640[y * 640 + x] == 0x07E0u) live_green++;
+        CHECK(live_green > 10, "v20 play: the live panel shows the green PLAYING indicator (got %d px)", live_green);
+        stub_playing = 0;
+        memset(frame640, 0, sizeof frame640);
+        render_live();
+        int live_red = 0;
+        for (int y = 420; y < 435; y++)
+            for (int x = 486; x < 640; x++)
+                if (frame640[y * 640 + x] == 0xF800u) live_red++;
+        CHECK(live_red > 10, "v20 play: the live panel shows the red STOPPED indicator (got %d px)", live_red);
+        /* the VIS page carries the indicator on its BPM line. */
+        {
+            int16_t pcm[512];
+            for (int i = 0; i < 256; i++) {
+                int16_t s = (int16_t)(12000.0f * sinf(2.0f * (float)M_PI * 8.0f * (float)i / 256.0f));
+                pcm[2 * i] = s; pcm[2 * i + 1] = s;
+            }
+            vis_feed(pcm, 256);
+            stub_tick = 0;
+            vis_active = 1; vis_mode = 0;
+            stub_playing = 1;
+            memset(frame640, 0, sizeof frame640);
+            render_vis();
+            int vis_green = 0;
+            for (int y = 372; y < 387; y++)
+                for (int x = 0; x < 640; x++)
+                    if (frame640[y * 640 + x] == 0x07E0u) vis_green++;
+            CHECK(vis_green > 10, "v20 play: the VIS page shows the green PLAYING indicator (got %d px)", vis_green);
+            stub_playing = 0;
+            memset(frame640, 0, sizeof frame640);
+            render_vis();
+            int vis_red = 0;
+            for (int y = 372; y < 387; y++)
+                for (int x = 0; x < 640; x++)
+                    if (frame640[y * 640 + x] == 0xF800u) vis_red++;
+            CHECK(vis_red > 10, "v20 play: the VIS page shows the red STOPPED indicator (got %d px)", vis_red);
+            vis_active = 0; vis_mode = 0;
+        }
+        /* the script "start"/"select" actions drive the real evdev
+         * path (the headless quit proof uses them). */
+        n_script_evs = 0;
+        script_parse("0:start,0:select,1000:start,1000:select");
+        CHECK(n_script_evs == 8, "v20 script: \"start\"/\"select\" parse to 8 events (got %d)", n_script_evs);
+        quit_flag = 0; quit_cause = NULL; quit_confirm_armed = 0;
+        buttons_held = 0; buttons_want = 0;
+        stub_playing = 1; stub_autoplay_on = 1;
+        now_ms = 0;
+        script_apply(0);
+        CHECK(quit_confirm_armed == 1 && quit_flag == 0, "v20 script: the first dual press arms (no quit)");
+        now_ms = 1000;
+        script_apply(1000);
+        CHECK(quit_flag == 1, "v20 script: the second dual press within 5 s quits");
+        quit_flag = 0; quit_cause = NULL; quit_confirm_armed = 0;
+        buttons_held = 0; buttons_want = 0;
+        stub_playing = 1; stub_autoplay_on = 0;
     }
 
     printf(failures ? "%d FAILURES\n" : "all tests passed\n", failures);

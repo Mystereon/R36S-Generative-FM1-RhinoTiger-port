@@ -229,5 +229,7 @@ static void render_calib(void)
             ftext(8, 308 + a * 12, 1, C_TEXT, buf);
         }
     }
-    ftext(8, 448, 1, C_DIMT, "D-PAD L/R PAGE   A CLEAR   START+SEL QUIT");
+    /* v20: play/pause state indicator, above the footer. */
+    play_ind_draw(8, 432, 1);
+    ftext(8, 448, 1, C_DIMT, "D-PAD L/R PAGE   A CLEAR   START+SEL 2x QUIT");   /* v20: two-step quit — press twice */
 }

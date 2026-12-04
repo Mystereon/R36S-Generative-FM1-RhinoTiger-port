@@ -771,11 +771,13 @@ static void render_hooks(void)
         ftext(8, 372, 2, C_TEXT, buf);
         /* v18: battery, right of the BPM (nothing when there is no
          * battery node — qemu, or a powered device). */
+        /* v20: play/pause state indicator, right of the battery. */
         {
             char bb[20];
+            int px = 8 + ftext_w(buf, 2) + 16;
             battery_text(bb, sizeof bb);
-            if (bb[0])
-                ftext(8 + ftext_w(buf, 2) + 16, 372, 2, C_TEXT, bb);
+            if (bb[0]) { ftext(px, 372, 2, C_TEXT, bb); px += ftext_w(bb, 2) + 16; }
+            play_ind_draw(px, 372, 2);
         }
         ftext(8, 392, 2, au_on ? C_LATCH : 0xF800u, au_on ? "AUTO PLAY ON" : "AUTO PLAY OFF");
         {
