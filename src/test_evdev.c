@@ -120,6 +120,57 @@ static uint32_t test_crc32(const uint8_t *p, size_t n)
     return c ^ 0xFFFFFFFFu;
 }
 
+/* Build a synthetic FMB1 image (valid RHTD settings record, 148 bytes,
+ * world byte as given) into out; returns the image length (184).
+ * Shared by the v10 migration test and the v23 legacy-name tests. */
+static size_t make_fmb1(uint8_t *out, uint8_t world)
+{
+    uint8_t rec[148];
+    memset(rec, 0, sizeof rec);
+    rec[0] = 'R'; rec[1] = 'H'; rec[2] = 'T'; rec[3] = 'D';
+    rec[4] = world;  /* world */
+    rec[5] = 1;      /* lights */
+    rec[142] = 1;    /* auto_len */
+    rec[144] = 50;   /* auto_perf */
+    uint8_t *w = out;
+    memcpy(w, "FMB1", 4); w += 4;
+    uint32_t cnt = 2, len = 8 + 148 + 8 + 4;
+    memcpy(w, &cnt, 4); w += 4;
+    memcpy(w, &len, 4); w += 4;
+    uint32_t on = 0, ol = 148;
+    memcpy(w, &on, 4); w += 4;
+    memcpy(w, &ol, 4); w += 4;
+    memcpy(w, rec, 148); w += 148;
+    on = 1; ol = 4;
+    memcpy(w, &on, 4); w += 4;
+    memcpy(w, &ol, 4); w += 4;
+    memcpy(w, "PNL!", 4); w += 4;
+    uint32_t crc = test_crc32(out, (size_t)(w - out));
+    memcpy(w, &crc, 4); w += 4;
+    return (size_t)(w - out);
+}
+
+/* Write n bytes to a file; 0 on success. */
+static int write_file(const char *path, const void *data, size_t n)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    size_t w = fwrite(data, 1, n, f);
+    fclose(f);
+    return w == n ? 0 : -1;
+}
+
+/* The world byte (record offset 4) of a store0 file, or -1. */
+static int read_world(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    uint8_t rec[148];
+    size_t n = fread(rec, 1, sizeof rec, f);
+    fclose(f);
+    return n == 148 ? (int)rec[4] : -1;
+}
+
 static int failures;
 #define CHECK(cond, ...) do { \
     if (cond) { printf("ok: "); printf(__VA_ARGS__); printf("\n"); } \
@@ -492,9 +543,9 @@ int main(void)
     }
 
     /* --- v10: FMB1 migration ---
-     * A v9 rhinotiger.flash (FMB1: magic, count, length, per-object
+     * A v9 warp.flash (FMB1: magic, count, length, per-object
      * number/length/bytes, CRC-32) beside the binary is copied once
-     * into rhinotiger.store0. The record here is a valid RHTD
+     * into warp.store0. The record here is a valid RHTD
      * settings record (148 bytes incl. struct padding, world 5,
      * all-zero params — 0 is in range for every parameter). */
     {
@@ -503,52 +554,78 @@ int main(void)
         snprintf(store_dir, sizeof store_dir, "%s", dir);
         migrate_v9_flash();
         char p0[600];
-        snprintf(p0, sizeof p0, "%s/rhinotiger.store0", dir);
+        snprintf(p0, sizeof p0, "%s/warp.store0", dir);
         CHECK(access(p0, F_OK) != 0, "no flash file -> no store0, no crash");
-        uint8_t rec[148];
-        memset(rec, 0, sizeof rec);
-        rec[0] = 'R'; rec[1] = 'H'; rec[2] = 'T'; rec[3] = 'D';
-        rec[4] = 5;    /* world */
-        rec[5] = 1;    /* lights */
-        rec[142] = 1;  /* auto_len */
-        rec[144] = 50; /* auto_perf */
-        uint8_t flash[12 + 8 + 148 + 8 + 4 + 4];
-        uint8_t *w = flash;
-        memcpy(w, "FMB1", 4); w += 4;
-        uint32_t cnt = 2, len = 8 + 148 + 8 + 4;
-        memcpy(w, &cnt, 4); w += 4;
-        memcpy(w, &len, 4); w += 4;
-        uint32_t on = 0, ol = 148;
-        memcpy(w, &on, 4); w += 4;
-        memcpy(w, &ol, 4); w += 4;
-        memcpy(w, rec, 148); w += 148;
-        on = 1; ol = 4;
-        memcpy(w, &on, 4); w += 4;
-        memcpy(w, &ol, 4); w += 4;
-        memcpy(w, "PNL!", 4); w += 4;
-        uint32_t crc = test_crc32(flash, (size_t)(w - flash));
-        memcpy(w, &crc, 4); w += 4;
-        CHECK((size_t)(w - flash) == sizeof flash, "synthetic FMB1 is %zu bytes", (size_t)(w - flash));
+        uint8_t flash[184];
+        size_t flen = make_fmb1(flash, 5);
+        CHECK(flen == sizeof flash, "synthetic FMB1 is %zu bytes", flen);
         char fp[600];
-        snprintf(fp, sizeof fp, "%s/rhinotiger.flash", dir);
-        FILE *f = fopen(fp, "wb");
-        CHECK(f != NULL, "synthetic flash written");
-        if (f) { fwrite(flash, 1, sizeof flash, f); fclose(f); }
+        snprintf(fp, sizeof fp, "%s/warp.flash", dir);
+        CHECK(write_file(fp, flash, flen) == 0, "synthetic flash written");
         migrate_v9_flash();
         CHECK(access(p0, F_OK) == 0, "valid flash -> store0 created");
-        if (access(p0, F_OK) == 0) {
-            FILE *sf = fopen(p0, "rb");
-            uint8_t got[148];
-            size_t n = sf ? fread(got, 1, sizeof got, sf) : 0;
-            if (sf) fclose(sf);
-            CHECK(n == 148 && got[4] == 5, "store0 is the 148-byte record, world byte 5");
-        }
+        CHECK(read_world(p0) == 5, "store0 is the 148-byte record, world byte 5");
         /* a corrupted flash (one record byte flipped) must not migrate */
         remove(p0);
-        f = fopen(fp, "r+b");
+        FILE *f = fopen(fp, "r+b");
         if (f) { fseek(f, 20, SEEK_SET); uint8_t b = 0xFF; fwrite(&b, 1, 1, f); fclose(f); }
         migrate_v9_flash();
         CHECK(access(p0, F_OK) != 0, "bad CRC -> no store0, no crash");
+    }
+
+    /* --- v23: legacy-name migration (the RhinoTiger -> Warp rename) ---
+     * A v22 install's rhinotiger.store0/1 carry over to warp.store0/1,
+     * and a legacy rhinotiger.flash is read the same way as warp.flash
+     * (and copied to warp.flash on success). warp.* names win over the
+     * legacy ones, and once warp.store0 exists the old files are never
+     * re-read. */
+    {
+        uint8_t flash[184];
+        char dir[] = "/tmp/v23migtestXXXXXX";
+        CHECK(mkdtemp(dir) != NULL, "mkdtemp for v23 migration test");
+        snprintf(store_dir, sizeof store_dir, "%s", dir);
+        char p0[600], p1[600], lp0[600], lp1[600], fp[600], wfp[600];
+        snprintf(p0, sizeof p0, "%s/warp.store0", dir);
+        snprintf(p1, sizeof p1, "%s/warp.store1", dir);
+        snprintf(lp0, sizeof lp0, "%s/rhinotiger.store0", dir);
+        snprintf(lp1, sizeof lp1, "%s/rhinotiger.store1", dir);
+        snprintf(fp, sizeof fp, "%s/rhinotiger.flash", dir);
+        snprintf(wfp, sizeof wfp, "%s/warp.flash", dir);
+        /* (a) legacy store0/1 migrate, world byte preserved, legacy
+         * files left in place (copy, not move). */
+        uint8_t rec[148];
+        memset(rec, 0, sizeof rec);
+        rec[0] = 'R'; rec[1] = 'H'; rec[2] = 'T'; rec[3] = 'D';
+        rec[4] = 5;
+        CHECK(write_file(lp0, rec, sizeof rec) == 0, "legacy store0 written");
+        CHECK(write_file(lp1, "PNL!", 4) == 0, "legacy store1 written");
+        migrate_v9_flash();
+        CHECK(access(p0, F_OK) == 0, "legacy store0 -> warp.store0 created");
+        CHECK(read_world(p0) == 5, "migrated store0 keeps world byte 5");
+        CHECK(access(p1, F_OK) == 0, "legacy store1 -> warp.store1 created");
+        CHECK(access(lp0, F_OK) == 0, "legacy store0 left in place");
+        /* (b) once warp.store0 exists the legacy files are not
+         * re-read: a different legacy record changes nothing. */
+        rec[4] = 7;
+        CHECK(write_file(lp0, rec, sizeof rec) == 0, "legacy store0 rewritten, world 7");
+        migrate_v9_flash();
+        CHECK(read_world(p0) == 5, "second migrate leaves warp.store0 alone (world 5)");
+        remove(p0); remove(p1); remove(lp0); remove(lp1);
+        /* (c) legacy flash migrates and is copied to warp.flash. */
+        size_t flen = make_fmb1(flash, 5);
+        CHECK(write_file(fp, flash, flen) == 0, "legacy flash written");
+        migrate_v9_flash();
+        CHECK(access(p0, F_OK) == 0, "legacy flash -> warp.store0 created");
+        CHECK(read_world(p0) == 5, "legacy flash store0 is world 5");
+        CHECK(access(wfp, F_OK) == 0, "legacy flash copied to warp.flash");
+        CHECK(access(fp, F_OK) == 0, "legacy flash left in place");
+        remove(p0); remove(wfp);
+        /* (d) warp.flash wins over a legacy rhinotiger.flash. */
+        CHECK(write_file(wfp, flash, flen) == 0, "warp.flash written, world 5");
+        flen = make_fmb1(flash, 7);
+        CHECK(write_file(fp, flash, flen) == 0, "legacy flash rewritten, world 7");
+        migrate_v9_flash();
+        CHECK(read_world(p0) == 5, "warp.flash wins over legacy flash (world 5, not 7)");
     }
 
     /* --- v13: knob select (L2/R2) + left stick X drives the selected knob --- */
@@ -1043,8 +1120,38 @@ int main(void)
     CHECK(vis_mode == 24 && strcmp(vis_mode_name(), "MATRIX") == 0, "modes: cycle 23->24 MATRIX");
     vis_mode_cycle();
     CHECK(vis_mode == 25 && strcmp(vis_mode_name(), "CONWAY") == 0, "modes: cycle 24->25 CONWAY");
+    /* v22: the 14 scene modes follow CONWAY (26..39), then wrap. */
     vis_mode_cycle();
-    CHECK(vis_mode == 0, "modes: cycle wraps 25->0 SPECTRUM");
+    CHECK(vis_mode == 26 && strcmp(vis_mode_name(), "FOREST") == 0, "v22 modes: cycle 25->26 FOREST");
+    vis_mode_cycle();
+    CHECK(vis_mode == 27 && strcmp(vis_mode_name(), "LAKE") == 0, "v22 modes: cycle 26->27 LAKE");
+    vis_mode_cycle();
+    CHECK(vis_mode == 28 && strcmp(vis_mode_name(), "SKY") == 0, "v22 modes: cycle 27->28 SKY");
+    vis_mode_cycle();
+    CHECK(vis_mode == 29 && strcmp(vis_mode_name(), "BEACH") == 0, "v22 modes: cycle 28->29 BEACH");
+    vis_mode_cycle();
+    CHECK(vis_mode == 30 && strcmp(vis_mode_name(), "DESERT") == 0, "v22 modes: cycle 29->30 DESERT");
+    vis_mode_cycle();
+    CHECK(vis_mode == 31 && strcmp(vis_mode_name(), "CLUB") == 0, "v22 modes: cycle 30->31 CLUB");
+    vis_mode_cycle();
+    CHECK(vis_mode == 32 && strcmp(vis_mode_name(), "CAMP") == 0, "v22 modes: cycle 31->32 CAMP");
+    vis_mode_cycle();
+    CHECK(vis_mode == 33 && strcmp(vis_mode_name(), "FARM") == 0, "v22 modes: cycle 32->33 FARM");
+    vis_mode_cycle();
+    CHECK(vis_mode == 34 && strcmp(vis_mode_name(), "CITY") == 0, "v22 modes: cycle 33->34 CITY");
+    vis_mode_cycle();
+    CHECK(vis_mode == 35 && strcmp(vis_mode_name(), "OCEAN") == 0, "v22 modes: cycle 34->35 OCEAN");
+    vis_mode_cycle();
+    CHECK(vis_mode == 36 && strcmp(vis_mode_name(), "MOUNTAINS") == 0, "v22 modes: cycle 35->36 MOUNTAINS");
+    vis_mode_cycle();
+    CHECK(vis_mode == 37 && strcmp(vis_mode_name(), "SPACE") == 0, "v22 modes: cycle 36->37 SPACE");
+    vis_mode_cycle();
+    CHECK(vis_mode == 38 && strcmp(vis_mode_name(), "RAIN") == 0, "v22 modes: cycle 37->38 RAIN");
+    vis_mode_cycle();
+    CHECK(vis_mode == 39 && strcmp(vis_mode_name(), "SUNSET") == 0, "v22 modes: cycle 38->39 SUNSET");
+    CHECK(VIS_NMODES == 40, "v22 modes: 40 modes in all (got %d)", VIS_NMODES);
+    vis_mode_cycle();
+    CHECK(vis_mode == 0, "v22 modes: cycle wraps 39->0 SPECTRUM");
     /* A on VIS cycles the mode and plays no note; off VIS it does not
      * cycle (it plays its white key as before) */
     vis_active = 1;
@@ -1294,7 +1401,11 @@ int main(void)
         ev_key(BTN_SOUTH, 0);
         vis_mode = VIS_CONWAY;
         ev_key(BTN_SOUTH, 1);
-        CHECK(vis_mode == 0, "v19: A on VIS wraps CONWAY->SPECTRUM");
+        CHECK(vis_mode == 26 && strcmp(vis_mode_name(), "FOREST") == 0, "v22: A on VIS cycles CONWAY->FOREST");
+        ev_key(BTN_SOUTH, 0);
+        vis_mode = VIS_SUNSET;
+        ev_key(BTN_SOUTH, 1);
+        CHECK(vis_mode == 0, "v22: A on VIS wraps SUNSET->SPECTRUM");
         ev_key(BTN_SOUTH, 0);
         vis_active = 0;
         vis_mode = 0;
@@ -1337,22 +1448,87 @@ int main(void)
                 CHECK(title_px > 20, "v17 GOOM: title text drawn over the picture (%d px)", title_px);
             }
         }
-        /* a second present with fresh audio animates the picture. */
+        /* a second present with fresh audio animates the picture.
+         * v22: Goom now updates at half rate (15 fps), so a single
+         * second present may show the same Goom frame — the update
+         * runs on alternate presents. Render three more times and
+         * check the last differs (at least one update ran), and
+         * check the half-rate toggle flips each present. */
         {
             uint16_t first[640 * 480];
             memcpy(first, frame640, sizeof first);
+            int half0 = vis_goom_half;
+            for (int k = 0; k < 8; k++) vis_feed(pcm, 256);
+            render_vis();
+            CHECK(vis_goom_half != half0, "v22 GOOM: half-rate toggle flips each present");
+            for (int k = 0; k < 8; k++) vis_feed(pcm, 256);
+            render_vis();
             for (int k = 0; k < 8; k++) vis_feed(pcm, 256);
             render_vis();
             int diff = 0;
             for (int i = 0; i < 640 * 480; i++)
                 if (frame640[i] != first[i]) diff++;
-            CHECK(diff > 1000, "v17 GOOM: second present differs (%d px) — it animates", diff);
+            CHECK(diff > 1000, "v22 GOOM: fourth present differs (%d px) — it animates at 15 fps", diff);
         }
         /* mode persists across renders and polls. */
         render_vis();
         CHECK(vis_mode == 12 && strcmp(vis_mode_name(), "GOOM") == 0, "v17 GOOM: mode persists across a render");
         vis_poll();
         CHECK(vis_active == 1 && vis_mode == 12, "v17 GOOM: mode persists across vis_poll");
+        vis_active = 0;
+        vis_mode = 0;
+    }
+
+    /* --- v22 scene modes: each of the 14 renders a picture (not the
+     * bare background) and animates — the frame at beat-phase 60
+     * differs from the frame at phase 0. --- */
+    {
+        int16_t pcm[512];
+        for (int i = 0; i < 256; i++) {
+            pcm[2 * i] = (int16_t)(30000.0f * sinf(2.0f * (float)M_PI * 8.0f * (float)i / 256.0f));
+            pcm[2 * i + 1] = (int16_t)(30000.0f * sinf(2.0f * (float)M_PI * 13.0f * (float)i / 256.0f));
+        }
+        for (int k = 0; k < 8; k++) vis_feed(pcm, 256);
+        stub_tick = 0;
+        stub_page = 16;
+        vis_active = 1;
+        for (int m = 26; m < 40; m++) {
+            vis_mode = m;
+            memset(frame640, 0, sizeof frame640);
+            render_vis();
+            /* the picture is not the bare background: count pixels
+             * that differ from the VIS background (part 1, 0x1100). */
+            int pic = 0;
+            for (int i = 0; i < 640 * 480; i++)
+                if (frame640[i] != 0x1100u) pic++;
+            CHECK(pic > 10000, "v22 scene: %s renders a picture (%d px, not background)", vis_mode_names[m], pic);
+            /* it animates: render 60 frames with a varying feed
+             * (the level swells and the spectrum shifts, like real
+             * music) and take the largest change from the first
+             * frame — a single end-frame comparison can land on
+             * the same beat phase and miss the motion. */
+            {
+                uint16_t first[640 * 480];
+                memcpy(first, frame640, sizeof first);
+                int maxdiff = 0;
+                for (int f = 0; f < 60; f++) {
+                    stub_tick += 24;
+                    for (int i = 0; i < 256; i++) {
+                        float a = 0.5f + 0.5f * sinf(2.0f * (float)M_PI * (float)f / 60.0f);
+                        float fr = 8.0f + 6.0f * sinf(2.0f * (float)M_PI * (float)f / 47.0f);
+                        pcm[2 * i] = (int16_t)(30000.0f * a * sinf(2.0f * (float)M_PI * fr * (float)i / 256.0f));
+                        pcm[2 * i + 1] = (int16_t)(30000.0f * a * sinf(2.0f * (float)M_PI * 13.0f * (float)i / 256.0f));
+                    }
+                    for (int k = 0; k < 8; k++) vis_feed(pcm, 256);
+                    render_vis();
+                    int diff = 0;
+                    for (int i = 0; i < 640 * 480; i++)
+                        if (frame640[i] != first[i]) diff++;
+                    if (diff > maxdiff) maxdiff = diff;
+                }
+                CHECK(maxdiff > 1000, "v22 scene: %s animates (max %d px differ over 60 frames)", vis_mode_names[m], maxdiff);
+            }
+        }
         vis_active = 0;
         vis_mode = 0;
     }
@@ -1462,6 +1638,104 @@ int main(void)
         CHECK(energy > 1000, "hook: the mix writes audible samples into a silent buffer (energy %d)", energy);
         hook_select(HOOK_OFF);
         for (int b = 0; b < 110; b++) hook_mix(hbuf, 256);
+    }
+    /* --- v22 DX7 voices: the six alive DX9 patches as hook voices. --- */
+    {
+        int16_t hbuf[512];
+        /* the default is LUSH (0); the selector and its names. */
+        CHECK(hook_dx7_voice == 0, "v22 DX7: default voice is LUSH (got %d)", hook_dx7_voice);
+        CHECK(HOOK_DX7_NVOICES == 7, "v22 DX7: 7 voices — LUSH + 6 DX7 (got %d)", HOOK_DX7_NVOICES);
+        CHECK(strcmp(hook_dx7_names[0], "LUSH") == 0 && strcmp(hook_dx7_names[1], "DX9.10") == 0
+              && strcmp(hook_dx7_names[2], "DX9.18") == 0 && strcmp(hook_dx7_names[3], "DX9.2") == 0
+              && strcmp(hook_dx7_names[4], "DX9.8") == 0 && strcmp(hook_dx7_names[5], "DX9.9") == 0
+              && strcmp(hook_dx7_names[6], "DX9.14") == 0,
+              "v22 DX7: voice names are LUSH, DX9.10, DX9.18, DX9.2, DX9.8, DX9.9, DX9.14");
+        /* a DX7 voice sounds through the FM pool, not the lush pool. */
+        hook_dx7_set(1);   /* DX9.10 */
+        CHECK(hook_dx7_voice == 1, "v22 DX7: hook_dx7_set(1) selects DX9.10");
+        hook_select(HOOK_FLIM);
+        memset(hbuf, 0, sizeof hbuf);
+        hook_mix(hbuf, 256);
+        CHECK(dx7_active() > 0, "v22 DX7: DX9.10 sounds in block 0 (FM pool, got %d)", dx7_active());
+        CHECK(hook_voices_active() == 0, "v22 DX7: no lush voice sounds while a DX7 voice is selected (got %d)", hook_voices_active());
+        /* switching back to LUSH releases the FM pool and the lush
+         * voice sounds again. Deselect first (hook_select early-
+         * returns when the hook is already selected, so the
+         * position would not reset), then re-select FLIM so the
+         * first chord fires as lush voices. */
+        hook_dx7_set(0);
+        hook_select(HOOK_OFF);
+        hook_select(HOOK_FLIM);
+        memset(hbuf, 0, sizeof hbuf);
+        hook_mix(hbuf, 256);
+        CHECK(hook_voices_active() > 0, "v22 DX7: the lush voice sounds again after switching back (got %d)", hook_voices_active());
+        /* the FM pool takes 1.5 s to fade out — render past it. */
+        for (int b = 0; b < 300; b++) hook_mix(hbuf, 256);
+        CHECK(!dx7_active(), "v22 DX7: the FM pool is silent 1.7 s after switching to LUSH");
+        /* all seven voices render distinct audio for the same hook.
+         * Render FLIM for 300 blocks (~1.7 s, several notes) per
+         * voice and hash the output — the voices differ in
+         * algorithm, ratios and levels, so the hashes must differ. */
+        {
+            uint32_t hash[HOOK_DX7_NVOICES];
+            for (int v = 0; v < HOOK_DX7_NVOICES; v++) {
+                hook_dx7_set(v);
+                hook_select(HOOK_FLIM);
+                uint32_t h = 2166136261u;   /* FNV-1a over the rendered samples */
+                for (int b = 0; b < 300; b++) {
+                    memset(hbuf, 0, sizeof hbuf);
+                    hook_mix(hbuf, 256);
+                    for (int i = 0; i < 512; i++) {
+                        h ^= (uint32_t)(uint16_t)hbuf[i];
+                        h *= 16777619u;
+                    }
+                }
+                hash[v] = h;
+                hook_select(HOOK_OFF);
+                for (int b = 0; b < 110; b++) hook_mix(hbuf, 256);
+            }
+            hook_dx7_set(0);
+            int distinct = 1;
+            for (int i = 0; i < HOOK_DX7_NVOICES; i++)
+                for (int j = i + 1; j < HOOK_DX7_NVOICES; j++)
+                    if (hash[i] == hash[j]) distinct = 0;
+            CHECK(distinct, "v22 DX7: all 7 voices render distinct audio for FLIM");
+            for (int v = 0; v < HOOK_DX7_NVOICES; v++)
+                CHECK(hash[v] != 2166136261u, "v22 DX7: %s renders non-silent audio", hook_dx7_names[v]);
+        }
+        /* the voice cycles with L1/R1 on HOOKS (wraps), and does
+         * nothing when HOOKS is closed (ALGO keeps the turn). */
+        hooks_active = 1;
+        hook_dx7_set(0);
+        CHECK(hooks_voice_enc(+1) == 1 && hook_dx7_voice == 1, "v22 DX7: R1 on HOOKS cycles LUSH -> DX9.10");
+        CHECK(hooks_voice_enc(+1) == 1 && hook_dx7_voice == 2, "v22 DX7: R1 on HOOKS cycles DX9.10 -> DX9.18");
+        CHECK(hooks_voice_enc(-1) == 1 && hook_dx7_voice == 1, "v22 DX7: L1 on HOOKS cycles DX9.18 -> DX9.10");
+        hook_dx7_set(6);
+        CHECK(hooks_voice_enc(+1) == 1 && hook_dx7_voice == 0, "v22 DX7: R1 wraps DX9.14 -> LUSH");
+        hook_dx7_set(0);
+        CHECK(hooks_voice_enc(-1) == 1 && hook_dx7_voice == 6, "v22 DX7: L1 wraps LUSH -> DX9.14");
+        hooks_active = 0;
+        hook_dx7_set(0);
+        CHECK(hooks_voice_enc(+1) == 0 && hook_dx7_voice == 0, "v22 DX7: R1 off HOOKS does not cycle the voice");
+        hook_dx7_set(0);
+        /* the script "voice:NAME" action parses to a kind-20 event. */
+        n_script_evs = 0;
+        script_parse("0:voice:DX9.10,100:voice:LUSH,200:voice:BOGUS");
+        CHECK(n_script_evs == 2, "v22 DX7: script voice:DX9.10/voice:LUSH parse to 2 events (BOGUS ignored, got %d)", n_script_evs);
+        script_apply(0);
+        CHECK(hook_dx7_voice == 1, "v22 DX7: script voice:DX9.10 selects DX9.10");
+        script_apply(100);
+        CHECK(hook_dx7_voice == 0, "v22 DX7: script voice:LUSH selects LUSH");
+        hook_dx7_set(0);
+        /* cleanup: let the FM release fade finish (1.5 s) so the
+         * next test starts with a silent FM pool — otherwise the
+         * release tail would pollute the v18 attack measurement. */
+        {
+            int b;
+            for (b = 0; b < 400 && dx7_active(); b++) hook_mix(hbuf, 256);
+            CHECK(!dx7_active(), "v22 DX7: the FM pool is silent after the release fade (took %d blocks)", b);
+        }
+        hook_select(HOOK_OFF);
     }
     /* navigation: GLOBAL -> VIS -> HOOKS -> VIS -> GLOBAL, and leaving
      * the page stops the hook. */
@@ -1907,6 +2181,15 @@ int main(void)
                 if (frame640[y * 640 + x]) list_px++;
         CHECK(title_px > 20, "CALIB render: title row drawn (got %d px)", title_px);
         CHECK(list_px > 20, "CALIB render: recorded event drawn (got %d px)", list_px);
+        /* v23: the credit line at the bottom of the page, in amber. */
+        int credit_px = 0, credit_amber = 0;
+        for (int y = 464; y < 470; y++)
+            for (int x = 8; x < 130; x++) {
+                if (frame640[y * 640 + x]) credit_px++;
+                if (frame640[y * 640 + x] == 0xFDE0u) credit_amber++;
+            }
+        CHECK(credit_px > 20, "CALIB render: credit line drawn (got %d px)", credit_px);
+        CHECK(credit_amber > 20, "CALIB render: credit is amber (got %d px)", credit_amber);
         calib_close();
     }
 

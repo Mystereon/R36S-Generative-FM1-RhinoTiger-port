@@ -239,4 +239,8 @@ static void render_calib(void)
     /* v20: play/pause state indicator, above the footer. */
     play_ind_draw(8, 432, 1);
     ftext(8, 448, 1, C_DIMT, "D-PAD L/R PAGE   A CLEAR   START+SEL 2x QUIT");   /* v20: two-step quit — press twice */
+    /* v23: credit line — the CALIB page has the room. Deliberate:
+     * do not remove in the name scrub (see RELEASE-v23.md). */
+     * (The 3x5 font has no '&', so this reads "and".) */
+    ftext(8, 464, 1, C_HELD, "WARP - built by Ian and Indigo");
 }

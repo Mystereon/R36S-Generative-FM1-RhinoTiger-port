@@ -2,7 +2,7 @@
  * ucontext fields, which glibc guards behind __USE_GNU. */
 #define _GNU_SOURCE
 
-/* rhinotiger-host v13 — the NATIVE RhinoTiger port for the R36S (KNULLI).
+/* warp-host v23 — the NATIVE RhinoTiger port for the R36S (KNULLI).
  *
  * v10 deletes the WebAssembly layer entirely. RhinoTiger's own C sources
  * (app/app.c + app/dsp/psy.c, verbatim from hacha/rhinotiger @ 2405ccf,
@@ -12,7 +12,7 @@
  * ran as a wasm3 module at ~0.4x realtime now runs as native code.
  *
  * What changed vs v9 (the harness; the app is untouched):
- *  - no .rfm1, no wasm3, no module argument: `./rhinotiger-host` alone.
+ *  - no .rfm1, no wasm3, no module argument: `./warp-host` alone.
  *  - audio is app_render() in 256-frame blocks, 24-bit (APP_BLOCK), not
  *    the wasm 128-frame path; the 24-bit samples are shifted >> 8 to s16.
  *  - there is no app_tick(): RhinoTiger defines no 1 kHz tick (APP_TICK
@@ -25,9 +25,11 @@
  *    channels swapped (the wasm LCD buffer is byte-swapped RGB565 and
  *    v9's LUT read it as plain RGB565); v10 stores true RGB565, so the
  *    amber theme is amber again.
- *  - settings live in plain files (rhinotiger.store0) via
- *    plat_store_load/save; a v9 rhinotiger.flash (FMB1) beside the
+ *  - settings live in plain files (warp.store0) via
+ *    plat_store_load/save; a v9 warp.flash (FMB1) beside the
  *    binary is migrated once, object 0 -> store0, then ignored.
+ *    A legacy rhinotiger.store0/1 or rhinotiger.flash is migrated
+ *    the same way (v23: the install was renamed Warp).
  *  - the live layer reads the app's real state (r36s_page_is_echo(),
  *    ps_playing(), ps_fx_name()) instead of hunting LED bytes through
  *    a keymap; everything else about it is unchanged (ECHO 4x4 grid,

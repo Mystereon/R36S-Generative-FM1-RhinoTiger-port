@@ -204,7 +204,7 @@ uint8_t touch_pressure(uint32_t key)
 }
 
 /* --- settings store: plain files beside the binary. One file per
- * object (rhinotiger.store0 = settings, .store1 = panel, unused).
+ * object (warp.store0 = settings, .store1 = panel, unused).
  * The app saves with plat_store_save directly (no periodic flush
  * needed — v9's flash_save existed because the wasm store was
  * in-memory). Writes are atomic (temp file + rename) so a power cut
@@ -212,7 +212,7 @@ uint8_t touch_pressure(uint32_t key)
 static char store_dir[512] = ".";
 static void store_path(uint32_t obj, char *out, size_t outn)
 {
-    snprintf(out, outn, "%s/rhinotiger.store%u", store_dir, obj);
+    snprintf(out, outn, "%s/warp.store%u", store_dir, obj);
 }
 int plat_store_load(uint32_t obj, void *dst, uint32_t max)
 {
@@ -276,12 +276,21 @@ int plat_store_size(uint32_t obj)
 }
 int plat_store_room(void) { return (int)PLAT_STORE_MAX; }
 
-/* --- v9 flash migration: a v9 rhinotiger.flash (FMB1: magic "FMB1",
- * count, length, per-object (number, length, bytes), CRC-32 — see
- * base/host/rfm1.c rf_store_in) beside the binary has its object 0
- * (OBJ_SETTINGS, the same settings_t the native app reads) copied
- * into rhinotiger.store0 once. After that the .flash is ignored:
- * the native store is the live one. Runs before app_init. --- */
+/* --- v9 flash migration + v23 legacy-store migration: the live
+ * store is warp.store0/1 beside the binary. A v9 warp.flash (FMB1:
+ * magic "FMB1", count, length, per-object (number, length, bytes),
+ * CRC-32 — see base/host/rfm1.c rf_store_in) beside the binary has
+ * its object 0 (OBJ_SETTINGS, the same settings_t the native app
+ * reads) copied into warp.store0 once. After that the .flash is
+ * ignored: the native store is the live one.
+ * v23: the install was renamed from RhinoTiger to Warp, so the
+ * migration also accepts the old names. If warp.store0 is absent
+ * and a legacy rhinotiger.store0 is beside the binary, it is copied
+ * to warp.store0 (and rhinotiger.store1 to warp.store1) — a v22
+ * install keeps its settings with no user action. Failing that, a
+ * legacy rhinotiger.flash is read the same way as warp.flash, and
+ * on a successful migration it is copied to warp.flash so the
+ * folder is self-consistent afterwards. Runs before app_init. --- */
 static uint32_t store_crc32(const uint8_t *p, uint32_t n)
 {
     uint32_t c = ~0u;
@@ -296,6 +305,24 @@ static uint32_t store_get32(const uint8_t *p)
 {
     return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
+static int copy_file(const char *src, const char *dst)
+{
+    FILE *in = fopen(src, "rb");
+    if (!in) return -1;
+    FILE *out = fopen(dst, "wb");
+    if (!out) { fclose(in); return -1; }
+    uint8_t buf[4096];
+    size_t n;
+    int ok = 0;
+    while ((n = fread(buf, 1, sizeof buf, in)) > 0) {
+        if (fwrite(buf, 1, n, out) != n) { ok = -1; break; }
+    }
+    if (ferror(in)) ok = -1;
+    fclose(in);
+    if (fclose(out) != 0) ok = -1;
+    if (ok != 0) remove(dst);
+    return ok;
+}
 static void migrate_v9_flash(void)
 {
     char spath[600];
@@ -304,9 +331,33 @@ static void migrate_v9_flash(void)
         logmsg("store: settings file present, v9 flash ignored\n");
         return;
     }
+    /* v23: legacy store — a v22 install's rhinotiger.store0/1 carry
+     * over to warp.store0/1, so the settings survive the rename
+     * with no user action. */
+    char legacy[600];
+    snprintf(legacy, sizeof legacy, "%s/rhinotiger.store0", store_dir);
+    if (access(legacy, F_OK) == 0) {
+        if (copy_file(legacy, spath) == 0) {
+            logmsg("store: migrated legacy rhinotiger.store0 -> warp.store0\n");
+            char legacy1[600], spath1[600];
+            snprintf(legacy1, sizeof legacy1, "%s/rhinotiger.store1", store_dir);
+            snprintf(spath1, sizeof spath1, "%s/warp.store1", store_dir);
+            if (access(legacy1, F_OK) == 0 && copy_file(legacy1, spath1) == 0)
+                logmsg("store: migrated legacy rhinotiger.store1 -> warp.store1\n");
+            return;
+        }
+        logmsg("store: could not copy legacy rhinotiger.store0, continuing\n");
+    }
+    /* v9 flash: warp.flash first, then the legacy rhinotiger.flash. */
     char fpath[600];
-    snprintf(fpath, sizeof fpath, "%s/rhinotiger.flash", store_dir);
+    snprintf(fpath, sizeof fpath, "%s/warp.flash", store_dir);
+    int legacy_flash = 0;
     FILE *f = fopen(fpath, "rb");
+    if (!f) {
+        snprintf(fpath, sizeof fpath, "%s/rhinotiger.flash", store_dir);
+        f = fopen(fpath, "rb");
+        legacy_flash = 1;
+    }
     if (!f) {
         logmsg("store: no v9 flash file, fresh settings\n");
         return;
@@ -339,8 +390,18 @@ static void migrate_v9_flash(void)
         uint32_t obj = store_get32(buf + pos), l = store_get32(buf + pos + 4);
         if (obj >= OBJ_NOBJ || l > PLAT_STORE_MAX || pos + 8u + l > 12u + len) break;
         if (obj == OBJ_SETTINGS) {
-            if (plat_store_save(OBJ_SETTINGS, buf + pos + 8, l) == 0)
+            if (plat_store_save(OBJ_SETTINGS, buf + pos + 8, l) == 0) {
                 logmsg("store: migrated v9 flash object 0 (%u bytes) — settings carried over\n", l);
+                /* v23: a legacy rhinotiger.flash that migrated is
+                 * copied to warp.flash, so the folder is
+                 * self-consistent afterwards. */
+                if (legacy_flash) {
+                    char wpath[600];
+                    snprintf(wpath, sizeof wpath, "%s/warp.flash", store_dir);
+                    if (copy_file(fpath, wpath) == 0)
+                        logmsg("store: legacy rhinotiger.flash copied to warp.flash\n");
+                }
+            }
             free(buf);
             return;
         }

@@ -1,7 +1,8 @@
 #!/bin/bash
-# Build rhinotiger-host v18 (the NATIVE RhinoTiger port for the R36S,
-# WARP build: visualisation page (thirteen modes, incl. GOOM) + WARP
-# splash + real-music hooks at full speed, 24 hooks).
+# Build warp-host v23 (the NATIVE RhinoTiger port for the R36S,
+# WARP build: 40 visualisation modes incl. GOOM + scene modes, WARP
+# splash, real-music hooks at full speed, 24 hooks, DX7 voices,
+# CALIB page, global tempo 50..250 BPM, two-step quit).
 #   ./build.sh            native x86_64 build -> build/host-x86_64
 #   ./build.sh arm64      aarch64 cross build -> build/host-aarch64 (DYNAMIC)
 #   ./build.sh test       native regression tests -> build/test_evdev

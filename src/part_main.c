@@ -115,11 +115,11 @@ int main(int argc, char **argv)
         }
         else if (!strcmp(argv[i], "--help")) {
             printf("usage: %s [--headless SECONDS] [--wav F] [--ppm F] [--audio DEV] [--fb DEV] [--log F] [--no-log] [--safe-video] [--no-audio] [--test-segfault] [--gain G] [--tempo full|tape|auto] [--master V]\n", argv[0]);
-            printf("v21 WARP native: no .rfm1 module file (the engine is compiled in).\n");
+            printf("v23 WARP native: no .rfm1 module file (the engine is compiled in).\n");
             fflush(stdout);
             return 0;
         } else if (argv[i][0] != '-') {
-            fprintf(stderr, "v21 WARP native: no module file — just run %s (a .rfm1 is not used anymore)\n", argv[0]);
+            fprintf(stderr, "v23 WARP native: no module file — just run %s (a .rfm1 is not used anymore)\n", argv[0]);
             return 2;
         }
         else { fprintf(stderr, "unknown option: %s\n", argv[i]); return 2; }
@@ -138,7 +138,7 @@ int main(int argc, char **argv)
     snprintf(store_dir, sizeof store_dir, "%s", dirbuf);
     if (!log_path && !no_log) {
         char lp[600];
-        snprintf(lp, sizeof lp, "%s/rhinotiger-host.log", dirbuf);
+        snprintf(lp, sizeof lp, "%s/warp-host.log", dirbuf);
         g_logf = fopen(lp, "a");
     } else if (log_path) {
         g_logf = fopen(log_path, "a");
@@ -184,8 +184,8 @@ int main(int argc, char **argv)
         *(volatile unsigned char *)0xdead0000UL = 0;
         _exit(42);
     }
-    logmsg("WARP host v21 native starting, pid %d\n", (int)getpid());
-    fprintf(stderr, "WARP host v21 native starting, pid %d\n", (int)getpid());
+    logmsg("WARP host v23 native starting, pid %d\n", (int)getpid());
+    fprintf(stderr, "WARP host v23 native starting, pid %d\n", (int)getpid());
     fflush(stderr);
     /* v18: keep the device awake while the port runs (consoleblank +
      * autosleep off), restored on clean exit. */
@@ -201,7 +201,7 @@ int main(int argc, char **argv)
     panel_master(master_arg >= 0 ? master_arg : 4096);
     logmsg("panel ready: master %d, world %d %s\n", panel_master_get(),
            ps_world_now(), ps_world_name(ps_world_now()));
-logmsg("v21: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
+logmsg("v23: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
            tempo_opt == 0 ? "auto" : tempo_opt == 1 ? "full" : "tape",
            panel_master_get());
     /* v19: ONE global tempo, 50..250 BPM, default 136 (the GROOVE

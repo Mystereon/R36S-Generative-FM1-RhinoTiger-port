@@ -1,8 +1,86 @@
-# RhinoTiger on the R36S (KNULLI port) — v21 (the button-reading fix)
+# WARP on the R36S (KNULLI port) — v23 (the Warp rename)
 
 Generative psytrance firmware **RhinoTiger v1.2** by hacha, running on the
 R36S. It plays by itself — dark psy to hi-tech, 8 worlds, 4 macros — and
 you steer it with the R36S controls.
+
+## What's new in v23 — please read
+
+v23 is v22 with one change: the install is renamed from RhinoTiger to
+Warp. Same engine, same AUTO PLAY, same two-step quit and play
+indicator, same CALIB page, same 40 VIS modes, same DX7 voices — the
+music itself is unchanged, and the headless audio is bit-identical to
+v22.
+
+**What changed:** the folder is now `Warp/` (not `RhinoTiger/`), the
+launcher is `Warp.sh`, the binary is `warp-host`, the host log is
+`warp-host.log`, and the settings live in `warp.store0` / `warp.store1`
+(a v9 `warp.flash` is read once, for migration, as before).
+`launch.log` keeps its name. The repo is renamed too, to
+`R36S-Generative-FM1-Warp-port` (the old URL redirects).
+
+**Your settings carry over.** If you upgrade the way the install
+steps say (copy `rhinotiger.flash` out of the old folder first, then
+put it back into the new `Warp/` folder before the first launch), the
+host reads it and your world and settings survive — and it copies the
+file to `warp.flash` afterwards. A v22 `rhinotiger.store0` / `store1`
+left in the folder is picked up the same way, so nothing is stranded
+either way.
+
+**What to try first.** Install it as `Warp` (delete the old
+`RhinoTiger/` folder first, copy `rhinotiger.flash` across first if
+you want your settings), launch **Warp** from Ports, and everything
+should feel exactly like v22.
+
+## What's new in v22 — please read
+
+v22 is v21 with three changes. Same engine, same AUTO PLAY, same two-step
+quit and play indicator, same CALIB page — the music itself is unchanged,
+but Goom no longer stutters the audio, the VIS page has 14 new scene modes
+(40 in all), and the hooks can now be played with real DX7 patches.
+
+**Goom, tempered.** Goom was stuttering the audio on the device. The
+cause is Goom's peak frame cost, not its average: measured on qemu,
+a 320x240 Goom frame averages 5.3 ms but the worst frame costs 26 ms
+(and 54 ms with the upscale outlier) — about nine times the 5.8 ms
+audio-block budget — so a bad frame starves the audio callback.
+v22 renders Goom at 160x120 (instead of 320x240) and at half rate
+(15 fps instead of 30), with the existing drop-frame rule kept as a
+backstop. The worst frame now costs 8.4 ms total, and the average is
+about 1.4 ms. The picture is softer (a 4x upscale instead of 2x) and
+moves at 15 fps, which suits Goom's slow flow — it is still Goom,
+and a sustained 60-second GOOM run now has 0 xruns.
+
+**Fourteen new VIS scene modes — 40 in all.** The VIS page now has
+real places, not just abstractions: FOREST, LAKE, SKY, BEACH, DESERT,
+CLUB, CAMP, FARM, CITY, OCEAN, MOUNTAINS, SPACE, RAIN, SUNSET. Each
+one is a scene — a horizon, a sky, ground, and recognisable details
+(trees, a tent and campfire, a disco ball and lasers, a windmill and
+barn, a skyline, a lighthouse, a ringed planet) — and each has
+details that move with the music: the beat makes the fire flare and
+the lasers sweep, the spectrum drives one tree / building / wave /
+ripple per band, and the level drives the sun, the mist, the
+fireflies. A cycles through all 40 modes with wrap, and plays no
+note on VIS, as before.
+
+**DX7 voices for the hooks.** The hooks can now be played with six
+real DX7 patches from the Richard_DX9 SysEx bank — DX9.10, DX9.18,
+DX9.2, DX9.8, DX9.9, DX9.14 — through a 6-operator FM voice built
+into the host synth (the algorithms those patches use, with their
+own operator envelopes, ratios, levels, feedback and LFO). The
+existing lush voice is still the default. On the HOOKS page, L1/R1
+now cycle the hook voice (LUSH / DX9.10 / DX9.18 / DX9.2 / DX9.8 /
+DX9.9 / DX9.14) — L1/R1 still drive the ALGO encoder on every other
+page. The voice name shows in the HOOKS status line. The DX7 voices
+bypass the phaser, so they sound like the raw patches.
+
+**What to try first.** Open VIS (one SELECT right past GLOBAL) and
+press A to walk through the new scenes — FOREST is first, then LAKE,
+SKY, BEACH, DESERT, CLUB, CAMP, FARM, CITY, OCEAN, MOUNTAINS,
+SPACE, RAIN, SUNSET. Leave it on GOOM for a minute and listen for
+stutter — there should be none. On HOOKS, press L1/R1 to cycle the
+voice and hear the DX7 patches on FLIM (DX9.10 and DX9.18 are the
+full-level ones).
 
 ## What's new in v21 — please read
 
@@ -532,54 +610,58 @@ inside it.
 
 1. **Settings (optional, do this first if you want them kept):**
    copy `rhinotiger.flash` out of the old `roms/ports/RhinoTiger/`
-   folder somewhere safe. If you skip this, v11 starts fresh.
+   folder somewhere safe. If you skip this, v23 starts fresh.
 2. Delete the old attempt from the card: `roms/ports/RhinoTiger/`
    and any `roms/ports/rhinotiger.sh` / `RhinoTiger.sh`.
 3. Unzip **this zip directly into `roms/ports/`** — do not unzip it
    into a new folder first. You should end up with exactly:
    ```
-   roms/ports/RhinoTiger.sh
-   roms/ports/RhinoTiger/rhinotiger-host
-   roms/ports/RhinoTiger/README.md
+   roms/ports/Warp.sh
+   roms/ports/Warp/warp-host
+   roms/ports/Warp/README.md
    ```
    There is no `.rfm1` file any more — the engine is compiled into
-   `rhinotiger-host`.
+   `warp-host`.
 4. If you saved `rhinotiger.flash` in step 1, put it back into the
-   new `roms/ports/RhinoTiger/` folder now, before the first launch.
+   new `roms/ports/Warp/` folder now, before the first launch.
    It is only read once; after that first launch you can delete it.
+   (The host also picks up a v22 `rhinotiger.store0` / `store1` left
+   in the folder, and copies a migrated `rhinotiger.flash` to
+   `warp.flash` — so the settings survive either way.)
 5. Put the card back in the R36S and boot KNULLI.
 6. Start → Game Settings → Update Gamelists (or reboot), then open
-   **Ports** and launch **RhinoTiger**.
+   **Ports** and launch **Warp**.
 
-The launcher restores the exec bit on `rhinotiger-host` on every launch
+The launcher restores the exec bit on `warp-host` on every launch
 anyway (harmless belt-and-braces — the files on the card are already
-executable), and it writes `launch.log` in the `RhinoTiger/` folder
+executable), and it writes `launch.log` in the `Warp/` folder
 even if the harness never starts — so a bounce-back is never silent.
 
 One quirk to know when reading the logs: the R36S clock is wrong (it
 says July 2018), so ignore the timestamps in `launch.log` and
-`rhinotiger-host.log` and go by the order of the lines instead.
+`warp-host.log` and go by the order of the lines instead.
 
 No files are written anywhere else. Settings are saved in
-`rhinotiger.store0` / `rhinotiger.store1` in the `RhinoTiger/`
-folder (v9's `rhinotiger.flash` is only read once, for migration);
-the harness log is `rhinotiger-host.log` there, and the launcher log
+`warp.store0` / `warp.store1` in the `Warp/`
+folder (v9's `warp.flash` is only read once, for migration — a legacy
+`rhinotiger.flash` is read the same way);
+the harness log is `warp-host.log` there, and the launcher log
 is `launch.log`.
 
 ## If it still bounces back to the menu — or hangs
 
-Check the card afterwards for these files in `roms/ports/RhinoTiger/`:
+Check the card afterwards for these files in `roms/ports/Warp/`:
 
 - **No `launch.log` at all** → the `.sh` itself never ran (wrong
   place, or EmulationStation didn't pick it up after the gamelist
   refresh). Check the layout above, exactly.
-- **`launch.log` exists but no `rhinotiger-host.log`** → the launcher
+- **`launch.log` exists but no `warp-host.log`** → the launcher
   ran, the harness didn't start. Send `launch.log` — it records
   `pwd`, the file listing, and whether the host was executable.
 - **Both logs exist** → the harness started. Send both logs. How to
   tell a hang from a crash:
   - **Hang:** the log just stops — no `FATAL:` line, and no
-    `RhinoTiger exited (code ...)` line in `launch.log`. (v10 hung
+    `Warp exited (code ...)` line in `launch.log`. (v10 hung
     exactly like this: the launcher text froze on screen and the
     host log was 0 bytes.) v11's pre-flight lines narrow it down:
     no `pre-flight done, starting host now` → the hang is in
@@ -656,7 +738,7 @@ playing underneath; the live layer is how you play *on top of it*.
 |---|---|---|
 | START | PLAY | start / stop the sequencer. **Stopping the music also turns AUTO PLAY off**, so it stays stopped (press START again to play; AUTO PLAY stays off until you turn it back on from the AUTO page). |
 | SELECT | SAVE | break (drop) on most pages; **on the GLOBAL page: saves settings** |
-| A | white key under cursor | punch FX cell (click = latch, hold = momentary). **On the VIS page: cycles the visual mode** (SPECTRUM → SCOPE → PLASMA → VECTOR → PLANETS → ORGANIC → TUNNEL → STARFIELD → KALEIDOSCOPE → FIRE → RADIAL → WAVE → GOOM → SYNTHWAVE → RADAR → INVADERS → MAZE → VECTCUBE → HELIX → VORTEX → LISSAJOUS → WARP → WAVEFORM → MILKDROP → MATRIX → CONWAY → back) and plays no note. **On the HOOKS page: toggles ROTATE** (random hook each AUTO PLAY chapter) and plays no note. **On the CALIB page: clears the event list.** |
+| A | white key under cursor | punch FX cell (click = latch, hold = momentary). **On the VIS page: cycles the visual mode** (SPECTRUM → SCOPE → PLASMA → VECTOR → PLANETS → ORGANIC → TUNNEL → STARFIELD → KALEIDOSCOPE → FIRE → RADIAL → WAVE → GOOM → SYNTHWAVE → RADAR → INVADERS → MAZE → VECTCUBE → HELIX → VORTEX → LISSAJOUS → WARP → WAVEFORM → MILKDROP → MATRIX → CONWAY → FOREST → LAKE → SKY → BEACH → DESERT → CLUB → CAMP → FARM → CITY → OCEAN → MOUNTAINS → SPACE → RAIN → SUNSET → back) and plays no note. **On the HOOKS page: toggles ROTATE** (random hook each AUTO PLAY chapter) and plays no note. **On the CALIB page: clears the event list.** |
 | B / X / Y | white keys G3 / A3 / B3 | punch FX cells 2 / 3 / 4 (same click/hold rule) |
 | L1 / R1 | ALGO encoder - / + | kit / type |
 | L2 / R2 | - | **select the knob**: R2 = next knob, L2 = previous knob (K1 → K2 → K3 → K4 → K1). The selected knob's name goes **red**; the left stick left/right adjusts it. Octave +/- is unmapped. |
@@ -672,7 +754,7 @@ playing underneath; the live layer is how you play *on top of it*.
 
 ## Test steps (first run)
 
-1. Launch it. The RhinoTiger screen should appear within a couple of
+1. Launch it. The WARP screen should appear within a couple of
    seconds: `COLD SIGNAL` at the top, **136 BPM**, KICK / BASS / PERC lanes.
 2. The music should be playing at full tempo straight away — not slow
    and low the way v9's tape mode sounded. (Press **START** if it
@@ -704,7 +786,7 @@ playing underneath; the live layer is how you play *on top of it*.
    the Ports menu. (Press any other button instead and the box goes
    away, back to normal play.)
 
-## Test steps — the VIS page (v14, twenty-six modes since v19)
+## Test steps — the VIS page (v14, forty modes since v22)
 
 11. Press **D-pad right** repeatedly until you have gone past GLOBAL
     — the visualisation page should take over the whole screen
@@ -714,7 +796,7 @@ playing underneath; the live layer is how you play *on top of it*.
     then PLASMA, VECTOR, PLANETS, ORGANIC, TUNNEL, STARFIELD,
     KALEIDOSCOPE, FIRE, RADIAL, WAVE, GOOM, SYNTHWAVE, RADAR, INVADERS,
     MAZE, VECTCUBE, HELIX, VORTEX, LISSAJOUS, WARP, WAVEFORM, MILKDROP,
-    MATRIX, CONWAY, back to SPECTRUM), each one moving with the music,
+    MATRIX, CONWAY, FOREST, LAKE, SKY, BEACH, DESERT, CLUB, CAMP, FARM, CITY, OCEAN, MOUNTAINS, SPACE, RAIN, SUNSET, back to SPECTRUM), each one moving with the music,
     its name at the top. The beat should flash the frame border in time.
 13. On the VIS page, press **R2** — the red knob name should change
     (K1 → K2 …), and the right stick up/down should still adjust
@@ -740,7 +822,7 @@ playing underneath; the live layer is how you play *on top of it*.
     page should open (`CALIB` at the top, `BUTTON / AXIS DIAGNOSTIC`).
     Press **START** — a line with `START` and `PRESS` should appear
     in the list, and `HELD: START` below it; release — `RELEASE`.
-    Move a stick — an axis line with the raw value and the 0..4095
+    Move a stick — an axis line with the raw value and the -1800..1800
     range should appear. Press **A** — the list should clear.
     Press **D-pad left** — back to HOOKS.
 16. Press **D-pad left/right** until the GROOVE page shows. The first
@@ -786,7 +868,7 @@ playing underneath; the live layer is how you play *on top of it*.
   Does the left stick punch FX off the ECHO page (UP stutter, DOWN
   reverse, LEFT/RIGHT sweep), and move the cursor on ECHO/GRID?
 - **VIS page:** does it open (D-pad right past GLOBAL) and close
-  (D-pad left)? Does **A** cycle through all twenty-six modes, and does
+  (D-pad left)? Does **A** cycle through all forty modes, and does
   each one move with the music? Does the beat flash the border in time?
   The speed ratio (`drift:` lines) while a VIS mode is showing —
   especially PLASMA, ORGANIC, FIRE, KALEIDOSCOPE, GOOM, VECTCUBE and
@@ -803,26 +885,26 @@ playing underneath; the live layer is how you play *on top of it*.
 - If you kept your v9 flash file: did the `store: migrated v9 flash
   object 0` line appear, and did your world survive?
 - If it quits or crashes, copy `launch.log` and
-  `rhinotiger-host.log` off the card and send them.
+  `warp-host.log` off the card and send them.
 - If a setting doesn't survive a restart (change something, go to the
   GLOBAL page with MENU, press SELECT to save, quit, relaunch), say so —
-  and whether `rhinotiger.store0` exists in the folder.
+  and whether `warp.store0` exists in the folder.
 
 ## What's in this folder
 
 | File | What it is |
 |---|---|
-| `../RhinoTiger.sh` | launcher (in `roms/ports/`, beside this folder) |
-| `rhinotiger-host` | the harness + the RhinoTiger engine, aarch64, dynamically linked (needs `libasound.so.2` on the device — KNULLI has it — plus the kernel, `/dev/dri/card0`, `/dev/snd`, evdev) |
+| `../Warp.sh` | launcher (in `roms/ports/`, beside this folder) |
+| `warp-host` | the harness + the RhinoTiger engine, aarch64, dynamically linked (needs `libasound.so.2` on the device — KNULLI has it — plus the kernel, `/dev/dri/card0`, `/dev/snd`, evdev) |
 | `README.md` | this file |
 | `LICENSE-RhinoTiger.txt` | GPL-3.0 (RhinoTiger) |
 | `src/host.c`, `src/build.sh` | the harness source, so it can be reviewed and changed |
 | `src/unity_r36s.c`, `src/r36s.h` | the app + graphics, compiled verbatim from RhinoTiger's sources, and the R36S screen definition |
-| `src/part_*.c`, `src/assemble_host.py` | the platform layer (the ~15 functions the app needs, the panel, the store, the virtual clock), the VIS page (`src/part_vis.c`: FFT, thirteen modes incl. GOOM, beat pulse), the HOOKS page (`src/part_hooks.c`: the 24 hooks at full speed, scrollable list) and the script that assembles `host.c` from the parts + the v9 harness pieces |
-| `src/test_evdev.c` | 333 regression tests (run with `./build.sh test`) |
+| `src/part_*.c`, `src/assemble_host.py` | the platform layer (the ~15 functions the app needs, the panel, the store, the virtual clock), the VIS page (`src/part_vis.c`: FFT, forty modes incl. GOOM + scene modes, beat pulse), the HOOKS page (`src/part_hooks.c`: the 24 hooks at full speed, scrollable list) and the script that assembles `host.c` from the parts + the v9 harness pieces |
+| `src/test_evdev.c` | 618 regression tests (run with `./build.sh test`) |
 | `src/hooks/` | the 24 hook melodies (`*_core.h`, PPQ=480, 8 bars each) + `README.md` (how to add another) |
 | `src/goom/` | the vendored Goom 2k4 visualiser core (GStreamer `gst-plugins-good`, LGPL-2.0-or-later) + `COPYING`; `src/goom-shim/` holds the two shim headers standing in for glib/gst |
-| `src/patches/tempo-136.patch` | the v13 tempo pin: all 8 world BPMs → 136, AUTO PLAY's chapter target → 136, and the manual tempo nudge during AUTO PLAY → 136. Applied by `build.sh` at build time; the vendored sources in `src/rt/` stay pristine. See `src/README.md` for the full v13 notes. |
+| `src/patches/tempo-global.patch` | the v19 global tempo: one tempo, 50..250 BPM, default 136, driven by the GROOVE page's TEMPO knob. Applied by `build.sh` at build time; the vendored sources in `src/rt/` stay pristine. See `src/README.md` for the full v19 notes. |
 | `src/rt/` | RhinoTiger's own sources, verbatim: `app/` (app.c, dsp/psy.c, events/fx/line/hands), `base/include` (plat.h, fastmath.h, fm1b_config.h), `base/device` (gfx.c, announce.c), `base/lib` (touch.h), the Barlow fonts + `gen_font.py` |
 | `src/generated/felucca_font.h` | the generated font header (Barlow, plain format, as the device build) |
 | `src/asound-arm64/` | the arm64 sound-library headers + link library the cross build needs, so the port is self-contained — `./build.sh arm64` works from this folder alone (the native build uses the system libasound2-dev instead) |

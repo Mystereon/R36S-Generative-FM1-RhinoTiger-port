@@ -44,6 +44,19 @@ KALEIDOSCOPE, FIRE, RADIAL, WAVE; twelve cyclable modes in total).
 No assembler rep() changes: the mode list, the cycle and the render
 switch all live in part_vis.c, and A / script "vmode" already cycle
 whatever VIS_NMODES is.
+v22 (three parts): (1) Goom tempered (part_vis.c only — 160x120 at
+half rate, 15 fps); (2) 14 new VIS scene modes (part_vis.c only);
+(3) DX7 SysEx voices adopted (part_dx7.c — a 6-op FM voice for the
+hooks, the six alive DX9 patches; part_hooks.c routes hook notes to
+it when the VOICE selector is not LUSH, L1/R1 on HOOKS cycle the
+voice, script "voice:NAME" sets it for the proof).
+v23 (one change): the install is renamed from RhinoTiger to Warp
+(folder Warp/, launcher Warp.sh, binary warp-host, log warp-host.log,
+store warp.store0/1, flash warp.flash), with migration from the
+legacy rhinotiger.* names (part_platform.c + part_main.c only — the
+legacy store0/1 are copied over, and a legacy .flash is read and
+then copied to warp.flash). The RhinoTiger credit stays everywhere
+it belongs, the repo is untouched, and nothing else changes.
 Usage: python3 assemble_host.py
 """
 import sys
@@ -70,6 +83,7 @@ chunks = [
     ("v9 live layer + render_frame (577-826)", splice(577, 826)),
     ("v14 VIS page", part("part_vis.c")),
     ("v15 WARP splash", part("part_splash.c")),
+    ("v22 DX7 FM voice", part("part_dx7.c")),
     ("v15 HOOKS page", part("part_hooks.c")),
     ("v18 idle screensaver", part("part_idle.c")),
     ("v19 button calibration", part("part_calib.c")),
@@ -1293,6 +1307,32 @@ rep("""        if (!done && !strcmp(act, "start")) { script_add(ms, 18, BTN_STAR
         if (!done && !strcmp(act, "gr3")) { script_add(ms, 18, BTN_TRIGGER_HAPPY4, 0); script_add(ms + 100, 19, BTN_TRIGGER_HAPPY4, 0); done = 1; }   /* v21: GO-Super R3 (0x2c3) */""")
 rep("""        case 18: ev_key(script_evs[i].a, 1); break;   /* v20: evdev key press (start/select) */""",
 """        case 18: ev_key(script_evs[i].a, 1); break;   /* v20: evdev key press (start/select; v21: gstart/gselect/gmenu/gl3/gr3 too) */""")
+
+# --- v22 edits to the spliced v9 code ---
+# L1/R1 on the HOOKS page cycle the hook VOICE (LUSH / DX9.*) instead
+# of the ALGO encoder; everywhere else they still drive ALGO. The
+# check runs first and returns 1 when consumed, so the encoder never
+# sees the turn. hooks_voice_enc lives in part_hooks.c, which is
+# spliced before this section, so it is visible here.
+rep("""    case BTN_TL:    if (press) panel_enc(E_ALGO, -1); break;
+    case BTN_TR:    if (press) panel_enc(E_ALGO, +1); break;""",
+"""    case BTN_TL:    if (press && !hooks_voice_enc(-1)) panel_enc(E_ALGO, -1); break;   /* v22: L1 on HOOKS cycles the voice, else ALGO - */
+    case BTN_TR:    if (press && !hooks_voice_enc(+1)) panel_enc(E_ALGO, +1); break;   /* v22: R1 on HOOKS cycles the voice, else ALGO + */""")
+# Script "voice:NAME" sets the hook voice for the headless proof
+# (kind 20). Names are the hook_dx7_names[] entries (LUSH, DX9.10,
+# DX9.18, DX9.2, DX9.8, DX9.9, DX9.14).
+rep("""15 hook (select hook by index), 16 rotate (set/toggle ROTATE: a 0/1/2 = off/on/toggle), 17 calib (open the CALIB page), 18 evkey press (a=code), 19 evkey release (a=code) */""",
+"""15 hook (select hook by index), 16 rotate (set/toggle ROTATE: a 0/1/2 = off/on/toggle), 17 calib (open the CALIB page), 18 evkey press (a=code), 19 evkey release (a=code), 20 voice (set hook voice by index) */""")
+rep("""        if (!done && !strncmp(act, "rotate:", 7)) {   /* v18: rotate:on/off/toggle */""",
+"""        if (!done && !strncmp(act, "voice:", 6)) {   /* v22: voice:LUSH|DX9.10|DX9.18|DX9.2|DX9.8|DX9.9|DX9.14 */
+            for (int v = 0; v < HOOK_DX7_NVOICES && !done; v++)
+                if (!strcmp(act + 6, hook_dx7_names[v])) { script_add(ms, 20, v, 0); done = 1; }
+            if (!done) logmsg("script: unknown voice '%s'\\n", act + 6);
+        }
+        if (!done && !strncmp(act, "rotate:", 7)) {   /* v18: rotate:on/off/toggle */""")
+rep("""        case 19: ev_key(script_evs[i].a, 0); break;   /* v20: evdev key release */""",
+"""        case 19: ev_key(script_evs[i].a, 0); break;   /* v20: evdev key release */
+        case 20: hook_dx7_set(script_evs[i].a); break;   /* v22: script "voice:NAME" */""")
 
 OUT.write_text(host)
 print(f"wrote {OUT} ({OUT.stat().st_size} bytes)")

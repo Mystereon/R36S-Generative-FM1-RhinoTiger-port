@@ -196,6 +196,12 @@ static int hook_pitched_count(int h)
 #define HOOK_TICKS_PER_FRAME (480.0f * 136.0f / (44100.0f * 60.0f))
 #define HOOK_VOICE_LEVEL 0.07f     /* per-voice peak (velocity 80) — v18: lowered from 0.18 (v17) so the hooks sit under the backing; measured on the native build, 30 s: the loudest hook (FLIM) peaks 0.519 at 0.18, i.e. -2 dB vs the engine's 0.654 peak — the hooks dominated. At 0.07 with the revoiced 3-oscillator voice the FLIM peak is ~0.23, ~-9 dB below the engine's peak, and THUNDERSTRUCK ~-12 dB (see the v18 proof). */
 #define HOOK_MAXVOICE 8
+/* v22: the hook VOICE selector — 0 = the lush default, 1..6 = the
+ * six DX7 voices in part_dx7.c (DX9.10, DX9.18, DX9.2, DX9.8, DX9.9,
+ * DX9.14). Tentative here (used by hook_voice_start below); the
+ * names and the setter live after the phaser, and hooks_voice_enc
+ * lives by hooks_cycle_enc. */
+static int hook_dx7_voice;
 
 /* --- the synth (v18, revoiced: lush, dreamy). One voice is THREE
  * slightly detuned oscillators (a chorus-like warmth) — a centre
@@ -264,6 +270,11 @@ static int hook_note_on(int note)   /* sounding (in its gate), not releasing */
 static void hook_voice_start(int note, int vel, uint32_t off_tick)
 {
     hook_sin_init();
+    /* v22: a DX7 voice is selected — the note goes to the FM pool
+     * (part_dx7.c) and the lush voice never starts. The DX7 voice
+     * bypasses the phaser (it is the raw patch); the lush voice
+     * still goes through it. */
+    if (hook_dx7_voice > 0) { dx7_note_on(hook_dx7_voice - 1, note, vel, off_tick); return; }
     int slot = -1;
     for (int i = 0; i < HOOK_MAXVOICE; i++)
         if (hook_voices[i].state == HOOK_V_FREE) { slot = i; break; }
@@ -296,12 +307,19 @@ static void hook_voice_start(int note, int vel, uint32_t off_tick)
 }
 static void hook_voice_release(int note)
 {
+    /* v22: release from BOTH pools — the note may have been started
+     * under either voice, and switching voices releases everything
+     * anyway, so releasing both is always safe. */
+    dx7_note_off(note);
     for (int i = 0; i < HOOK_MAXVOICE; i++)
         if (hook_voices[i].state == HOOK_V_ON && hook_voices[i].note == note)
             hook_voices[i].state = HOOK_V_REL;
 }
 static void hook_all_release(void)
 {
+    /* v22: the DX7 pool goes with the lush one — a hook change,
+     * a pause, or a voice change silences both. */
+    dx7_all_off();
     for (int i = 0; i < HOOK_MAXVOICE; i++)
         if (hook_voices[i].state == HOOK_V_ON) hook_voices[i].state = HOOK_V_REL;
 }
@@ -352,6 +370,31 @@ static void hook_phaser_process(float in_l, float in_r, float *out_l, float *out
     hook_ph_last[0] = xl; hook_ph_last[1] = xr;
     *out_l = in_l * 0.5f + xl * 0.5f;
     *out_r = in_r * 0.5f + xr * 0.5f;
+}
+
+/* --- the VOICE selector (v22): which voice the hooks play with.
+ * 0 = LUSH (the v18 default, 3 detuned sines + phaser); 1..6 = the
+ * six DX7 voices from part_dx7.c, in table order DX9.10, DX9.18,
+ * DX9.2, DX9.8, DX9.9, DX9.14. The DX7 voices bypass the phaser
+ * (they are the raw patches). Changing it releases all sounding
+ * voices (both pools) and resets the phaser, so no note hangs
+ * across the change. L1/R1 on the HOOKS page cycle it (see
+ * hooks_voice_enc, by hooks_cycle_enc); the script "voice:NAME"
+ * sets it for the headless proof. --- */
+#define HOOK_DX7_NVOICES 7   /* 0 = LUSH + the 6 DX7 voices */
+static const char *hook_dx7_names[HOOK_DX7_NVOICES] = {
+    "LUSH", "DX9.10", "DX9.18", "DX9.2", "DX9.8", "DX9.9", "DX9.14",
+};
+static void hook_dx7_set(int v)
+{
+    if (v < 0) v = 0;
+    if (v >= HOOK_DX7_NVOICES) v = HOOK_DX7_NVOICES - 1;
+    if (v == hook_dx7_voice) return;
+    hook_dx7_voice = v;
+    hook_all_release();
+    hook_phaser_reset();
+    logmsg("hook: VOICE %s\n", hook_dx7_names[v]);
+    live_dirty = 1;
 }
 
 /* --- the scheduler: position in hook-ticks, driven by rendered frames. --- */
@@ -493,8 +536,8 @@ static void hook_mix(int16_t *pcm, uint32_t frames)
         /* paused (or the logo): no new notes, no advance — but let
          * sounding voices release instead of cutting them dead. */
         hook_all_release();
-        if (!hook_voices_active()) return;
-    } else if (hook_sel == HOOK_OFF && !hook_voices_active()) {
+        if (!hook_voices_active() && !dx7_active()) return;
+    } else if (hook_sel == HOOK_OFF && !hook_voices_active() && !dx7_active()) {
         return;
     }
     /* events in this block's span, with sample offsets. Note-ons come
@@ -505,6 +548,10 @@ static void hook_mix(int16_t *pcm, uint32_t frames)
     int nev = 0;
     float span = (float)frames * HOOK_TICKS_PER_FRAME;
     float pos_end = hook_pos + span;
+    /* v22: release the DX7 voices whose gate ended in this block
+     * (block granularity — the 1.5 s release fade makes the few ms
+     * of early release inaudible). */
+    dx7_poll_off(pos_end);
     if (ps_playing() && hook_sel != HOOK_OFF) {
         const hook_def_t *d = &hook_defs[hook_sel];
         while (hook_cursor < d->n && (float)d->ev[hook_cursor].tick < pos_end) {
@@ -586,8 +633,13 @@ static void hook_mix(int16_t *pcm, uint32_t frames)
          * sees it. */
         float pl, pr;
         hook_phaser_process(l, r, &pl, &pr);
-        int32_t sl = (int32_t)pcm[2 * s] + (int32_t)(pl * 32767.0f);
-        int32_t sr = (int32_t)pcm[2 * s + 1] + (int32_t)(pr * 32767.0f);
+        /* v22: the DX7 voice renders AFTER the phaser (it bypasses
+         * it — the raw patch) and is added to the same PCM. When
+         * no DX7 voice is sounding this adds nothing. */
+        float dl = 0.0f, dr = 0.0f;
+        dx7_render(&dl, &dr);
+        int32_t sl = (int32_t)pcm[2 * s] + (int32_t)((pl + dl) * 32767.0f);
+        int32_t sr = (int32_t)pcm[2 * s + 1] + (int32_t)((pr + dr) * 32767.0f);
         if (sl > 32767) sl = 32767; else if (sl < -32768) sl = -32768;
         if (sr > 32767) sr = 32767; else if (sr < -32768) sr = -32768;
         pcm[2 * s] = (int16_t)sl;
@@ -607,6 +659,7 @@ static void hook_mix(int16_t *pcm, uint32_t frames)
             for (int i = 0; i < HOOK_MAXVOICE; i++)   /* gates straddling the wrap */
                 if (hook_voices[i].state == HOOK_V_ON && hook_voices[i].off_tick >= HOOK_LOOP_TICKS)
                     hook_voices[i].off_tick -= HOOK_LOOP_TICKS;
+            dx7_wrap_off(HOOK_LOOP_TICKS);   /* v22: the FM pool's gates too */
         }
         if (hook_sel != HOOK_OFF) {
             int bar = (int)(hook_pos / (float)HOOK_BAR_TICKS) + 1;
@@ -689,6 +742,18 @@ static int hooks_cycle_enc(int d)
     live_dirty = 1;
     return 1;
 }
+/* v22: L1/R1 on the HOOKS page cycle the hook VOICE (LUSH / DX9.*);
+ * anywhere else they still drive the ALGO encoder. Returns 1 when
+ * consumed. Wraps: past DX9.14 comes LUSH again. */
+static int hooks_voice_enc(int d)
+{
+    if (!hooks_active) return 0;
+    int v = hook_dx7_voice + d;
+    if (v < 0) v = HOOK_DX7_NVOICES - 1;
+    if (v >= HOOK_DX7_NVOICES) v = 0;
+    hook_dx7_set(v);
+    return 1;
+}
 /* --- the page itself: a scrollable list of the 24 hooks (OFF at the
  * top), the selected one in red, the loop status, and the shared
  * chrome (world, BPM, AUTO PLAY, selected knob in red — v13's
@@ -743,14 +808,15 @@ static void render_hooks(void)
         ftext(624, 60, 2, C_DIMT, "^");
     if (hooks_scroll + HOOKS_ROWS_VISIBLE < HOOK_N)
         ftext(624, 60 + (HOOKS_ROWS_VISIBLE - 1) * 34, 2, C_DIMT, "v");
-    /* status: what is playing now. */
+    /* status: what is playing now, and with which voice (v22). */
     {
-        char st[96];
+        char st[112];
         if (hook_sel == HOOK_OFF)
-            snprintf(st, sizeof st, "OFF — generative only");
+            snprintf(st, sizeof st, "OFF — generative only — VOICE %s", hook_dx7_names[hook_dx7_voice]);
         else
-            snprintf(st, sizeof st, "%s — %s, looping, loop %d bar %d",
-                     hook_name(hook_sel), hook_artist(hook_sel), hook_loop + 1, hook_bar);
+            snprintf(st, sizeof st, "%s — %s, looping, loop %d bar %d — VOICE %s",
+                     hook_name(hook_sel), hook_artist(hook_sel), hook_loop + 1, hook_bar,
+                     hook_dx7_names[hook_dx7_voice]);
         ftext(8, 336, 2, C_TEXT, st);
     }
     /* v18: ROTATE state — the toggle (A) and whether the current hook
@@ -788,6 +854,6 @@ static void render_hooks(void)
             if (kname && kname[0])
                 ftext(8 + ftext_w(kb, 2), 412, 2, 0xF800u, kname);
         }
-        ftext(8, 448, 1, C_DIMT, "D-PAD U/D SELECT HOOK   A ROTATE   D-PAD L/R PAGE   R3 ECHO");
+        ftext(8, 448, 1, C_DIMT, "D-PAD U/D SELECT HOOK   A ROTATE   L1/R1 VOICE   D-PAD L/R PAGE   R3 ECHO");
     }
 }
