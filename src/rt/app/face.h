@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only
  * Copyright (C) 2026 hacha */
-/* The boot's face: a rhino-tiger, 240 x 240, row by row, a byte a pixel: its band (high four bits: 0..13 turn
+/* The boot's face: a mascot face, 240 x 240, row by row, a byte a pixel: its band (high four bits: 0..13 turn
  * through the hues, 14 white, 15 gold) and its level (low four, 0 black .. 15 the brightest). Made by
  * tools/face.py; not to be edited by hand. */
 #define FACE_W 240

@@ -1,0 +1,43 @@
+--- a/app/dsp/psy.c
++++ b/app/dsp/psy.c
+@@ -778,6 +778,19 @@
+     return N[(unsigned)k % PS_NBUILD];
+ }
+ void ps_octave(int o) { key_oct = o < -1 ? -1 : o > 2 ? 2 : o; }
++/* max2frames: the DICE full re-roll's register offset. A rolled
++ * state sounds two octaves below the same state reached by hand:
++ * dice_full_reroll (host) sets -24, a hand genre pick clears it
++ * to 0. It applies to the generated voices only — everything that
++ * is born from m.root in mods() below, plus the MACRO track via
++ * ps_root_gen() — and never to ps_root() itself: the hooks set
++ * the key through ps_root()/ps_auto_root and a playing hook is
++ * not transposed. At boot it is 0, so an un-rolled render (the
++ * identity gate included) is bit-identical to before. */
++static volatile int roll_oct;
++void ps_roll_oct(int semis) { roll_oct = semis < -24 ? -24 : semis > 0 ? 0 : semis; }
++int ps_roll_oct_now(void) { return roll_oct; }
++int ps_root_gen(void) { return (auto_root ? auto_root : W[want_world].root + par[P_ROOT]) + roll_oct; }
+ void ps_shed(int on) { shed = (uint8_t)(on != 0); }
+ int ps_shedding(void) { return shed; }
+ void ps_fx(int id, int on) { cmd_post((uint32_t)CMD_FX << 16 | (uint32_t)(id & 31) | (uint32_t)(on != 0) << 5); }
+@@ -1365,7 +1378,7 @@
+     m.detail = (float)(par[P_DETAIL] - 50) / 50.0f;
+     m.dark = (float)(par[P_DARK] - 50) / 50.0f;
+     m.drift = (float)par[P_DRIFT] / 100.0f;
+-    m.root = auto_root ? auto_root : w->root + par[P_ROOT];
++    m.root = (auto_root ? auto_root : w->root + par[P_ROOT]) + roll_oct;   /* max2frames: + the dice roll's register offset (ps_roll_oct) */
+     m.bpm = ext_bpm > 0.0f ? ext_bpm : auto_bpm > 0.0f ? auto_bpm : w->bpm + (float)par[P_TEMPO];
+ }
+ 
+--- a/app/dsp/psy.h
++++ b/app/dsp/psy.h
+@@ -198,6 +198,9 @@
+ #define PS_KIT_GROOVE 6
+ void ps_kit(int turns);
+ void ps_octave(int o);                 /* the keys' events an octave or two up or down (-1..2) */
++void ps_roll_oct(int semis);           /* max2frames: the DICE full re-roll's register offset on the generated voices (0 or -24) */
++int ps_roll_oct_now(void);             /* max2frames: the offset in force (0 at boot and after any hand genre pick) */
++int ps_root_gen(void);                 /* max2frames: the generated material's root — ps_root() with the roll offset applied */
+ 
+ /* the performance (fx.c): the white keys' grid of sixteen effects, each while held (from the next sixteenth where it
+  * takes the music's time), and the parts: muted (a black key tapped, again: back), out while a black key is held, and

@@ -3,7 +3,7 @@
  * Started from fm1-base's template app (charlesvestal/fm1-base, template/app.c, MPL-2.0, by Charles Vestal) and
  * rewritten; a few of its idioms remain (the settings' defaults, app_say(), the keys' edges). The pages, the rule
  * over the knobs and the knob strip follow PaperLagoon's (after HYP-1's). */
-/* RhinoTiger on fm1-base: the app's unity build (compiled into fm1-base's, after the platform: gfx.c and
+/* The app on fm1-base: its unity build (compiled into fm1-base's, after the platform: gfx.c and
  * announce.c are in scope), the glue to the engine (dsp/psy.c, its own -O2 unit) and the screen.
  *
  * Pages, as HYP-1's: SELECT turns through all of them, a button jumps to its own (again: the next of its own) and is
@@ -77,14 +77,16 @@
 #include "logo.h"
 #include "face.h"
 
-#define SET_MAGIC 0x44544852u            /* "RHTD": the settings record (2: the atmos's four; 3: the line's, 8 worlds;
+#define SET_MAGIC 0x45544852u            /* "RHTE": the settings record (2: the atmos's four; 3: the line's, 8 worlds;
                                           * 4: PHASE's four, the breaks' switch gone into BREAKS; 5: MIX's TOP; 6: the
                                           * percussion's and the line's sends, TOP gone; 7: the sounds' new eight; 8:
                                           * BREAK's MORPH, the last; 9: AUTO's two, after the parameters: a 7's and an
                                           * 8's taken, what they lack at its default; A: PERFORM, the last: a 9's too;
                                           * B: LINE 2's four parameters, AUTO's three after them: an A's taken too;
                                           * C: the riff's four: a B's taken too; D: LINE 2 SOUND's four: a C's
-                                          * taken too) */
+                                          * taken too; E: the tracks' engine and voice picks, after AUTO's
+                                          * three: a D's taken too, its picks at the startup defaults) */
+#define SET_MAGICD 0x44544852u           /* "RHTD" */
 #define SET_MAGICC 0x43544852u           /* "RHTC" */
 #define P_NPARAMS_C P_LB_TONE            /* the parameters a C's record holds */
 #define SET_MAGICB 0x42544852u           /* "RHTB" */
@@ -103,12 +105,28 @@ typedef struct {
     int16_t par[P_NPARAMS];
     uint8_t auto_len, auto_set;          /* AUTO PLAY's: 30, 60, 90 minutes, without end; its seed (0: a random one) */
     uint8_t auto_perf;                   /* its hands, how much (0..100) */
+    uint8_t eng[NPART];                  /* E: the hand engine pick per part (the performer's index) */
+    uint8_t voice[NPART];                /* E: its voice pick (CORE: the part's type; a selector engine: the stepper's index) */
 } settings_t;
 static settings_t set;
 #define SET_MIDI 2u                      /* v1.0's MIDI IN (GLOBAL's K4): MIDI in always on now; a save with it
                                           * still read */
 static uint8_t set_dirty;                /* changed since the last save: SAVE is lit */
-#define NTHEME 5                         /* THEME's (the screen's): NEON, ACID, INFRA, ICE, MONO */
+static uint8_t set_picks_live;           /* E: a record loaded (any version): its picks — or, before E, their defaults —
+                                          * are applied at boot. No record (or a rejected one): the startup state governs,
+                                          * untouched (the audio gate renders in exactly that state) */
+static void set_picks_defaults(void)     /* the startup picks: CORE everywhere but LINE string+reverb and EVENTS sampler */
+{
+    int t;
+    for (t = 0; t < NPART; t++) {
+        set.eng[t] = (uint8_t)(t == PART_LINE ? 20 : t == PART_EVENTS ? 34 : 0);   /* 20 STRING, 34 SAMPLER in the performer's table */
+        set.voice[t] = 0;
+    }
+}
+#define NTHEME 10                        /* THEME's (the screen's): NEON, ACID, INFRA, ICE, MONO, EMBER, VIOLET,
+                                          * FOREST, BLOOD (v28: four more, appended — the first five keep
+                                          * their indices, so a stored theme still selects the same one);
+                                          * SOLAR appended at 9 in v32, same rule */
 static void theme_apply(void);
 static const char *theme_name(int t);
 
@@ -152,6 +170,8 @@ void app_panic(void) { ps_play(0); }
 static volatile uint32_t shed_at;        /* the render last over its time (plat_ms; 0: not lately) */
 void app_overload(void)                  /* the render over 90 % of its time: lighter, for 8 seconds after the last */
 {
+    if (ps_perf_now() == 0)              /* v30: PERFORMANCE FULL: never lighter, whatever the render costs */
+        return;
     if (!shed_at)
         shed_n++;
     ps_shed(1);
@@ -163,7 +183,7 @@ static void settings_defaults(void)
 {
     int p;
     set.magic = SET_MAGIC;
-    set.world = 2;                       /* COLD SIGNAL */
+    set.world = 2;                       /* FROSTWIRE */
     set.lights = 1;
     set.flags = 0;
     set.theme = 0;                       /* NEON */
@@ -172,6 +192,7 @@ static void settings_defaults(void)
     set.auto_len = 1;                    /* AUTO: 60 minutes, a random seed */
     set.auto_set = 0;
     set.auto_perf = 50;
+    set_picks_defaults();
 }
 
 static void settings_apply(void)
@@ -181,6 +202,14 @@ static void settings_apply(void)
         ps_set(p, set.par[p]);
     ps_world(set.world);
     theme_apply();
+    if (set_picks_live) {                /* E: the saved picks, through the performer's own setters — the fade/target
+                                          * machinery settles exactly as if they had just been stepped to */
+        int t;
+        for (t = 0; t < NPART; t++) {
+            ps_track_engine(t, set.eng[t]);
+            plat_voice_set(t, set.eng[t], set.voice[t]);
+        }
+    }
 }
 
 void app_init(void)
@@ -201,7 +230,9 @@ void app_init(void)
                  endC = (uint32_t)((char *)&set.par[P_NPARAMS_C] - (char *)&set);
         int oldB = n == (int)((endB + 3u + 3u) & ~3u) && set.magic == SET_MAGICB,
             oldC = n == (int)((endC + 3u + 3u) & ~3u) && set.magic == SET_MAGICC;
-        ok = old7 || old8 || old9 || oldA || oldB || oldC || (n == (int)sizeof set && set.magic == SET_MAGIC);
+        uint32_t endD = (uint32_t)((char *)&set.eng - (char *)&set);
+        int oldD = n == (int)((endD + 3u) & ~3u) && set.magic == SET_MAGICD;
+        ok = old7 || old8 || old9 || oldA || oldB || oldC || oldD || (n == (int)sizeof set && set.magic == SET_MAGIC);
         if (old7 || old8 || old9 || oldA || oldB || oldC) {   /* AUTO's (what there is of them) where they are now,
                                                                * the new parameters' defaults (LINE 2's, the riff's,
                                                                * LINE 2 SOUND's) */
@@ -210,6 +241,10 @@ void app_init(void)
                 (&set.auto_len)[p] = ((uint8_t *)&set)[end + (uint32_t)p];
             for (p = oldC ? P_NPARAMS_C : oldB ? P_NPARAMS_B : P_NPARAMS_A; p < P_NPARAMS; p++)
                 set.par[p] = ps_param(p)->def;
+            set.magic = SET_MAGIC;
+        }
+        if (old7 || old8 || old9 || oldA || oldB || oldC || oldD) {   /* E: records before E hold no picks */
+            set_picks_defaults();
             set.magic = SET_MAGIC;
         }
         if (old7)
@@ -229,6 +264,7 @@ void app_init(void)
         ok = set.par[p] >= ps_param(p)->lo && set.par[p] <= ps_param(p)->hi;
     if (!ok)
         settings_defaults();
+    set_picks_live = ok != 0;
     settings_apply();
     boot_hold = 1;                           /* (the boot's waits and the logo in silence: app_frame lets it go) */
 }
@@ -244,14 +280,23 @@ static const char *const PAGE_NAME[NPAGE] = {"MAIN", "GROOVE", "BREAK", "BUILD",
 static const uint8_t PAGE_BTN[NPAGE] = {B_HOME, B_HOME, B_SEQ, B_SEQ, B_SEQ, B_SEL, B_SEL, B_ENV, B_ENV, B_ENV, B_LFO, B_LFO, B_LFO, B_LFO, B_EDIT,
                                         B_FX, B_GLO};
 /* MIX's tracks: the parts (PART_*), each its level, its send into the echo (-1: none, the kick's and the bass's low
- * end kept out of it) and its mute */
+ * end kept out of it) and its mute — plus, from v26, a seventh track, HOOK: the host's hook bus, not a firmware
+ * part, so it has no level parameter, send or meter of its own (the host supplies them: ps_hook_level/mute/
+ * voice/meter). Its level is the host gain on the hook bus (0..100, 100 = the v25 mix), its K3 is the hook voice,
+ * its K4 mutes the bus. */
 #define NTRACK NPART
+#define MIX_NTRACK 7                    /* v26: the MIX page shows 7 tracks — the six parts + HOOK */
+#define HOOK_TRACK 6                    /* v26: the HOOK track's index in the MIX cycle */
 /* (in the sounds' pages' order: the events, the atmos, then the line) */
 static const int8_t TRACK_PART[NTRACK] = {PART_KICK, PART_BASS, PART_PERC, PART_EVENTS, PART_ATMOS, PART_LINE};
 static const char *const TRACK_NAME[NTRACK] = {"KICK", "BASS", "PERC", "EVENTS", "ATMOS", "LINE"};
 static const int8_t TRACK_LEVEL[NTRACK] = {P_KICK_LEVEL, P_BASS_LEVEL, P_PERC_LEVEL, P_EV_LEVEL, P_ATMOS_LEVEL,
                                            P_LINE_LEVEL};
 static const int8_t TRACK_SEND[NTRACK] = {-1, -1, P_PERC_SEND, P_EV_ECHO, P_ATMOS_WASH, P_LINE_SEND};
+static const char *mix_track_name(int tr)   /* v26: the MIX track's name (HOOK is not in TRACK_NAME) */
+{
+    return tr == HOOK_TRACK ? "HOOK" : TRACK_NAME[tr % NTRACK];
+}
 static uint8_t mix_track;                /* MIX's K1: the track K2 and K3 act on */
 /* the performance's keys (ECHO), and the parts muted (ECHO's black keys, MIX's K4) */
 enum { ROLE_EVENT, ROLE_FX, ROLE_BLACK };
@@ -283,8 +328,10 @@ static int page_par(int p, int k)
         {-1, -1, -1, -1},
     };
     static const int8_t RIFF[4] = {P_RF_DENSITY, P_RF_MUTATE, P_RF_JUMP, P_RF_HOLD};   /* LINE SEQ on a riff */
-    if (p == PG_MIX)
+    if (p == PG_MIX) {
+        if (mix_track == HOOK_TRACK) return -1;   /* v26: HOOK has no firmware parameter (its knobs are host-side) */
         return k == 1 ? TRACK_LEVEL[mix_track % NTRACK] : k == 2 ? TRACK_SEND[mix_track % NTRACK] : -1;
+    }
     if (p == PG_LINE_SEQ && ps_line_riff_now())
         return RIFF[k & 3];
     return PAR[clamp(p, 0, NPAGE - 1)][k & 3];
@@ -295,6 +342,17 @@ static int page_lane(int p)              /* the lane a page acts on (the screen 
     return p == PG_KICK ? LANE_KICK : p == PG_BASS ? LANE_BASS : p == PG_PERC ? LANE_PERC : p == PG_EVENTS ? LANE_EVENTS
          : p >= PG_LINE && p <= PG_LINE_BS ? LANE_LINE : -1;
 }
+
+/* max2ours (the adoption build): set by the host (r36s_adopt_pages,
+ * unity_r36s.c) when it takes over drawing the firmware's pages.
+ * app_frame() still runs every state update exactly as before —
+ * input, AUTO PLAY, the announcer, the marks, the hues — and only
+ * draw() (the render into gfx.c's canvas, blitted to the LCD) is
+ * skipped: the host renders the same pages from the same state
+ * through its own page system (part_fw.c). The boot logo is NOT
+ * gated: it still draws into the LCD as before (the host's WARP
+ * splash covers the screen meanwhile, as it always has). */
+static int app_host_pages;
 
 static struct {
     char msg[2][32];
@@ -311,7 +369,7 @@ static struct {
     uint8_t au_gone;                     /* its effects on the screen have gone off once (the first time is not held back) */
     uint8_t au_out;                      /* its parts out, as last seen */
     uint8_t au_show;                     /* its effects on the screen: the grid's picture, whatever the page */
-    uint32_t turned_at[4];               /* each knob's last turn (the strip lights it) */
+    uint32_t turned_at[5];               /* each knob's last turn (the strip lights it; v30: [4] is a track page's ENGINE) */
     uint32_t last_draw;
     uint32_t seen[NHIT];                 /* the engine's counts as last drawn */
     uint32_t struck_at[NLANE];           /* each lane's last note (the playhead's step flares) */
@@ -325,7 +383,7 @@ static struct {
     uint32_t save_at;                    /* SAVE pressed on GLOBAL at (tapped: saved; held: the knobs' defaults) */
     uint8_t save_wait;                   /* SAVE down on GLOBAL, neither yet */
     uint8_t kits_seen;                   /* the engine's kits as last said */
-    float meter_s[NPART];                /* the mix's meters as drawn (falling back) */
+    float meter_s[NPART + 1];                /* the mix's meters as drawn (falling back) — one more, for the HOOK strip (v26) */
     uint8_t msg_kit;                     /* the message a kit's: its words its parts' types, in their hues (the parts) */
     int8_t thrown_type;
     uint8_t page;
@@ -352,7 +410,7 @@ static int page_part(int p)              /* the part a page shows (PART_*), or -
 }
 static int algo_part(void)              /* ALGORITHM's part: the page's; on MIX, the track's (-1: none) */
 {
-    return ui.page == PG_MIX ? TRACK_PART[mix_track % NTRACK] : page_part(ui.page);
+    return ui.page == PG_MIX ? (mix_track == HOOK_TRACK ? -1 : TRACK_PART[mix_track % NTRACK]) : page_part(ui.page);
 }
 
 static int grid_mode(void) { return ui.page == PG_ECHO; }   /* the keys the performance's */
@@ -463,15 +521,16 @@ static uint32_t app_ms(void)
 static const char *knob_name(int page, int k)
 {
     if (page == PG_GLOBAL)
-        return k == 0 ? "LIGHTS" : k == 1 ? "THEME" : k == 2 ? (plat_cpu2_on() ? "2 CORES" : "1 CORE") : "LIGHTER";   /* (one
-                                                         * core: the second given up, or never started) */
+        return k == 0 ? "TIMEOUT" : k == 1 ? "THEME" : k == 2 ? "PERFORMANCE" : "WARP";   /* v28: K1 is the idle timeout now (the LIGHTS knob was dead on the R36S — no per-key LEDs — so it made way); K4 is the WARP amount (was LIGHTER, the shed count, read only). v30: K3 is PERFORMANCE now (FULL / AUTO / ECONOMY steering the shed it used to only display) */
     if (page == PG_BUILD)
-        return k == 0 ? "TYPE" : k == 1 ? "ENDING" : k == 2 ? "LENGTH" : "";
+        return k == 0 ? "TYPE" : k == 1 ? "ENDING" : k == 2 ? "LENGTH" : "REVERB";   /* v29: K4 was the page's spare slot — it is the REVERB send's amount now (the performer's pick, spotted mid-performance on v28) */
     if (page == PG_AUTO)
         return k == 0 ? "AUTO PLAY" : k == 1 ? "MINUTES" : k == 2 ? "SEED" : "PERFORM";
     if (page == PG_MIX)
-        return k == 0 ? "TRACK" : k == 1 ? "LEVEL" : k == 2 ? (TRACK_SEND[mix_track % NTRACK] < 0 ? "" : "SEND")
-             : "MUTE";                   /* (no send: no SEND) */
+        return k == 0 ? "TRACK" : k == 1 ? "LEVEL" : k == 2 ? (mix_track == HOOK_TRACK ? "VOICE" : TRACK_SEND[mix_track % NTRACK] < 0 ? "GLITCH" : "SEND")
+             : "MUTE";                   /* (no send: the K3 slot is the GLITCH knob, v25; on HOOK it is the VOICE, v26) */
+    if (k == 4)                          /* v30: a track page's fifth knob is its ENGINE */
+        return page_part(page) >= 0 ? "ENGINE" : "";
     return page_par(page, k) < 0 ? "" : ps_param(page_par(page, k))->name;
 }
 
@@ -502,23 +561,26 @@ static void par_text(int p, int v, char *t)   /* a parameter's value as the scre
 static void knob_value(int page, int k, char *t, int32_t *pos, int32_t *span)   /* text, and where in its range */
 {
     if (page == PG_GLOBAL) {
-        static const char *const LIGHTS[3] = {"OFF", "LOW", "HIGH"};
         *t = 0;
         *pos = 0;
         *span = 0;
-        if (k == 0) {
-            str_put(t, 12, LIGHTS[set.lights]);
-            *pos = set.lights;
-            *span = 2;
+        if (k == 0) {                /* v28: the idle timeout (the GLOBAL K1 knob; v27: CALIB D-pad U/D) */
+            str_put(t, 12, idle_timeout_name_now());
+            *pos = idle_timeout_idx_now();
+            *span = 5;               /* six steps, OFF..10min */
         } else if (k == 1) {
             str_put(t, 12, theme_name(set.theme));
             *pos = set.theme;
             *span = NTHEME - 1;
-        } else if (k == 2) {             /* the audio's load, of its budget (the device's), and the render's longest
-                                          * block in the last 3 seconds (read only) */
+        } else if (k == 2) {             /* v30: PERFORMANCE — the setting, and beside it the audio's load, of
+                                          * its budget (the device's), and the render's longest block in the
+                                          * last 3 seconds (the bar is still the load's) */
+            static const char *const PERF[3] = {"FULL", "AUTO", "ECON"};
             uint32_t c = plat_cpu_pct(), pk = cpu_peak_shown;
             uint32_t k = 0;
-            int_text((int32_t)c, t);
+            k += str_put(t, 5, PERF[ps_perf_now()]);
+            t[k++] = ' ';
+            int_text((int32_t)c, t + k);
             while (t[k])
                 k++;
             t[k++] = '/';
@@ -528,8 +590,10 @@ static void knob_value(int page, int k, char *t, int32_t *pos, int32_t *span)   
             str_put(t + k, 4, ps_shedding() ? "%!" : "%");   /* (!: lighter, the render was near its time) */
             *pos = (int32_t)(c > 100u ? 100u : c);
             *span = 100;
-        } else {                         /* how often it went lighter since the start (read only) */
-            int_text((int32_t)shed_n, t);
+        } else {                         /* v28: the WARP amount (the GLOBAL K4 knob; was LIGHTER, the shed count, read only) */
+            int_text(ps_warp_amt_now(), t);
+            *pos = ps_warp_amt_now();
+            *span = 100;
         }
         return;
     }
@@ -537,6 +601,12 @@ static void knob_value(int page, int k, char *t, int32_t *pos, int32_t *span)   
         str_put(t, 12, k == 0 ? ps_build_name(ps_build_kind_now()) : ps_end_name(ps_build_end_now()));
         *pos = k == 0 ? ps_build_kind_now() : ps_build_end_now();
         *span = k == 0 ? PS_NBUILD - 1 : PS_NEND - 1;
+        return;
+    }
+    if (page == PG_BUILD && k == 3) {     /* v29: the REVERB send's amount (the page's spare slot) */
+        int_text(ps_reverb_amt_now(), t);
+        *pos = ps_reverb_amt_now();
+        *span = 100;
         return;
     }
     if (page == PG_AUTO && k == 3) {     /* its hands */
@@ -561,16 +631,46 @@ static void knob_value(int page, int k, char *t, int32_t *pos, int32_t *span)   
         return;
     }
     if (page == PG_MIX && k == 0) {      /* the track */
-        str_put(t, 12, TRACK_NAME[mix_track % NTRACK]);
+        str_put(t, 12, mix_track_name(mix_track));
         *pos = mix_track;
-        *span = NTRACK - 1;
+        *span = MIX_NTRACK - 1;
         return;
     }
     if (page == PG_MIX && k == 3) {      /* its mute */
-        int mu = pf.muted >> TRACK_PART[mix_track % NTRACK] & 1u;
+        int mu = mix_track == HOOK_TRACK ? ps_hook_mute_now() : pf.muted >> TRACK_PART[mix_track % NTRACK] & 1u;
         str_put(t, 12, mu ? "ON" : "OFF");
         *pos = mu;
         *span = 1;
+        return;
+    }
+    if (page == PG_MIX && mix_track == HOOK_TRACK && k == 1) {   /* v26: the HOOK track's LEVEL (host gain, 0..100) */
+        int_text(ps_hook_level_now(), t);
+        *pos = ps_hook_level_now();
+        *span = 100;
+        return;
+    }
+    if (page == PG_MIX && mix_track == HOOK_TRACK && k == 2) {   /* v26: the HOOK track's VOICE (LUSH / DX9.*) */
+        str_put(t, 12, ps_hook_voice_name(ps_hook_voice_now()));
+        *pos = ps_hook_voice_now();
+        *span = 6;
+        return;
+    }
+    if (page == PG_MIX && k == 2 && TRACK_SEND[mix_track % NTRACK] < 0) {   /* v25: the GLITCH knob — KICK/BASS's K3 */
+        int_text(ps_glitch_now(), t);
+        *pos = ps_glitch_now();
+        *span = 100;
+        return;
+    }
+    if (k == 4) {                        /* v30: a track page's ENGINE */
+        int part = page_part(page);
+        if (part < 0) {
+            *t = 0;
+            *pos = *span = 0;
+            return;
+        }
+        str_put(t, 16, ps_track_engine_name(part, ps_track_engine_now(part)));
+        *pos = ps_track_engine_now(part);
+        *span = ps_track_nengines(part) - 1;
         return;
     }
     {
@@ -600,6 +700,13 @@ int app_host_cmd(const char *cmd, const char *a, const char *b, const char *c, c
     if (!strcmp(cmd, "jitter")) {        /* the frames' ms odd and even by turns (an age is never a wrapped one) */
         host_jitter = !strcmp(a, "on");
         host_skew = 0;
+        return 1;
+    }
+    if (!strcmp(cmd, "oldset") && !strcmp(a, "D")) {   /* the settings as D's (every parameter, no picks): a reboot takes them */
+        settings_t o = set;
+        uint32_t end = (uint32_t)((char *)&o.eng - (char *)&o);
+        o.magic = SET_MAGICD;
+        plat_store_save(OBJ_SETTINGS, &o, (end + 3u) & ~3u);
         return 1;
     }
     if (!strcmp(cmd, "oldset")) {        /* the settings saved as an older version's (C, B, A, 9, 8, 7): a reboot takes
@@ -650,16 +757,25 @@ static void knob_turn(int k, int32_t d)
     char t[16];
     int32_t pos, span;
     uint32_t since = plat_ms() - ui.turned_at[k];   /* (since its last detent: how fast it turns) */
-    if (page == PG_GLOBAL && k >= 2)     /* (CPU, LIGHTER: read only, not lit by a turn) */
-        return;
     ui.turned_at[k] = plat_ms();
     ui.redraw = 1;
     if (page == PG_GLOBAL) {
-        if (k == 0)
-            set.lights = (uint8_t)clamp(set.lights + d, 0, 2);
+        if (k == 0)                  /* v28: the idle timeout (wraps OFF..10min; the host persists it) */
+            idle_timeout_step(d);
         else if (k == 1) {
             set.theme = (uint8_t)clamp(set.theme + d, 0, NTHEME - 1);
             theme_apply();
+        } else if (k == 2) {             /* v30: PERFORMANCE — FULL / AUTO / ECONOMY, wrapping (session-only) */
+            int v = (ps_perf_now() + (d > 0 ? 1 : -1)) % 3;
+            if (v < 0)
+                v += 3;
+            ps_perf(v);
+        } else if (k == 3) {             /* v28: the WARP amount (0..100, stepped like GLITCH) */
+            int32_t v = clamp(ps_warp_amt_now() + knob_step(since, d, 100) * d, 0, 100);
+            if (v == ps_warp_amt_now())
+                return;
+            ps_warp_amt((int)v);
+            if (v == 100) samples_request_sting();   /* v35: WARP at 100 — the sting may fire (sample-bank spec) */
         } else
             return;
     } else if (page == PG_BUILD && k < 2) {   /* the builds' type (K1), their ending (K2): AUTO at the left */
@@ -675,6 +791,14 @@ static void knob_turn(int k, int32_t d)
                 return;
             ps_build_end((int)c);
         }
+        knob_value(page, k, t, &pos, &span);
+        app_say(knob_name(page, k), t);
+        return;
+    } else if (page == PG_BUILD && k == 3) {   /* v29: the REVERB send's amount (0..100, stepped like WARP/GLITCH) */
+        int32_t v = clamp(ps_reverb_amt_now() + knob_step(since, d, 100) * d, 0, 100);
+        if (v == ps_reverb_amt_now())
+            return;
+        ps_reverb_amt((int)v);
         knob_value(page, k, t, &pos, &span);
         app_say(knob_name(page, k), t);
         return;
@@ -702,7 +826,7 @@ static void knob_turn(int k, int32_t d)
         else
             set.auto_set = (uint8_t)clamp(set.auto_set + d, 0, 99);
     } else if (page == PG_MIX && k == 0) {   /* the track */
-        int32_t tr = clamp(mix_track + d, 0, NTRACK - 1);
+        int32_t tr = clamp(mix_track + d, 0, MIX_NTRACK - 1);
         if (tr == mix_track)
             return;
         mix_track = (uint8_t)tr;
@@ -710,6 +834,14 @@ static void knob_turn(int k, int32_t d)
         app_say("TRACK", t);
         return;
     } else if (page == PG_MIX && k == 3) {   /* its mute: right on, left off (the same as ECHO's black keys) */
+        if (mix_track == HOOK_TRACK) {   /* v26: the HOOK track mutes the host's hook bus */
+            int mu = ps_hook_mute_now();
+            if ((d > 0) == mu)
+                return;
+            ps_hook_mute(mu ? 0 : 1);
+            app_say("HOOK", mu ? "BACK" : "MUTED");
+            return;
+        }
         int tr = mix_track % NTRACK, pt = TRACK_PART[tr], mu = pf.muted >> pt & 1u;
         if ((d > 0) == mu)
             return;
@@ -718,6 +850,30 @@ static void knob_turn(int k, int32_t d)
         pf.muted ^= (uint8_t)(1u << pt);
         app_say(TRACK_NAME[tr], mu ? "BACK" : "MUTED");
         return;
+    } else if (page == PG_MIX && mix_track == HOOK_TRACK && k == 1) {   /* v26: the HOOK track's LEVEL (host gain) */
+        int32_t v = clamp(ps_hook_level_now() + knob_step(since, d, 100) * d, 0, 100);
+        if (v == ps_hook_level_now())
+            return;
+        ps_hook_level((int)v);
+    } else if (page == PG_MIX && mix_track == HOOK_TRACK && k == 2) {   /* v26: the HOOK track's VOICE (cycles like an engine) */
+        int v = ps_hook_voice_now() + d;
+        v %= 7;
+        if (v < 0) v += 7;
+        ps_hook_voice(v);
+    } else if (page == PG_MIX && k == 2 && TRACK_SEND[mix_track % NTRACK] < 0) {   /* v25: the GLITCH knob — KICK/BASS's K3 */
+        int32_t v = clamp(ps_glitch_now() + knob_step(since, d, 100) * d, 0, 100);
+        if (v == ps_glitch_now())
+            return;
+        ps_glitch((int)v);
+    } else if (k == 4 && page_part(page) >= 0) {   /* v30: a track page's ENGINE — wraps, CORE at 0; a change
+                                                    * crossfades in the render (2 beats), never a cut */
+        int part = page_part(page), n = ps_track_nengines(part);
+        int v = (ps_track_engine_now(part) + (d > 0 ? 1 : -1)) % n;
+        if (v < 0)
+            v += n;
+        ps_track_engine(part, v);
+        set.eng[part] = (uint8_t)v;      /* E: the hand pick, kept (the tail lights SAVE) */
+        set.voice[part] = (uint8_t)plat_voice_now(part);
     } else {
         int p = page_par(page, k);
         const ps_param_t *pi = ps_param(p < 0 ? 0 : p);
@@ -750,7 +906,7 @@ static void knob_turn(int k, int32_t d)
         uint32_t n = str_put(v, sizeof v, knob_name(page, k));
         n += str_put(v + n, sizeof v - n, " ");
         str_put(v + n, sizeof v - n, t);
-        app_say(TRACK_NAME[mix_track % NTRACK], v);
+        app_say(mix_track_name(mix_track), v);
     } else
         app_say(knob_name(page, k), t);
 }
@@ -774,8 +930,38 @@ static void world_step(int32_t d)
     }
 }
 
+void app_engine_changed(int part)        /* a hand engine step outside this file (MACRO APPLY): mirror it, light SAVE */
+{
+    int e, v;
+    if (part < 0 || part >= NPART)
+        return;
+    e = ps_track_engine_now(part);
+    v = plat_voice_now(part);
+    if (set.eng[part] != e || set.voice[part] != v) {
+        set.eng[part] = (uint8_t)e;
+        set.voice[part] = (uint8_t)v;
+        set_dirty = 1;
+    }
+}
+
+void app_voice_changed(int part, int voice)   /* a hand voice step (the stepper): mirror it, light SAVE */
+{
+    if (part < 0 || part >= NPART || voice < 0)
+        return;
+    if (set.voice[part] != voice) {
+        set.voice[part] = (uint8_t)voice;
+        set_dirty = 1;
+    }
+}
+
 static void save(void)
 {
+    int t;
+    for (t = 0; t < NPART; t++) {        /* E: the picks as they stand at the save, read back through the performer's
+                                          * own accessors — a hand step the mirrors missed cannot slip past */
+        set.eng[t] = (uint8_t)ps_track_engine_now(t);
+        set.voice[t] = (uint8_t)plat_voice_now(t);
+    }
     if (plat_store_save(OBJ_SETTINGS, &set, sizeof set) == 0) {
         set_dirty = 0;
         app_say("SAVED", "");
@@ -1151,6 +1337,10 @@ static void input(void)
         if (n > 1) {
             int c = (ps_type_now(part) + (int)e % n + n) % n;
             ps_type(part, c);
+            if (ps_track_engine_now(part) == 0 && set.voice[part] != c) {   /* E: the type IS the voice pick while CORE sounds */
+                set.voice[part] = (uint8_t)c;
+                set_dirty = 1;
+            }
             app_say(PART_NAME[part], ps_type_name(part, c));
         } else
             app_say(PART_NAME[part], "ONE TYPE");
@@ -1173,6 +1363,11 @@ static void input(void)
             knob_turn((int)k, e);
             ui.touched_at = app_ms();
         }
+    if ((e = plat_enc(EN_K5)) != 0 && page_part(ui.page) >= 0) {   /* v30: the track pages' ENGINE knob (on
+                                                                    * other pages the encoder is drained, unused) */
+        knob_turn(4, e);
+        ui.touched_at = app_ms();
+    }
     if (keys | btn | ui.keys | ui.btn)
         ui.touched_at = app_ms();
     if (keys != ui.keys || btn != ui.btn)
@@ -1220,7 +1415,7 @@ void app_input_only(void) { input(); }
  * from step to step along a bar, sink (less saturated) in a break, turn faster and faster through a build and jump
  * half way round at a drop, coming back over two bars. Hues are 0..1535 (six sextants of 256). */
 #define HUE_FULL 1536
-enum { HUE_MAGENTA = 1365, HUE_VIOLET = 1173, HUE_BLUE = 981, HUE_CYAN = 789, HUE_ACID = 405, HUE_GOLD = 162 };
+enum { HUE_MAGENTA = 1365, HUE_VIOLET = 1173, HUE_BLUE = 981, HUE_CYAN = 789, HUE_ACID = 405, HUE_GOLD = 162, HUE_HOOK = 1470 };   /* v26: HOOK's rose, between magenta and red */
 static const int16_t LANE_HUE[NLANE] = {HUE_MAGENTA, HUE_VIOLET, HUE_CYAN, HUE_ACID, HUE_GOLD};
 static const int16_t PART_HUE[NPART] = {HUE_MAGENTA, HUE_VIOLET, HUE_CYAN, HUE_ACID, HUE_GOLD, HUE_BLUE};
 
@@ -1231,7 +1426,13 @@ static const int16_t PART_HUE[NPART] = {HUE_MAGENTA, HUE_VIOLET, HUE_CYAN, HUE_A
  *   ACID   yellow to green, quick: swaying fast and wide, a jolt on each beat
  *   INFRA  red to magenta, heavy: slow, a drop's jump twice as far
  *   ICE    cyan to blue, pale and still: slow and shallow, a build hardly turning
- *   MONO   no hue: white and greys */
+ *   MONO   no hue: white and greys
+ *   EMBER  orange, banked: a slow sway, a coal's glow (v28)
+ *   VIOLET violet, deep: blue to magenta, unhurried, no jolt (v28)
+ *   FOREST green, deep: a slow sway, the breaks near dark (v28)
+ *   BLOOD  red alone: a slow heavy pulse on each beat, the breaks drained (v28)
+ *   SOLAR  gold, radiant: gathered round gold, an unhurried sway, a warm
+ *          jolt on the beat (v32; appended — indices above never move) */
 typedef struct {
     const char *name;
     int16_t center;                      /* the hue they gather round */
@@ -1245,14 +1446,29 @@ typedef struct {
     uint8_t pal;                         /* gfx.c PALETTES */
 } theme_t;
 static const theme_t THEME[NTHEME] = {
-    {"NEON", 0, 256, 255, 100, 32, 100, 100, 0, 130, 1},
-    {"ACID", 330, 145, 255, 260, 8, 150, 120, 70, 190, 0},
-    {"INFRA", 1490, 100, 255, 120, 16, 100, 200, 0, 110, 3},
-    {"ICE", 880, 85, 185, 50, 64, 40, 40, 0, 90, 2},
+    {"NEON", 0, 256, 255, 100, 32, 100, 100, 0, 130, 0},
+    {"ACID", 330, 145, 255, 260, 8, 150, 120, 70, 190, 1},
+    {"INFRA", 1490, 100, 255, 120, 16, 100, 200, 0, 110, 2},
+    {"ICE", 880, 85, 185, 50, 64, 40, 40, 0, 90, 3},
     {"MONO", 0, 256, 0, 0, 32, 0, 0, 0, 0, 4},
+    {"EMBER", 100, 120, 255, 110, 48, 70, 110, 20, 120, 5},
+    {"VIOLET", 1173, 110, 255, 90, 24, 80, 130, 0, 105, 6},
+    {"FOREST", 520, 105, 230, 60, 32, 50, 90, 0, 95, 7},
+    {"BLOOD", 8, 70, 255, 35, 16, 30, 170, 85, 70, 8},
+    {"SOLAR", 162, 110, 255, 90, 32, 80, 120, 30, 115, 9},
 };
 static const char *theme_name(int t) { return THEME[clamp(t, 0, NTHEME - 1)].name; }
-static void theme_apply(void) { palette_set(THEME[set.theme % NTHEME].pal); }
+static void theme_apply(void)
+{
+    int t = set.theme % NTHEME;
+    palette_set(THEME[t].pal);
+    /* v32 (theming v2): the theme's font set rides along — font_cur is
+     * generated/felucca_font.h's table of the ten sets; app.c's FONT_*
+     * call sites resolve through it. A pointer swap only: no audio
+     * path, no layout constants move. */
+    for (int r = 0; r < 6; r++)
+        font_cur[r] = FONT_SETS[t][r];
+}
 
 static uint16_t hsv_lift(int32_t h, int32_t sat, int32_t v, int32_t lo);
 static uint16_t hsv(int32_t h, int32_t sat, int32_t v) { return hsv_lift(h, sat, v, 0); }
@@ -1481,19 +1697,21 @@ static void draw_grid(void)
 
 /* the mix: a strip a part, its meter lit in segments up its hue as it sounds (its peak, -36..0 dB), beside it its
  * level's slot and cap, under its name its send (a short bar; the kick and the bass none). The track K1 chose framed
- * and brighter, a muted part dark */
+ * and brighter, a muted part dark — v26: seven strips, the six parts + HOOK (the host's hook bus: the host's peak,
+ * level and mute, no send), squeezed to a 33 px pitch so all seven fit the same 240 px panel. */
 static void draw_mix(uint32_t now)
 {
     int32_t i, j;
-    int sel = mix_track % NTRACK, lit = (ui.turned_at[1] && now - ui.turned_at[1] < 600u) ||
+    int sel = mix_track % MIX_NTRACK, lit = (ui.turned_at[1] && now - ui.turned_at[1] < 600u) ||
                                         (ui.turned_at[2] && now - ui.turned_at[2] < 600u);
     cv_begin(240, 148, C_BLACK);
-    for (i = 0; i < NTRACK; i++) {
-        int pt = TRACK_PART[i];
-        int32_t x = 11 + i * 38, y0 = 8, h = 96, hue = PART_HUE[pt], cap, lit_n;
-        int mu = ps_ui.muted >> pt & 1u, f = i == sel, sp = TRACK_SEND[i];
+    for (i = 0; i < MIX_NTRACK; i++) {
+        int is_hook = (i == HOOK_TRACK);
+        int pt = is_hook ? -1 : TRACK_PART[i];
+        int32_t x = 11 + i * 33, y0 = 8, h = 96, hue = is_hook ? HUE_HOOK : PART_HUE[pt], cap, lit_n;
+        int mu = is_hook ? ps_hook_mute_now() : ps_ui.muted >> pt & 1u, f = i == sel, sp = is_hook ? -1 : TRACK_SEND[i];
         int32_t v = f ? 255 : 150;           /* the chosen brighter */
-        float m = (float)ps_ui.meter[pt] / 255.0f, db;
+        float m = is_hook ? ps_hook_meter_now() : (float)ps_ui.meter[pt] / 255.0f, db;
         ui.meter_s[i] = fm_maxf(m, ui.meter_s[i] * 0.9f);   /* (the engine's held; a little more here) */
         db = ui.meter_s[i] > 0.0001f ? 6.0206f * fm_log2f(ui.meter_s[i]) : -99.0f;
         lit_n = mu ? 0 : clamp((int32_t)((db + 36.0f) / 36.0f * 23.0f + 0.5f), 0, 23);
@@ -1508,13 +1726,13 @@ static void draw_mix(uint32_t now)
                     j < lit_n ? part_col(hue + j * 10, j >= 21 ? 255 : v * 9 / 10)
                               : mu ? C_BLACK : part_col(hue + j * 10, f ? 40 : 26));
         cv_rect(x + 18, y0, 2, h, mu ? C_LINE : part_col(hue, f ? 90 : 55));   /* the level's slot, its cap */
-        cap = clamp(set.par[TRACK_LEVEL[i]], 0, 100);
-        if (TRACK_PART[i] == PART_ATMOS)
+        cap = is_hook ? ps_hook_level_now() : clamp(set.par[TRACK_LEVEL[i]], 0, 100);
+        if (!is_hook && TRACK_PART[i] == PART_ATMOS)
             cap = cap * ps_stat(14) / 100;   /* (as AUTO PLAY rides it) */
         cap = y0 + h - 2 - cap * (h - 4) / 100;
         cv_rect(x + 14, cap, 10, 3, f && lit ? C_WHITE : mu ? C_GRAY : part_txt(hue, v));
         {
-            static const char *const SHORT[NTRACK] = {"KICK", "BASS", "PERC", "EVT", "ATM", "LINE"};
+            static const char *const SHORT[MIX_NTRACK] = {"KICK", "BASS", "PERC", "EVT", "ATM", "LINE", "HOOK"};
             const char *nm = SHORT[i];       /* (a strip's width) */
             int32_t tw = text_w(&FONT_XS, nm);
             cv_text(x + 12 - tw / 2, 110, &FONT_XS, nm, mu ? C_LINE : f ? C_WHITE : part_txt(hue, 190));
@@ -1674,20 +1892,48 @@ static void draw_rule(void)
     }
 }
 
+int app_knob_window(int page)            /* v30: a track page's strip windows over its five knobs, following
+                                          * the last one turned (the host's selection light uses the same).
+                                          * v36: the window also follows the host's SELECTION
+                                          * (r36s_knob_sel_shadow, pushed on every selection
+                                          * change) — a selected knob is always on-strip, so
+                                          * K5 ENGINE is visibly selected before it is turned.
+                                          * In v35 the turned-knob rule alone left a
+                                          * selected-but-unturned K5 off the strip's edge. */
+{
+    int j, last = 0, win, sel;
+    if (page_part(page) < 0)
+        return 0;
+    for (j = 1; j < 5; j++)
+        if (ui.turned_at[j] > ui.turned_at[last])
+            last = j;
+    win = last > 3 ? last - 3 : 0;
+    sel = r36s_knob_sel_shadow();
+    if (sel >= 0) {
+        if (sel < win)
+            win = sel;
+        else if (sel > win + 3)
+            win = sel - 3;
+    }
+    return win;
+}
+
 static void draw_knobs(uint32_t now)
 {
     char t[16];
     int32_t i;
     int page = ui.page;
+    int koff = app_knob_window(page);    /* v30: 0 but on a track page once the ENGINE knob has been turned */
     cv_begin(240, 60, C_BLACK);
     draw_rule();
     for (i = 0; i < 4; i++) {
         int32_t x = 6 + i * 59, w = 52, pos, span;
-        int lit = ui.turned_at[i] && now - ui.turned_at[i] < 600u;
-        const char *name = knob_name(page, (int)i);
+        int ki = (int)i + koff;
+        int lit = ui.turned_at[ki] && now - ui.turned_at[ki] < 600u;
+        const char *name = knob_name(page, ki);
         if (!name[0])
             continue;
-        knob_value(page, (int)i, t, &pos, &span);
+        knob_value(page, ki, t, &pos, &span);
         cv_text(x, 14, &FONT_XS, name, lit ? C_WHITE : C_GRAY);
         if (text_w(&FONT_B, t) <= w)         /* (a long name: the narrower; longer still, smaller: ANSWER 1/2) */
             cv_text(x, 29, &FONT_B, t, lit ? C_WHITE : C_HI);
@@ -1721,10 +1967,10 @@ static void draw(void)
     draw_knobs(now);
 }
 
-/* the logo: the rhino-tiger's face behind (face.h: its bands of colour turning outward, a band a sixteenth at the
+/* the logo: the mascot's face behind (face.h: its bands of colour turning outward, a band a sixteenth at the
  * tempo, each step landing quick and settling; its eyes gold, its whiskers white; the rest dimmer once the characters are on), 犀
  * over 虎 large on it (logo.h: LOGO_PX square, their edges smooth, a dark ring round them, a rainbow downwards: magenta
- * to acid green), and across the middle a band, RHINOTIGER in it. At boot they come one by one, LOGO_STEP ms apart
+ * to acid green), and across the middle a band, WARP in it. At boot they come one by one, LOGO_STEP ms apart
  * (the face alone, then the characters on it, then the band), and all of them stay LOGO_HOLD ms. Drawn in two parts
  * (the canvas holds 240 x 144): rows 0..103, 104..239 (the band whole in the second) */
 #define LOGO_X (120 - LOGO_PX / 2)
@@ -1803,14 +2049,14 @@ static void draw_logo(uint32_t layers, uint32_t ms)   /* ms: since the logo bega
             }
         }
         if (pt == 1 && (layers & LOGO_NAME)) {   /* the band: black, a rainbow's edge above and below, the name in it */
-            int32_t by = LOGO_BAND - y0, tw = text_w(&FONT_M, "RHINOTIGER");
+            int32_t by = LOGO_BAND - y0, tw = text_w(&FONT_M, "WARP");
             cv_rect(0, by, 240, 28, RGB(0, 0, 0));
             for (x = 0; x < 240; x += 4) {
                 uint16_t c = hsv(HUE_MAGENTA - x * 4, 230, 255);
                 cv_rect(x, by, 4, 2, c);
                 cv_rect(x, by + 26, 4, 2, c);
             }
-            text_rainbow((240 - tw) / 2, by + 3, &FONT_M, "RHINOTIGER", HUE_MAGENTA, -96, 200, 255);
+            text_rainbow((240 - tw) / 2, by + 3, &FONT_M, "WARP", HUE_MAGENTA, -96, 200, 255);
         }
         cv_blit(0, (uint32_t)y0);
     }
@@ -1880,7 +2126,15 @@ void app_frame(void)
         ui.redraw = 1;
     }
     uint32_t shed = shed_at;             /* (the interrupt sets it, maybe after this frame began: ages as signed) */
-    if (shed && (int32_t)(plat_ms() - shed) > 8000) {   /* lighter no more */
+    if (ps_perf_now() == 2) {            /* v30: PERFORMANCE ECONOMY: the lighter render, held on */
+        if (!ps_shedding())
+            ps_shed(1);
+    } else if (ps_perf_now() == 0) {     /* v30: PERFORMANCE FULL: never lighter (an AUTO shed clears at once) */
+        if (ps_shedding()) {
+            shed_at = 0;
+            ps_shed(0);
+        }
+    } else if (shed && (int32_t)(plat_ms() - shed) > 8000) {   /* lighter no more */
         if (shed_at == shed) {
             shed_at = 0;
             ps_shed(0);
@@ -1905,7 +2159,8 @@ void app_frame(void)
     if (ui.redraw || now - ui.last_draw >= 33u) {   /* the lanes move: about 30 frames a second */
         ui.redraw = 0;
         ui.last_draw = now;
-        draw();
+        if (!app_host_pages)
+            draw();
     }
 }
 

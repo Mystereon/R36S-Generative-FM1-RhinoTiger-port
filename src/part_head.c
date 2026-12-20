@@ -2,10 +2,11 @@
  * ucontext fields, which glibc guards behind __USE_GNU. */
 #define _GNU_SOURCE
 
-/* warp-host v23 — the NATIVE RhinoTiger port for the R36S (KNULLI).
+/* warp-host v23 — the NATIVE Warp port for the R36S (KNULLI).
  *
- * v10 deletes the WebAssembly layer entirely. RhinoTiger's own C sources
- * (app/app.c + app/dsp/psy.c, verbatim from hacha/rhinotiger @ 2405ccf,
+ * v10 deletes the WebAssembly layer entirely. The upstream firmware's
+ * own C sources
+ * (app/app.c + app/dsp/psy.c, verbatim from the upstream repo @ 2405ccf,
  * fm1-base @ 968d570) are compiled for aarch64 and linked into this host,
  * which provides the ~15 plat_* functions, the cv_* / lcd_* screen path,
  * key/touch shims over evdev and a file-backed settings store. What v9
@@ -15,7 +16,7 @@
  *  - no .rfm1, no wasm3, no module argument: `./warp-host` alone.
  *  - audio is app_render() in 256-frame blocks, 24-bit (APP_BLOCK), not
  *    the wasm 128-frame path; the 24-bit samples are shifted >> 8 to s16.
- *  - there is no app_tick(): RhinoTiger defines no 1 kHz tick (APP_TICK
+ *  - there is no app_tick(): the firmware defines no 1 kHz tick (APP_TICK
  *    is unset) — the engine advances inside app_render, and plat_ms()
  *    is the real wall clock, so the loop is wall-paced with a 500 ms
  *    render-ahead cap; the ALSA buffer is a jitter cushion, not the clock.
@@ -28,8 +29,8 @@
  *  - settings live in plain files (warp.store0) via
  *    plat_store_load/save; a v9 warp.flash (FMB1) beside the
  *    binary is migrated once, object 0 -> store0, then ignored.
- *    A legacy rhinotiger.store0/1 or rhinotiger.flash is migrated
- *    the same way (v23: the install was renamed Warp).
+ *    Settings files under the pre-Warp legacy names are not
+ *    picked up (v23: the install was renamed Warp).
  *  - the live layer reads the app's real state (r36s_page_is_echo(),
  *    ps_playing(), ps_fx_name()) instead of hunting LED bytes through
  *    a keymap; everything else about it is unchanged (ECHO 4x4 grid,

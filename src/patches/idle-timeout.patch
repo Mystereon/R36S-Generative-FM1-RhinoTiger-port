@@ -1,0 +1,33 @@
+# idle-timeout.patch — v27: the idle screensaver timeout knob (CALIB
+# page, D-pad U/D).
+#
+# The timeout is OFF / 30 s / 60 s / 2 min / 5 min / 10 min, default
+# 60 s, persisted in warp.store2 (OBJ_TIMEOUT, the timeout step
+# index). The state, the setter and the persistence live in the host
+# (part_idle.c); this patch only adds OBJ_TIMEOUT to the store enum
+# in rt/app/app.h, following the v24 OBJ_GENRE precedent (added at
+# the end so the existing objects keep their numbers;
+# plat_store_save/load already take any object below OBJ_NOBJ).
+#
+# Against the genre-lock-patched vendored sources (the tree's rt/
+# carries the v19 tempo patch and the v24 genre-lock patch already).
+# The vendored sources stay pristine apart from the patches; build.sh
+# applies this patch at build time (guarded by a grep for the marker,
+# so re-running the build never re-applies it) and fails the build if
+# OBJ_TIMEOUT does not take. To restore pristine vendored sources,
+# re-copy rt/ from the repo clone (the upstream repo @ 2405ccf) and
+# re-apply the tempo patch, the genre-lock patch and this patch.
+--- a/app/app.h
++++ b/app/app.h
+@@ -18,7 +18,10 @@
+ /* v24: OBJ_GENRE — the genre system's settings object (warp.store2:
+  * the genre index + the GENRE-LOCK state, part_genre.c). Added at
+  * the end so the existing objects keep their numbers. */
+-enum { OBJ_SETTINGS, OBJ_PANEL, OBJ_GENRE, OBJ_NOBJ };
++/* v27: OBJ_TIMEOUT — the idle screensaver timeout (warp.store2:
++ * the timeout step index, part_idle.c). Added at the end so the
++ * existing objects keep their numbers. */
++enum { OBJ_SETTINGS, OBJ_PANEL, OBJ_GENRE, OBJ_TIMEOUT, OBJ_NOBJ };
+ #define APP_STORE_MAP {0xFC000u, 0xDC000u}
+ 
+ /* the contract: the platform calls these */

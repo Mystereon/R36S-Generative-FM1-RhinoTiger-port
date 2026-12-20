@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only
  * Copyright (C) 2026 hacha */
-/* RhinoTiger's engine (psy.h): the kick, the rolling FM bass, the percussion, the events (events.c) and an echo.
+/* The firmware's engine (psy.h): the kick, the rolling FM bass, the percussion, the events (events.c) and an echo.
  *
  * The grid: 24 ticks a beat, so that both the sixteenth (6 ticks) and the sixteenth triplet (4) fall on it. The kick
  * is on a beat's first tick; the bass fills the beat's other sixteenths (K-B-B-B) or its other triplet sixteenths
@@ -88,7 +88,7 @@ typedef struct {
 /* the eight worlds, slow and wet to fast and fine (notes/psytrance.md 6) */
 static const world_t W[PS_NWORLD] = {
     /* low and muffled, a soft stuttering bass, wet clicks, a thick murmur */
-    {.name = "SWAMP RADIO", .bpm = 136, .root = 29, .gallop = 20, .off = 15, .bk = {25, 15, 30, 5, 10, 5, 10, 10, 15, 15, 5, 5}, .skip = 9,
+    {.name = "MIRE FM", .bpm = 136, .root = 29, .gallop = 20, .off = 15, .bk = {25, 15, 30, 5, 10, 5, 10, 10, 15, 15, 5, 5}, .skip = 9,
      .turn = 35, .tk = {40, 30, 10, 10, 10},
      .ratio = 1.0f, .index = 1.8f, .index_ms = 22, .floor = 0.2f, .gate = 0.82f, .drive = 1.1f, .kick_len = 1.0f, .kick_bright = 0.5f,
      .hat_ms = 18, .open_ms = 70, .hat_hp = 0.70f, .clap_hz = 900,
@@ -96,7 +96,7 @@ static const world_t W[PS_NWORLD] = {
      .line = 0.1f, .line_dens = 0.25f, .line_oct = 24, .line_range = 7, .line_chrom = 30, .line_slide = 30,
      .line_ratio = 1.0f, .line_index = 1.5f, .line_ms = 60, .line_gate = 0.6f, .line_wah = 0.3f},
     /* deep and long, a thick low bass, a growl now and then, sinking sounds, a dark swell; long breaks */
-    {.name = "UNDER THE ROOTS", .bpm = 136, .root = 28, .gallop = 15, .off = 15, .bk = {25, 15, 30, 5, 10, 5, 10, 10, 15, 15, 5, 5},
+    {.name = "ROOTROT", .bpm = 136, .root = 28, .gallop = 15, .off = 15, .bk = {25, 15, 30, 5, 10, 5, 10, 10, 15, 15, 5, 5},
      .turn = 40, .tk = {40, 40, 15, 0, 5},
      .ratio = 0.5f, .index = 2.6f, .index_ms = 18, .floor = 0.3f, .gate = 0.8f, .drive = 1.5f, .kick_len = 1.0f, .kick_bright = 0.7f,
      .hat_ms = 14, .open_ms = 60, .hat_hp = 0.78f, .clap_hz = 1000,
@@ -104,7 +104,7 @@ static const world_t W[PS_NWORLD] = {
      .line = 0.35f, .line_dens = 0.3f, .line_oct = 12, .line_range = 5, .line_chrom = 50, .line_slide = 50,
      .line_ratio = 1.5f, .line_index = 3.0f, .line_ms = 120, .line_gate = 0.9f, .line_wah = 0.2f},
     /* cold dark psy: hard, short sixteenths, a short phrase creeping in semitones, lasers, a thin band of noise */
-    {.name = "COLD SIGNAL", .bpm = 136, .root = 30, .gallop = 15, .off = 10, .bk = {25, 25, 20, 5, 10, 10, 5, 10, 10, 10, 10, 10},
+    {.name = "FROSTWIRE", .bpm = 136, .root = 30, .gallop = 15, .off = 10, .bk = {25, 25, 20, 5, 10, 10, 5, 10, 10, 10, 10, 10},
      .turn = 50, .tk = {45, 35, 15, 0, 5},
      .ratio = 1.0f, .index = 3.2f, .index_ms = 14, .floor = 0.35f, .gate = 0.72f, .drive = 1.6f, .kick_len = 0.95f, .kick_bright = 1.0f,
      .hat_ms = 14, .open_ms = 55, .hat_hp = 0.80f, .clap_hz = 1100,
@@ -112,7 +112,7 @@ static const world_t W[PS_NWORLD] = {
      .line = 0.6f, .line_dens = 0.35f, .line_oct = 24, .line_range = 4, .line_chrom = 70, .line_slide = 10,
      .line_ratio = 3.0f, .line_index = 2.5f, .line_ms = 25, .line_gate = 0.45f},
     /* bouncing: the bass jumps now and then, a talking FM line, gurgles; sudden turns */
-    {.name = "RUBBER CIRCUS", .bpm = 136, .root = 31, .trip = 25, .gallop = 25, .off = 10, .bk = {20, 20, 15, 20, 10, 15, 5, 10, 10, 15, 15, 10}, .jump = 12,
+    {.name = "BOUNCY CASTLE", .bpm = 136, .root = 31, .trip = 25, .gallop = 25, .off = 10, .bk = {20, 20, 15, 20, 10, 15, 5, 10, 10, 15, 15, 10}, .jump = 12,
      .turn = 65, .tk = {10, 10, 25, 25, 30},
      .ratio = 1.0f, .index = 3.0f, .index_ms = 16, .floor = 0.3f, .gate = 0.6f, .drive = 1.4f, .kick_len = 0.9f, .kick_bright = 1.2f,
      .hat_ms = 12, .open_ms = 50, .hat_hp = 0.82f, .clap_hz = 1300,
@@ -120,7 +120,7 @@ static const world_t W[PS_NWORLD] = {
      .line = 0.7f, .line_dens = 0.45f, .line_oct = 24, .line_range = 9, .line_chrom = 20, .line_slide = 35,
      .line_ratio = 1.0f, .line_index = 4.0f, .line_ms = 40, .line_gate = 0.6f, .line_wah = 0.8f},
     /* heavy, a distorted bass, a long dragging phrase, groans; big breaks */
-    {.name = "BLACK UNDERTOW", .bpm = 136, .root = 28, .gallop = 15, .off = 10, .bk = {25, 25, 20, 5, 10, 5, 10, 10, 15, 15, 5, 10},
+    {.name = "HEAVY WATER", .bpm = 136, .root = 28, .gallop = 15, .off = 10, .bk = {25, 25, 20, 5, 10, 5, 10, 10, 15, 15, 5, 10},
      .turn = 45, .tk = {35, 45, 15, 5, 0},
      .ratio = 1.0f, .index = 3.6f, .index_ms = 20, .floor = 0.45f, .gate = 0.75f, .drive = 2.2f, .kick_len = 1.0f, .kick_bright = 1.1f,
      .hat_ms = 14, .open_ms = 55, .hat_hp = 0.78f, .clap_hz = 1000,
@@ -128,7 +128,7 @@ static const world_t W[PS_NWORLD] = {
      .line = 0.6f, .line_dens = 0.25f, .line_oct = 12, .line_range = 6, .line_chrom = 50, .line_slide = 60,
      .line_ratio = 2.0f, .line_index = 3.5f, .line_ms = 200, .line_gate = 1.0f, .line_wah = 0.1f},
     /* tight, a short metallic repeat, the staircases begin; now and then a bar of triplets */
-    {.name = "COPPER NERVE", .bpm = 136, .root = 29, .trip = 40, .gallop = 15, .off = 5, .bk = {20, 20, 15, 20, 10, 15, 5, 10, 5, 15, 10, 15},
+    {.name = "LIVE WIRE", .bpm = 136, .root = 29, .trip = 40, .gallop = 15, .off = 5, .bk = {20, 20, 15, 20, 10, 15, 5, 10, 5, 15, 10, 15},
      .turn = 55, .tk = {25, 25, 20, 15, 15},
      .ratio = 2.0f, .index = 2.8f, .index_ms = 11, .floor = 0.3f, .gate = 0.72f, .drive = 1.5f, .kick_len = 0.93f, .kick_bright = 1.1f,
      .hat_ms = 11, .open_ms = 45, .hat_hp = 0.85f, .clap_hz = 1300, .ride = 1,
@@ -136,7 +136,7 @@ static const world_t W[PS_NWORLD] = {
      .line = 0.7f, .line_dens = 0.4f, .line_oct = 36, .line_range = 5, .line_chrom = 30, .line_slide = 5,
      .line_ratio = 3.5f, .line_index = 2.5f, .line_ms = 18, .line_gate = 0.5f},
     /* bright hi-tech: clean sixteenths, a bright metallic lead, staircases flying left and right; short breaks */
-    {.name = "GLASS INSECTS", .bpm = 136, .root = 30, .gallop = 10, .off = 5, .bk = {20, 25, 10, 20, 15, 10, 5, 10, 5, 10, 15, 15},
+    {.name = "CRYSTAL WASPS", .bpm = 136, .root = 30, .gallop = 10, .off = 5, .bk = {20, 25, 10, 20, 15, 10, 5, 10, 5, 10, 15, 15},
      .turn = 60, .tk = {10, 15, 20, 25, 30},
      .ratio = 2.0f, .index = 2.4f, .index_ms = 9, .floor = 0.25f, .gate = 0.76f, .drive = 1.3f, .kick_len = 0.92f, .kick_bright = 1.2f,
      .hat_ms = 10, .open_ms = 40, .hat_hp = 0.88f, .clap_hz = 1500, .ride = 1,
@@ -144,7 +144,7 @@ static const world_t W[PS_NWORLD] = {
      .line = 0.6f, .line_dens = 0.4f, .line_oct = 36, .line_range = 12, .line_slide = 15,
      .line_ratio = 2.0f, .line_index = 2.0f, .line_ms = 30, .line_gate = 0.6f},
     /* fast and fine: the detail in the line's fragments and the events, the densest; changing all the time */
-    {.name = "CHROME SWARM", .bpm = 136, .root = 31, .gallop = 5, .off = 5, .bk = {20, 25, 5, 20, 15, 10, 5, 10, 5, 10, 15, 20},
+    {.name = "QUICKSILVER", .bpm = 136, .root = 31, .gallop = 5, .off = 5, .bk = {20, 25, 5, 20, 15, 10, 5, 10, 5, 10, 15, 20},
      .turn = 65, .tk = {15, 15, 20, 20, 30},
      .ratio = 2.0f, .index = 2.2f, .index_ms = 8, .floor = 0.25f, .gate = 0.7f, .drive = 1.3f, .kick_len = 0.9f, .kick_bright = 1.3f,
      .hat_ms = 8, .open_ms = 35, .hat_hp = 0.90f, .clap_hz = 1700, .ride = 1,
@@ -272,11 +272,13 @@ static struct {
     float g[NG];                       /* the levels, gliding: kick, bass, perc, events, line, the events' send, the echo */
     float echo_d;                      /* the echo's delay in frames, gliding (a tempo moved, a time changed) */
     float dub_ph;                      /* DUB's waver (turns) */
-    float frz_t;                       /* FREEZE: samples since it was pressed (0: not held) */
+    float warp_t;                      /* WARP: samples since it was pressed (0: not held) */
+    float verb_g;                      /* v29: the REVERB send's wet gain, gliding to the BUILD K4 amount */
+    uint8_t verb_on;                   /* v29: the plate is running (its lines hold a live tail) */
     uint8_t gap;                       /* GAP: this beat silent (the bar's last) */
     float gap_g;                       /* its gain, gliding (~2 ms) */
     float p_lp[2];                     /* the percussion's TONE's low-pass */
-    float up[2];                       /* the music above the kick and the bass, the sample before (FREEZE's) */
+    float up[2];                       /* the music above the kick and the bass, the sample before (WARP's) */
     /* the sections */
     uint8_t sec, drops;
     uint8_t type[NPART];                 /* each part's type (PART_*: the bass's is its colour) */
@@ -477,8 +479,16 @@ static float smear(int ch, float x)
 }
 
 static int build_breath(uint32_t beat);
+/* v39: the grammar's harmony, staged for line.c (included below,
+ * before the grammar state itself is defined): ps_grammar_set
+ * publishes the mode / line-polyrhythm / bass-lead flags here,
+ * and step() publishes the current bar's chord-root offset.
+ * All zero at boot = the legacy Phrygian, tonic-throughout line. */
+static uint8_t grm_mode_v, grm_line_poly_v, grm_bass_lead_v;
+static int8_t grm_chord_v;
 #include "events.c"
 #include "fx.c"
+#include "reverb.c"                    /* v29: the REVERB send's plate (BUILD K4) */
 #include "line.c"
 #include "hands.c"
 
@@ -768,10 +778,224 @@ const char *ps_build_name(int k)
     return N[(unsigned)k % PS_NBUILD];
 }
 void ps_octave(int o) { key_oct = o < -1 ? -1 : o > 2 ? 2 : o; }
+/* max2frames: the DICE full re-roll's register offset. A rolled
+ * state sounds two octaves below the same state reached by hand:
+ * dice_full_reroll (host) sets -24, a hand genre pick clears it
+ * to 0. It applies to the generated voices only — everything that
+ * is born from m.root in mods() below, plus the MACRO track via
+ * ps_root_gen() — and never to ps_root() itself: the hooks set
+ * the key through ps_root()/ps_auto_root and a playing hook is
+ * not transposed. At boot it is 0, so an un-rolled render (the
+ * identity gate included) is bit-identical to before. */
+static volatile int roll_oct;
+void ps_roll_oct(int semis) { roll_oct = semis < -24 ? -24 : semis > 0 ? 0 : semis; }
+int ps_roll_oct_now(void) { return roll_oct; }
+int ps_root_gen(void) { return (auto_root ? auto_root : W[want_world].root + par[P_ROOT]) + roll_oct; }
 void ps_shed(int on) { shed = (uint8_t)(on != 0); }
 int ps_shedding(void) { return shed; }
 void ps_fx(int id, int on) { cmd_post((uint32_t)CMD_FX << 16 | (uint32_t)(id & 31) | (uint32_t)(on != 0) << 5); }
 const char *ps_fx_name(int id) { return FX_NAME[(unsigned)id % FX_N]; }
+void ps_glitch(int amt) { fx.glitch_amt = (int8_t)(amt < 0 ? 0 : amt > 100 ? 100 : amt); }   /* v25: the MIX GLITCH knob, 0..100 — a single byte, read once a sixteenth, so the direct write is safe (the same pattern as au_turn's) */
+int ps_glitch_now(void) { return fx.glitch_amt; }
+int ps_glitch_count(int t) { return (t < 0 || t > 2) ? 0 : (int)fx.glitch_n[t]; }
+void ps_warp_amt(int amt) { fx.warp_amt = (int8_t)(amt < 0 ? 0 : amt > 100 ? 100 : amt); }   /* v28: the GLOBAL K4 WARP knob, 0..100, default 50 — a single byte, read once a sixteenth / once a frame, so the direct write is safe (the same pattern as ps_glitch) */
+int ps_warp_amt_now(void) { return fx.warp_amt; }
+void ps_reverb_amt(int amt) { fx.reverb_amt = (int8_t)(amt < 0 ? 0 : amt > 100 ? 100 : amt); }   /* v29: the BUILD K4 REVERB knob, 0..100, default 35 — a single byte, read per sample in ps_render, so the direct write is safe (the same pattern as ps_warp_amt) */
+int ps_reverb_amt_now(void) { return fx.reverb_amt; }
+/* v30: per-track ENGINE state (see psy.h). trk_tgt is the performer's
+ * pick; trk_snd the engine the bank voice sounds; trk_f the fade
+ * 0 (core) .. 1 (bank), equal-power over 2 beats; trk_dl how far the
+ * core's one-block delay is engaged (it glides in and out over a
+ * block, so engaging it never jumps); trk_dly the delayed core
+ * (channel 2: the atmos's wash, the line's send). The setters are
+ * direct writes like ps_glitch's — single bytes, one thread. */
+static int8_t trk_tgt[NPART], trk_snd[NPART];
+static float trk_f[NPART], trk_dl[NPART];
+static float trk_dly[NPART][3][TRK_N];
+/* v31: ONE unified engine list on every backing track — CORE
+ * plus the full macro bank: all 24 DSP engines in bank order,
+ * the twelve the MACRO page never offered included (the MACRO
+ * page keeps its own curated subset; the tracks expose the
+ * bank). The performer's index is the bank's DSP number + 1;
+ * part_track.c loads by raw DSP number and holds the per-engine
+ * aux-mix table. */
+#define TRK_NENGINES 45   /* v35: + the eleven native engines (DSP 24..34);
+                             v39: + seven more (DSP 35..41);
+                             max2: + DJEMBE (DSP 42);
+                             wf12: + INSPIRATION (DSP 43) — appended, never
+                             renumbered: every stored engine index keeps its
+                             meaning (the genre-truth audit's missing voices) */
+static const char *const TRK_ENGINES[TRK_NENGINES] = {
+    "CORE",
+    "VA-VCF", "PHASE DIST", "SIXOP BANK 0", "SIXOP BANK 1", "SIXOP BANK 2",
+    "WAVE TERRAIN", "STRING MACHINE", "CHIPTUNE", "VIRTUAL ANALOG", "WAVESHAPING",
+    "FM", "GRAIN", "ADDITIVE", "WAVETABLE", "CHORD",
+    "SPEECH", "SWARM", "NOISE", "PARTICLE", "STRING",
+    "MODAL", "BASS DRUM", "SNARE", "HI-HAT",
+    "DX9 DRUMS", "DX7 DRUMS", "ACOUSTIC", "BREAKBEAT", "909 KIT", "808 KIT",
+    "ACID BASS", "ORGAN", "ANIMAL", "SAMPLER", "FORMANT",
+    "WOBBLE", "REESE", "COWBELL", "EP", "GUITAR", "HOOVER", "RIDE KIT",
+    "DJEMBE", "INSPIRATION",
+};
+/* v36: the genre rhythm grammar's state (psy.h has the shape and
+ * the rules). Zeroed at boot = the native groove. The bass offset
+ * is staged per strike: step() sets grm_bass_off_now from the
+ * striking 16th before it calls bass_note(). */
+static ps_grammar_t grm;
+static int grm_bass_off_now;
+void ps_grammar_set(const ps_grammar_t *g)
+{
+    if (g)
+        grm = *g;
+    else
+        memset(&grm, 0, sizeof grm);
+    /* v39: publish the harmony flags line.c reads (see the
+     * pre-include staging above); a cleared grammar clears them. */
+    grm_mode_v = grm.on ? grm.mode : 0;
+    grm_line_poly_v = grm.on ? grm.line_poly : 0;
+    grm_bass_lead_v = grm.on ? grm.bass_lead : 0;
+    if (!grm.on)
+        grm_chord_v = 0;
+}
+void ps_grammar_get(ps_grammar_t *g) { if (g) *g = grm; }
+/* v39: the master-path health (diagnosis §5.1/§5.2). Peaks are
+ * per-block maxima, read-and-cleared by ps_health; the counters
+ * are cumulative. fin_bad is the finite test the plate guard and
+ * the pre-master guard share: NaN fails both comparisons, an
+ * absurd magnitude fails the band — either way the sample is
+ * substituted with 0 and counted, never passed on. */
+static float h_pre, h_post, h_wet;
+static uint32_t h_trips, h_plate_resets;
+static int h_fault_nan, ps_toggles;
+static int fin_bad(float x) { return !(x >= -1.0e30f && x <= 1.0e30f); }
+void ps_health(ps_health_t *h)
+{
+    if (!h)
+        return;
+    h->pre_peak = h_pre;
+    h->post_peak = h_post;
+    h->wet_peak = h_wet;
+    h->guard_trips = h_trips;
+    h->plate_resets = h_plate_resets;
+    h->playing = playing;
+    h->gap = s.gap;
+    h_pre = h_post = h_wet = 0.0f;
+}
+int ps_play_toggles(void) { return ps_toggles; }
+void ps_fault_plate_nan(void) { h_fault_nan = 1; }
+/* ladder step 1: the downstream state — the plate, the limiter
+ * and the master filter states. The sequencer, the voices and
+ * the echo's contents are untouched: the music keeps its place. */
+void ps_master_reset(void)
+{
+    verb_reset();
+    s.lim = 1.0f;
+    s.e_lp[0] = s.e_lp[1] = 0.0f;
+    s.lp_u[0][0] = s.lp_u[0][1] = s.lp_u[1][0] = s.lp_u[1][1] = 0.0f;
+    s.hp_u[0][0] = s.hp_u[0][1] = s.hp_u[1][0] = s.hp_u[1][1] = 0.0f;
+}
+/* ladder step 2: step 1 + the echo lines cleared + every core
+ * voice parked past its envelope (all-notes-off in effect) and
+ * the line's voices off. The sequencer's tick, bar and section
+ * are NOT touched — no musical restart. */
+void ps_engine_reset(void)
+{
+    ps_master_reset();
+    memset(echo_buf, 0, sizeof echo_buf);
+    s.k_t = s.b_t = s.c_t = s.h_t = s.o_t = s.r_t = s.x_t = 10.0f;
+    ln.v[0].t = ln.v[1].t = -1.0f;
+    ev.pending = 0;
+}
+/* the tick grid's swing: ticks of an even 16th run long, ticks of
+ * the odd 16th after it run short by the same share, so the odd
+ * 16th's strikes land late by swing % of a 16th and the beat's
+ * length never changes. Exactly 1.0f when off or swing == 0. */
+static float grm_tick_scale(uint32_t tick)
+{
+    float d;
+    if (!grm.on || !grm.swing)
+        return 1.0f;
+    if (grm.swing_hats)
+        return 1.0f;   /* v39: hats-only swing — the grid stays straight
+                          and perc_step delays the odd hats itself */
+    if (grm.swing_mode == 1u) {
+        /* v39: 8th-note triplet swing (jazz time): the beat's first
+         * 8th runs long, its second lands late — at full swing the
+         * pair splits 2:1, the triplet split. */
+        d = (float)grm.swing / 100.0f * 0.66f;
+        return (tick % 24u) < 12u ? 1.0f + d : 1.0f - d;
+    }
+    d = (float)grm.swing / 100.0f;
+    return (tick % 12u) < 6u ? 1.0f + d : 1.0f - d;
+}
+/* may the kick strike at 16th ix of the bar? (the caller has
+ * already established the groove is running; drum weight none
+ * silences the groove's drums wherever they are struck from) */
+/* v39: the 4-bar pattern's bar (set by step() from the bars since
+ * the last drop, so the grid's bars align with the phrases). */
+static uint8_t grm_bar4;
+static int grm_kick_bit(uint32_t ix)   /* the kick's mask bit at 16th ix (pat4-aware) */
+{
+    if (grm.pat4)
+        return (grm.p4_kick[grm_bar4] >> (ix & 15u)) & 1u;
+    return (grm.kick_mask >> (ix & 15u)) & 1u;
+}
+static int grm_kick_ok(uint32_t ix)
+{
+    if (!grm.on)
+        return 1;
+    if (!grm.drum_w)
+        return 0;
+    return grm_kick_bit(ix);
+}
+int ps_track_nengines(int part) { (void)part; return TRK_NENGINES; }
+void ps_track_engine(int part, int idx)
+{
+    if (part < 0 || part >= NPART)
+        return;
+    trk_tgt[part] = (int8_t)(idx < 0 ? 0 : idx >= ps_track_nengines(part) ? ps_track_nengines(part) - 1 : idx);
+}
+int ps_track_engine_now(int part) { return part < 0 || part >= NPART ? 0 : trk_tgt[part]; }
+int ps_track_snd(int part) { return part < 0 || part >= NPART ? 0 : trk_snd[part]; }
+const char *ps_track_engine_name(int part, int idx)
+{
+    (void)part;
+    if (idx < 0)
+        idx = 0;
+    return TRK_ENGINES[idx >= TRK_NENGINES ? TRK_NENGINES - 1 : idx];
+}
+/* v30: one sample of a banked part: the core (through its gliding
+ * one-block delay) crossfaded equal-power with the bank voice the
+ * host rendered for this block (channel 2: the send, from trk_send). */
+static float trk_mix1(int p, int ch, float core, uint32_t i)
+{
+    float d = trk_dly[p][ch][i], f = trk_f[p], bank;
+    trk_dly[p][ch][i] = core;
+    core = core * (1.0f - trk_dl[p]) + d * trk_dl[p];
+    if (f <= 0.0f)
+        return core;
+    bank = ch == 2 ? trk_send[p][i] : trk_buf[p][ch][i];
+    return core * fm_cosf(f * 1.5707963f) + bank * fm_sinf(f * 1.5707963f);
+}
+static int perf_mode = 1;              /* v30: PERFORMANCE — AUTO at boot, as it has always behaved */
+void ps_perf(int mode) { perf_mode = mode < 0 ? 0 : mode > 2 ? 2 : mode; }
+int ps_perf_now(void) { return perf_mode; }
+int ps_warp_count(int t) { return (t < 0 || t > 2) ? 0 : (int)fx.warp_n[t]; }
+/* v26: the MIX HOOK track's state (track 7) — level 0..100 (100 = the
+ * v25 mix), mute, voice 0 LUSH + 6 DX7, and the hook bus's
+ * instantaneous peak 0..1 (the host writes it per block). Session-only,
+ * never saved. Direct writes, as ps_glitch does — the host loop is
+ * single-threaded, and the host reads them once a block at most. */
+static int hook_trk_level = 100, hook_trk_mute, hook_trk_voice;
+static float hook_trk_meter;
+void ps_hook_level(int v) { hook_trk_level = v < 0 ? 0 : v > 100 ? 100 : v; }
+int ps_hook_level_now(void) { return hook_trk_level; }
+void ps_hook_mute(int m) { hook_trk_mute = m ? 1 : 0; }
+int ps_hook_mute_now(void) { return hook_trk_mute; }
+void ps_hook_voice(int v) { hook_trk_voice = v < 0 ? 0 : v > 6 ? 6 : v; }
+int ps_hook_voice_now(void) { return hook_trk_voice; }
+void ps_hook_meter(float peak) { hook_trk_meter = peak < 0.0f ? 0.0f : peak > 1.0f ? 1.0f : peak; }
+float ps_hook_meter_now(void) { return hook_trk_meter; }
 void ps_mute(int part) { cmd_post((uint32_t)CMD_MUTE << 16 | (uint32_t)(part & 7)); }
 void ps_out(int part, int on) { cmd_post((uint32_t)CMD_OUT << 16 | (uint32_t)(part & 7) | (uint32_t)(on != 0) << 5); }
 void ps_fill(void) { cmd_post((uint32_t)CMD_FILL << 16); }
@@ -1027,7 +1251,7 @@ int ps_line_range(void) { return ln_range(&W[world]) + 8; }   /* (+2 below the r
 void ps_init(void)
 {
     int k;
-    want_world = world = 2;            /* COLD SIGNAL */
+    want_world = world = 2;            /* FROSTWIRE */
     grit_init();
     tanh_init();
     morph_wait = 0;
@@ -1155,7 +1379,7 @@ static void mods(const world_t *w)     /* the macros and the moved tempo and roo
     m.detail = (float)(par[P_DETAIL] - 50) / 50.0f;
     m.dark = (float)(par[P_DARK] - 50) / 50.0f;
     m.drift = (float)par[P_DRIFT] / 100.0f;
-    m.root = auto_root ? auto_root : w->root + par[P_ROOT];
+    m.root = (auto_root ? auto_root : w->root + par[P_ROOT]) + roll_oct;   /* max2frames: + the dice roll's register offset (ps_roll_oct) */
     m.bpm = ext_bpm > 0.0f ? ext_bpm : auto_bpm > 0.0f ? auto_bpm : w->bpm + (float)par[P_TEMPO];
 }
 
@@ -1213,9 +1437,48 @@ static uint32_t poly_grid(uint32_t pb, uint32_t *st)
  * dotted eighths against the bar (from its half on dotted sixteenths, its last quarter sixteenths), the clap on 2
  * and 4. FAKE's last bar: the drop for a beat (the kick, the bass, the crash), then sixteenths of the clap, rising.
  * FILTER and STUTTER: none (the groove goes on: perc_step) */
+/* v36: the grammar's perc mask index — the 16th in the bar, or,
+ * with a polyrhythm grammar, the 16th in a 12-cycle running
+ * against the bar (the tribal / baile funk cross-rhythm). */
+static uint32_t grm_mix(uint32_t beat, uint32_t six)
+{
+    return grm.poly ? (s.tick / 6u) % 12u : beat * 4u + six;
+}
+static int grm_hat_bit(uint32_t beat, uint32_t six)   /* v39: the hat mask's bit (pat4-aware) */
+{
+    if (grm.pat4)
+        return (grm.p4_hat[grm_bar4] >> (beat * 4u + six)) & 1u;
+    return (grm.hat_mask >> grm_mix(beat, six)) & 1u;
+}
+static int grm_clap_bit(uint32_t beat, uint32_t six)   /* v39: the clap/snare mask's bit (pat4-aware) */
+{
+    if (grm.pat4)
+        return (grm.p4_snare[grm_bar4] >> (beat * 4u + six)) & 1u;
+    return (grm.clap_mask >> grm_mix(beat, six)) & 1u;
+}
+static int grm_ghost_bit(uint32_t beat, uint32_t six)   /* v39: the ghost snare's bit (pat4-aware) */
+{
+    if (grm.pat4)
+        return (grm.p4_ghost[grm_bar4] >> (beat * 4u + six)) & 1u;
+    return (grm.ghost_mask >> (beat * 4u + six)) & 1u;
+}
+static int grm_hat_ok(uint32_t beat, uint32_t six)   /* a masked hat strikes (probability and all) */
+{
+    uint32_t p;
+    if (!grm.on)
+        return 1;
+    if (!grm_hat_bit(beat, six))
+        return 0;
+    p = grm.hat_prob;
+    if (grm.drum_w == 1u)
+        p = p * 55u / 100u;   /* light: the hats thin out */
+    return (rnd() % 100u) < p;
+}
 static void build_step(uint32_t t, uint32_t beat)
 {
     uint32_t len = build_len(), pb = s.sec_bar * 4u + beat;
+    if (grm.on && !grm.drum_w)
+        return;   /* v36: a no-drums grammar silences the build's drum rolls too (the bass's build lines are step()'s, not here) */
     if (build_breath(beat))
         return;
     if (s.bk == PS_BUILD_ACID) {       /* ACID: the hats on the offbeats, harder as it goes (the bass: step) */
@@ -1267,11 +1530,18 @@ static void build_step(uint32_t t, uint32_t beat)
 }
 
 /* bar: since PLAY (the parts come in over the first bars); rb: since the last drop (the phrases) */
+static int hat_pend;                   /* v39: a hats-only-swing delayed hat, ticks left */
+static float hat_pend_v;               /* its velocity, fixed when it was scheduled */
 static void perc_step(const world_t *w, uint32_t t, uint32_t beat, uint32_t bar, uint32_t rb, int fill)
 {
     uint32_t six = t / 6u;             /* the sixteenth in the beat */
     static const float HAT_V[4] = {0.55f, 0.80f, 0.0f, 1.0f};
     float hats = (float)par[P_HATS] / 50.0f;
+    if (hat_pend > 0 && --hat_pend == 0) {   /* v39: the delayed hat lands (hats-only swing) */
+        s.h_t = 0.0f;
+        s.h_v = hat_pend_v;
+        ps_ui.hits[HIT_PERC]++;
+    }
     if (s.sec == SEC_BUILD && !build_grooves()) {
         build_step(t, beat);
         return;
@@ -1285,6 +1555,8 @@ static void perc_step(const world_t *w, uint32_t t, uint32_t beat, uint32_t bar,
     }
     if (s.sec == SEC_BREAK)
         return;
+    if (grm.on && !grm.drum_w)
+        return;   /* v36: drum weight none — the groove's whole perc layer rests (MAIN and the groove builds alike) */
     if (t % 6u) {                      /* between sixteenths: at high Detail, a 32nd flam on the hats now and then */
         if (t % 3u == 0u && six != 2u && m.detail > 0.3f && s.out != 1u && !fill &&
             (float)(rnd() % 100u) < 60.0f * (m.detail - 0.3f)) {
@@ -1296,6 +1568,8 @@ static void perc_step(const world_t *w, uint32_t t, uint32_t beat, uint32_t bar,
     }
     if (t == 0u && beat == 0u && rb % 8u == 0u) {    /* a phrase begins: who sits it out */
         float p = (float)par[P_SITOUT] * (1.0f - 0.7f * m.energy);
+        if (grm.on)
+            p *= 0.5f + (float)grm.open / 100.0f;   /* v36: openness — an open grammar's parts sit out more (x0.5 closed .. x1.5 open) */
         s.out = 0;
         if (bar >= 32u && rb > 0u && (float)(rnd() % 100u) < p)   /* (not on a drop's first phrase) */
             s.out = (uint8_t)(1u + rnd() % (w->ride ? 4u : 3u));
@@ -1307,25 +1581,55 @@ static void perc_step(const world_t *w, uint32_t t, uint32_t beat, uint32_t bar,
         ps_ui.hits[HIT_PERC]++;
         return;
     }
-    if (six != 2u && s.out != 1u && hats > 0.0f) {
+    if (six != 2u && s.out != 1u && hats > 0.0f && grm_hat_ok(beat, six)) {   /* v36: the grammar's hat mask + probability */
         int weak = six == 0u;          /* (on the kick) */
         if (!(weak && m.energy < 0.0f && (float)(rnd() % 100u) < -70.0f * m.energy)) {   /* low Energy: fewer */
-            s.h_t = 0.0f;
-            s.h_v = HAT_V[six] * hats * (0.85f + 0.15f * (float)(rnd() % 100u) / 100.0f);
-            ps_ui.hits[HIT_PERC]++;
+            float hv = HAT_V[six] * hats * (0.85f + 0.15f * (float)(rnd() % 100u) / 100.0f);
+            if (grm.on && grm.swing_hats && (six & 1u) && grm.swing >= 17u) {
+                /* v39: hats-only swing — the odd hat is scheduled
+                 * swing% of a 16th late instead of striking now;
+                 * the countdown at this function's head lands it. */
+                hat_pend = (int)grm.swing * 6 / 100;
+                hat_pend_v = hv;
+            } else {
+                s.h_t = 0.0f;
+                s.h_v = hv;
+                ps_ui.hits[HIT_PERC]++;
+            }
         }
     }
-    if (six == 2u && bar >= 8u && s.out != 2u && hats > 0.0f) {
+    if (six == 2u && bar >= 8u && s.out != 2u && hats > 0.0f &&
+        (!grm.on || (grm.drum_w == 2u && grm_hat_bit(beat, six)))) {   /* v36: the open hat rides the hat mask, full weight only */
         s.o_t = 0.0f;
         s.o_v = hats > 1.0f ? 1.0f : hats;
         ps_ui.hits[HIT_PERC]++;
     }
-    if (six == 0u && (half_build() ? beat == 2u : beat == 1u || beat == 3u) && bar >= 16u && s.out != 3u) {
+    if (grm.on && grm.drum_w == 2u && s.out != 3u &&
+        grm_ghost_bit(beat, six) && !grm_clap_bit(beat, six)) {
+        /* v39: the ghost snare — the velocity layer the binary
+         * masks could not say: a quiet strike of the clap voice
+         * between the backbeats (the two-step's roll, the Amen's
+         * pickups). A main clap on the same step wins below. */
+        s.c_t = 0.0f;
+        s.c_v = 0.25f * (float)par[P_CLAP] / 50.0f;
+        ps_ui.hits[HIT_PERC]++;
+    }
+    if (six == 0u && bar >= 16u && s.out != 3u &&
+        (grm.on ? (grm.drum_w == 2u && grm_clap_bit(beat, six))   /* v36: the grammar's clap pattern (full weight only) */
+                 : (half_build() ? beat == 2u : beat == 1u || beat == 3u))) {
         s.c_t = 0.0f;
         s.c_v = (float)par[P_CLAP] / 50.0f;
         ps_ui.hits[HIT_PERC]++;
     }
-    if (w->ride && six % 2u == 0u && bar >= 24u && s.out != 4u) {
+    if (grm.on && grm.ride_mask && grm.drum_w >= 1u && bar >= 8u && s.out != 4u &&
+        ((grm.ride_mask >> (beat * 4u + six)) & 1u)) {
+        /* v39: the grammar's own ride pattern — the ride as
+         * timekeeper (jazz's spang-a-lang), from bar 8, in any
+         * world: the voice is in the kit whether or not the
+         * world features it. Beat starts ping, the rest lighter. */
+        s.r_t = 0.0f;
+        s.r_v = six == 0u ? 1.0f : 0.6f;
+    } else if (w->ride && six % 2u == 0u && bar >= 24u && s.out != 4u && (!grm.on || grm.drum_w == 2u)) {   /* v36: the ride is a full-weight voice */
         s.r_t = 0.0f;
         s.r_v = six == 2u ? 1.0f : 0.6f;
     }
@@ -1512,7 +1816,8 @@ static void bass_note(const world_t *w, uint32_t span, int turn)   /* the bass s
         if (s.b_gate > most)
             s.b_gate = most;
     }
-    s.b_inc = note_hz(m.root + s.lift + (turn ? turn : jump)) / PS_SR;
+    s.b_inc = note_hz(m.root + s.lift + (turn ? turn : jump) + grm_bass_off_now + grm_chord_v) / PS_SR;   /* v36: + the grammar's per-16th offset (walking lines); 0 when off. v39: + the chord loop's root */
+    trk_note_in(PART_BASS, m.root + s.lift + (turn ? turn : jump) + grm_bass_off_now + grm_chord_v, 0.9f);   /* v30: the bank voice's note */
     ps_ui.hits[HIT_BASS]++;
 }
 
@@ -1552,6 +1857,11 @@ static void step(const world_t *w)     /* a tick begins: what strikes on it */
         fx.fill_req = 0;
     }
     rb = bar - s.origin;
+    /* v39: stage the grammar's per-bar state — the 4-bar pattern's
+     * bar and the chord loop's root offset (bass_note and line.c
+     * read grm_chord_v; both follow the changes together). */
+    grm_bar4 = (uint8_t)(rb % 4u);
+    grm_chord_v = grm.on ? grm.chord[rb % 4u] : 0;
     groove = s.sec == SEC_MAIN;
     on = groove || (build_grooves() && !build_breath(beat)) || (build_fake() && beat == 0u);   /* the kick and the bass */
     bass_rests = !on || fill_now(rb, beat) || s.fill_beat || (!groove && !filter_in(PART_BASS, beat));
@@ -1601,12 +1911,14 @@ static void step(const world_t *w)     /* a tick begins: what strikes on it */
         s.k_t = 0.0f;
         s.k_ph = 0.0f;
         ps_ui.hits[HIT_KICK]++;
+        grm_bass_off_now = 0;   /* v36: a pickup keeps the root line */
         bass_note(w, 6u, 0);
         return;
     }
     if (acid_build()) {                /* ACID: the bass alone, every sixteenth, an octave up every third (its breath:
                                         * none) */
         if (t % 6u == 0u && !build_breath(beat)) {
+            grm_bass_off_now = 0;   /* v36: the acid build keeps its own line */
             bass_note(w, 6u, 0);
             if ((s.sec_bar * 16u + beat * 4u + t / 6u) % 3u == 2u)
                 s.b_inc *= 2.0f;
@@ -1622,27 +1934,46 @@ static void step(const world_t *w)     /* a tick begins: what strikes on it */
                 s.k_ph = 0.0f;
                 ps_ui.hits[HIT_KICK]++;
             }
-        } else if (ht % 12u == 0u && !bass_rests && !(w->skip && rnd() % 100u < w->skip))
+        } else if (ht % 12u == 0u && !bass_rests && !(w->skip && rnd() % 100u < w->skip)) {
+            grm_bass_off_now = grm.on ? grm.bass_off[(beat * 4u + (t == 12u ? 2u : 0u)) & 15u] : 0;   /* v36: half time walks too */
             bass_note(w, 12u, 0);
+        }
         return;
     }
     if (t == 0u || (t % 6u == 0u && kf != KF_NONE && kick_at(rb, beat, t))) {   /* (a twist's: its tick the kick's) */
-        if (!kick_rests && kick_at(rb, beat, t)) {
+        if (!kick_rests && kick_at(rb, beat, t) &&
+            (!grm.on || grm.drum_w) &&   /* v36: drum weight none silences the groove's kick everywhere */
+            (!groove || t != 0u || grm_kick_ok(beat * 4u))) {   /* v36: in the groove, the beat's kick answers to the grammar's kick mask (a twist's extra ticks keep their own rule) */
             s.k_t = 0.0f;
             s.k_ph = 0.0f;
             ps_ui.hits[HIT_KICK]++;
         }
         return;
     }
+    if (t % 6u == 0u && t != 0u && groove && !kick_rests && grm.on && grm.drum_w &&
+        grm_kick_bit(beat * 4u + t / 6u)) {
+        /* v36: a broken-beat grammar's kick strikes off the beat —
+         * the two-step / DnB / breakbeat language the fixed groove
+         * could never say (its kick lived on beat starts only). */
+        s.k_t = 0.0f;
+        s.k_ph = 0.0f;
+        ps_ui.hits[HIT_KICK]++;
+    }
     {
         uint32_t pat = kf == KF_DOUBLE ? 0u : bass_pat(rb), roll = pat == 2u ? 4u : 6u;   /* (DOUBLE: K-B-B-K) */   /* triplets: K-b-b-b-b-b; a gallop: K-.-B-B; an
                                                                     * offbeat: K-.-B-. */
         uint32_t span = pat == 3u ? 12u : roll;   /* the room a note has (the offbeat's: to the next kick) */
+        uint32_t ix = beat * 4u + t / 6u;   /* v36: this strike's 16th in the bar */
         bass = t % roll == 0u && !(pat == 1u && t == 6u) && !(pat == 3u && t != 12u);
         if (!bass || bass_rests)
             return;
+        if (grm.on && roll == 6u && !((grm.bass_mask >> (ix & 15u)) & 1u))
+            return;   /* v36: the grammar's bass rests on this 16th */
         if (w->skip && rnd() % 100u < w->skip)   /* a stutter: this one rests */
             return;
+        if (grm.on && !grm.bass_lead && (rnd() % 100u) < (uint32_t)(grm.open / 5u))
+            return;   /* v36: openness — an open grammar's bass leaves air (up to a fifth of its notes rest). v39: a bass-lead grammar's bass never rests — it carries the tune */
+        grm_bass_off_now = grm.on ? grm.bass_off[ix & 15u] : 0;
         bass_note(w, span, bass_turn(rb, beat, t, pat));
     }
 }
@@ -2194,6 +2525,20 @@ static void atm_snap(const world_t *w, uint32_t tick, float next)
     atj.type = s.type[PART_ATMOS];
     atj.shed = shed;
     atj.playing = playing;
+    if (playing) {                     /* v30: the atmos's bank voice follows its chord — a new chord strikes
+                                        * it, and every other bar re-strikes it (a pad must not decay away) */
+        static int atm_note = -1;
+        static uint32_t atm_bar = 0xFFFFFFFFu;
+        int note = m.root + s.lift + 24;   /* the chord's root (cf_update's IV[*][0] is 24 either way) */
+        uint32_t bar = tick / TPBAR;
+        if (bar != atm_bar) {
+            atm_bar = bar;
+            if (note != atm_note || bar % 2u == 0u) {
+                atm_note = note;
+                trk_note_in(PART_ATMOS, note, 0.55f);
+            }
+        }
+    }
 }
 
 /* a block the jobs made, looked over: a value not a number or far out of bounds (the second core misreads on some
@@ -2244,7 +2589,7 @@ static void flush_states(void)         /* as a block begins: what decays towards
     LNA.lp = fm_flush(LNA.lp), LNB.lp = fm_flush(LNB.lp), LNA.dlp = fm_flush(LNA.dlp), LNB.dlp = fm_flush(LNB.dlp);
     fx.wet = fm_flush(fx.wet), fx.lo_g = fm_flush(fx.lo_g), fx.hi_g = fm_flush(fx.hi_g);
     fx.band_g = fm_flush(fx.band_g), fx.fl_g = fm_flush(fx.fl_g), fx.riser_g = fm_flush(fx.riser_g), fx.gate_g = fm_flush(fx.gate_g);
-    fx.wash_g = fm_flush(fx.wash_g), fx.dub_g = fm_flush(fx.dub_g), fx.frz_g = fm_flush(fx.frz_g), fx.ret_lift = fm_flush(fx.ret_lift);
+    fx.wash_g = fm_flush(fx.wash_g), fx.dub_g = fm_flush(fx.dub_g), fx.warp_g = fm_flush(fx.warp_g), fx.ret_lift = fm_flush(fx.ret_lift);
 }
 
 
@@ -2365,6 +2710,7 @@ void ps_render(float *outl, float *outr, uint32_t n)
     if (want_play != playing || restart_n != restart_seen) {
         restart_seen = restart_n;
         playing = want_play;
+        ps_toggles++;   /* v39: the host's play-toggle diagnostics read this */
         s.tick = 0;
         s.next = 0.0f;
         enter(SEC_MAIN, 0);            /* from the top: the groove, the phrases from bar 0, the cues forgotten */
@@ -2396,12 +2742,12 @@ void ps_render(float *outl, float *outr, uint32_t n)
         if (fx.cur.id == FX_AUTO || (fx.cur.id >= 0 && fx.buf_want < 0))
             fx.buf_on = 0;
     }
-    if (dub_on()) {                    /* DUB: the echo longer and darker (its time stretching: below); FREEZE: it
+    if (dub_on()) {                    /* DUB: the echo longer and darker (its time stretching: below); WARP: it
                                         * takes in the music for one echo's time, then keeps it (below) */
         fb = 0.9f;
         tone = fx_on(FX_DUB) ? 0.16f : fm_maxf(tone, 0.4f);   /* (an ending's throw: not so dark) */
     }
-    if (fx_on(FX_FREEZE)) {
+    if (fx_on(FX_WARP) && ps_warp_amt_now() > 0) {   /* v28: WARP's take-in runs only while the amount is above 0 (at 0 the effect is a complete no-op) */
         fb = 1.0f;
         tone = 1.0f;
         send_g = 0.0f;
@@ -2446,7 +2792,55 @@ void ps_render(float *outl, float *outr, uint32_t n)
         if (t0 > 0u)
             c2_go(0u, t0);
     }
+    /* v30: the track engines' block prep — the fade state machine,
+     * then the bank voices for this block (the host glue renders
+     * them from last block's strikes). All-CORE: none of this runs
+     * and the render below is the v29e render, untouched. A change
+     * of bank engine goes via core (fade out, swap, fade in). */
+    int trk_act[NPART] = {0};
+    float trk_tf[NPART] = {0};
+    int trk_any = 0;
+    {
+        int p;
+        for (p = 0; p < NPART; p++) {
+            if (trk_tgt[p] != trk_snd[p] && trk_f[p] <= 0.0f)
+                trk_snd[p] = trk_tgt[p];
+            trk_tf[p] = trk_tgt[p] == trk_snd[p] ? (trk_snd[p] != 0 ? 1.0f : 0.0f) : 0.0f;
+            trk_act[p] = trk_tgt[p] != 0 || trk_snd[p] != 0 || trk_f[p] > 0.0f || trk_dl[p] > 0.0f;
+            trk_any |= trk_act[p];
+        }
+    }
+    if (trk_any)
+        trk_prep(n);
     for (i = 0; i < n; i++) {
+        if (trk_any) {                 /* v30: the fades advance (2 beats) and the delay engages, per sample */
+            int p;
+            float df = 1.0f / (48.0f * (s.tick_len > 1.0f ? s.tick_len : 1.0f)), dd = 1.0f / 256.0f;
+            for (p = 0; p < NPART; p++) {
+                if (!trk_act[p])
+                    continue;
+                if (trk_f[p] < trk_tf[p]) {
+                    trk_f[p] += df;
+                    if (trk_f[p] > trk_tf[p])
+                        trk_f[p] = trk_tf[p];
+                } else if (trk_f[p] > trk_tf[p]) {
+                    trk_f[p] -= df;
+                    if (trk_f[p] < trk_tf[p])
+                        trk_f[p] = trk_tf[p];
+                }
+                if (trk_tgt[p] || trk_snd[p] || trk_f[p] > 0.0f) {
+                    if (trk_dl[p] < 1.0f) {
+                        trk_dl[p] += dd;
+                        if (trk_dl[p] > 1.0f)
+                            trk_dl[p] = 1.0f;
+                    }
+                } else if (trk_dl[p] > 0.0f) {
+                    trk_dl[p] -= dd;
+                    if (trk_dl[p] < 0.0f)
+                        trk_dl[p] = 0.0f;
+                }
+            }
+        }
         {
             int k;
             for (k = 0; k < NG; k++)
@@ -2473,10 +2867,26 @@ void ps_render(float *outl, float *outr, uint32_t n)
                 if (s.tick % TPBAR == 0u)          /* the kit, as a bar begins */
                     kit_step();
                 s.drift = 0.5f - 0.5f * fm_cosf((float)(s.tick % (16u * TPBAR)) / (float)(16u * TPBAR) * 6.2831853f);
-                step(w);
+                {   /* v30: the drum timers step() just reset are this tick's strikes (the bank voices'
+                     * notes; the percussion's one voice takes the tick's strongest hit) */
+                    float kt = s.k_t, ht = s.h_t, ot = s.o_t, ct = s.c_t, rt2 = s.r_t, xt = s.x_t;
+                    step(w);
+                    if (s.k_t == 0.0f && kt != 0.0f)
+                        trk_note_in(PART_KICK, m.root + par[P_KICK_TUNE], 1.0f);
+                    if (s.x_t == 0.0f && xt != 0.0f)
+                        trk_note_in(PART_PERC, m.root + 48, 1.0f);
+                    else if (s.c_t == 0.0f && ct != 0.0f)
+                        trk_note_in(PART_PERC, m.root + 26, s.c_v);
+                    else if (s.o_t == 0.0f && ot != 0.0f)
+                        trk_note_in(PART_PERC, m.root + 38, s.o_v);
+                    else if (s.r_t == 0.0f && rt2 != 0.0f)
+                        trk_note_in(PART_PERC, m.root + 40, s.r_v);
+                    else if (s.h_t == 0.0f && ht != 0.0f)
+                        trk_note_in(PART_PERC, m.root + 36, s.h_v);
+                }
                 s.tick++;
                 ps_ui.tick = s.tick;
-                s.next += s.tick_len;
+                s.next += s.tick_len * grm_tick_scale(s.tick);   /* v36: the grammar's swing (1.0f when off) */
                 s.next -= 1.0f;
                 {   /* the second core's next piece: from here to the next tick (or the block's end) */
                     uint32_t e;
@@ -2493,6 +2903,10 @@ void ps_render(float *outl, float *outr, uint32_t n)
         }
         {
             float s_kick = kick(dt), s_bass = bass(w, dt), c, l = 0.0f, r = 0.0f, el = 0.0f, er = 0.0f, send, xl, xr;
+            if (trk_act[PART_KICK])   /* v30: a banked kick/bass blends here, before the filter, the duck and the meters */
+                s_kick = trk_mix1(PART_KICK, 0, s_kick, i);
+            if (trk_act[PART_BASS])
+                s_bass = trk_mix1(PART_BASS, 0, s_bass, i);
             float al = 0.0f, ar = 0.0f, ll = 0.0f, lr = 0.0f, n = noise(), *pg = s.part_g, ml, mr;
             float dt_e = fm_minf(s.tick_len * (float)ECHO_TICKS[par[P_ECHO_TIME] & 3], (float)(ECHO_N - 2u)), ef;
             uint32_t d;
@@ -2519,21 +2933,35 @@ void ps_render(float *outl, float *outr, uint32_t n)
                 s.p_lp[0] = s.p_lp[1] = 0.0f;
             l *= pg[PART_PERC];
             r *= pg[PART_PERC];
+            if (trk_act[PART_PERC]) {   /* v30: a banked percussion blends here (its send and meter follow) */
+                l = trk_mix1(PART_PERC, 0, l, i);
+                r = trk_mix1(PART_PERC, 1, r, i);
+            }
             el = ebl[i];                   /* the events: a block late, from the second core */
             er = ebr[i];
+            if (trk_act[PART_EVENTS]) {   /* v30: banked events blend here (a block late, like the core) */
+                el = trk_mix1(PART_EVENTS, 0, el, i);
+                er = trk_mix1(PART_EVENTS, 1, er, i);
+            }
             send = 0.5f * (el + er) * ev_g * send_g * pg[PART_EVENTS] + perc_g * (l + r) * perc_send;
             el *= pg[PART_EVENTS];
             er *= pg[PART_EVENTS];
             {   /* the line: softer in a break, and more of it into the echo */
                 float lg = line_g * pg[PART_LINE] * (s.sec == SEC_BREAK ? 0.6f : 1.0f);
-                send += ln_render(w, dt, &ll, &lr) * lg * (s.sec == SEC_MAIN ? 0.5f : 1.2f) * line_send;
+                float lsend = ln_render(w, dt, &ll, &lr);
                 if (LNB.t >= 0.0f) {   /* B (LINE 2) */
                     ln_par_t bp;
                     bp.wet = cf.lb_wet, bp.k = cf.lb_k, bp.g = cf.lb_g;
                     bp.dep = cf.lb_dep, bp.inc = cf.lb_inc, bp.am = cf.lb_am;
-                    send += lb_render(&bp, (float)par[P_LB_LEVEL] / 70.0f, dt, &ll, &lr) * lg *
-                            (s.sec == SEC_MAIN ? 0.5f : 1.2f) * line_send;
+                    lsend += lb_render(&bp, (float)par[P_LB_LEVEL] / 70.0f, dt, &ll, &lr);
                 }
+                if (trk_act[PART_LINE]) {   /* v30: banked line blends in the raw domain, its send with it */
+                    float bs = trk_mix1(PART_LINE, 2, lsend, i);
+                    ll = trk_mix1(PART_LINE, 0, ll, i);
+                    lr = trk_mix1(PART_LINE, 1, lr, i);
+                    lsend = bs;
+                }
+                send += lsend * lg * (s.sec == SEC_MAIN ? 0.5f : 1.2f) * line_send;
                 ll *= lg;
                 lr *= lg;
             }
@@ -2544,9 +2972,18 @@ void ps_render(float *outl, float *outr, uint32_t n)
                 pk[PART_PERC] = fm_maxf(pk[PART_PERC], perc_g * fm_maxf(fm_fabsf(l), fm_fabsf(r)));
                 pk[PART_EVENTS] = fm_maxf(pk[PART_EVENTS], ev_g * fm_maxf(fm_fabsf(el), fm_fabsf(er)));
                 pk[PART_LINE] = fm_maxf(pk[PART_LINE], fm_maxf(fm_fabsf(ll), fm_fabsf(lr)));
-                send += perc_g * riser(n, &l, &r) * 0.5f + abw[i] * a;
-                al = abl[i] * a;
-                ar = abr[i] * a;
+                if (trk_act[PART_ATMOS]) {   /* v30: banked atmos blends here, its wash from the voice */
+                    float aw = trk_mix1(PART_ATMOS, 2, abw[i], i);
+                    al = trk_mix1(PART_ATMOS, 0, abl[i], i);
+                    ar = trk_mix1(PART_ATMOS, 1, abr[i], i);
+                    send += perc_g * riser(n, &l, &r) * 0.5f + aw * a;
+                    al *= a;
+                    ar *= a;
+                } else {
+                    send += perc_g * riser(n, &l, &r) * 0.5f + abw[i] * a;
+                    al = abl[i] * a;
+                    ar = abr[i] * a;
+                }
                 pk[PART_ATMOS] = fm_maxf(pk[PART_ATMOS], fm_maxf(fm_fabsf(al), fm_fabsf(ar)));
             }
             if (s.echo_d < 1.0f)
@@ -2600,21 +3037,21 @@ void ps_render(float *outl, float *outr, uint32_t n)
                     wl = soft(wl * g) / g;
                     wr = soft(wr * g) / g;
                 }
-                if (fx_on(FX_FREEZE)) {   /* FREEZE: for one echo's time what is above the kick and the
+                if (fx_on(FX_WARP) && ps_warp_amt_now() > 0) {   /* WARP: for one echo's time what is above the kick and the
                                                     * bass (the sample before's) taken in, both sides as they are,
                                                     * its ends ~2 ms slopes (the loop's seam: no click); then the echo
                                                     * as it is, again and again */
-                    if (s.frz_t < s.echo_d) {
-                        float win = fm_clampf(fm_minf(s.frz_t, s.echo_d - s.frz_t) / 88.0f, 0.0f, 1.0f);
+                    if (s.warp_t < s.echo_d) {
+                        float win = fm_clampf(fm_minf(s.warp_t, s.echo_d - s.warp_t) / 88.0f, 0.0f, 1.0f);
                         wl = s.e_lp[0] = s.up[0] * win;
                         wr = s.e_lp[1] = s.up[1] * win;
                     } else {
                         wl = s.e_lp[0] = xl;
                         wr = s.e_lp[1] = xr;
                     }
-                    s.frz_t += 1.0f;
+                    s.warp_t += 1.0f;
                 } else
-                    s.frz_t = 0.0f;
+                    s.warp_t = 0.0f;
                 echo_buf[0][echo_w % ECHO_N] = (int16_t)(soft(wl) * 32767.0f);   /* (a throw rounded, not cut) */
                 echo_buf[1][echo_w % ECHO_N] = (int16_t)(soft(wr) * 32767.0f);
             }
@@ -2643,20 +3080,85 @@ void ps_render(float *outl, float *outr, uint32_t n)
                 mr += (s.lp_u[1][0] - mr) * s.lp_g;
             } else
                 s.lp_u[0][0] = s.lp_u[0][1] = s.lp_u[1][0] = s.lp_u[1][1] = 0.0f;
-            s.up[0] = ml;              /* (FREEZE takes it in) */
+            s.up[0] = ml;              /* (WARP takes it in) */
             s.up[1] = mr;
-            {   /* FREEZE: the return lifted (fx.c) */
+            {   /* WARP: the return lifted (fx.c) */
                 float rg = fm_maxf(ret_g, fx.ret_lift);
                 outl[i] = c + ml + rg * xl;
                 outr[i] = c + mr + rg * xr;
             }
             fx_send = fx_render(s.tick_len, &outl[i], &outr[i], ml, mr, n);
+            {   /* v29: the REVERB send (BUILD K4, fx.reverb_amt): the finished dry mix — kick, bass, the
+                 * upper bus and the echo's return, post punch-in FX — excites the plate, and the wet
+                 * returns here, before the master trim and limiter, so the limiter keeps the final say.
+                 * The wet gain glides (~25 ms) so a turned knob does not zip. At amount 0, once the
+                 * glide has settled, the plate is not run at all: a true no-op, bit for bit; turning
+                 * it up again starts from cleared lines, so no stale tail bursts in. */
+                float target = (float)fx.reverb_amt * 0.01f;
+                s.verb_g += (target - s.verb_g) * 0.002f;
+                {   /* v39: the watcher's pre-plate ear — the finished
+                     * dry mix's peak, before the plate touches it */
+                    float pa = fm_fabsf(outl[i]), pb = fm_fabsf(outr[i]);
+                    float pp = pa > pb ? pa : pb;
+                    if (pp > h_pre)
+                        h_pre = pp;
+                }
+                if (fx.reverb_amt > 0 || s.verb_g > 0.0004f) {
+                    float wl, wr, il = outl[i], ir = outr[i];
+                    if (!s.verb_on) {
+                        verb_reset();
+                        s.verb_on = 1;
+                    }
+                    /* v39 (diagnosis §5.1): the plate's input is
+                     * sanitised per sample — a non-finite sample is
+                     * substituted with 0 here and can never enter
+                     * the feedback combs, which is where v38's
+                     * permanent silence lived. The fault-injection
+                     * hook (the proof's) is the one deliberate
+                     * exception: it lets exactly one NaN through
+                     * this door, into the combs, so the canary +
+                     * watcher recovery can be proven end to end
+                     * instead of merely asserted. It is armed only
+                     * by ps_fault_plate_nan() (script "fault");
+                     * nothing in normal operation sets it. */
+                    int poison = h_fault_nan;
+                    if (poison) {
+                        volatile float vz = 0.0f;
+                        il = vz / vz;
+                        h_fault_nan = 0;
+                    }
+                    if (!poison && fin_bad(il)) { il = 0.0f; h_trips++; }
+                    if (fin_bad(ir)) { ir = 0.0f; h_trips++; }
+                    verb_sample(il, ir, &wl, &wr);
+                    /* a poisoned plate returns non-finite wet
+                     * samples: substitute them (the dry path is
+                     * never lost) and flag the block so the canary
+                     * below resets the plate in place. */
+                    if (fin_bad(wl)) { wl = 0.0f; h_trips++; h_wet = 99.0f; }
+                    if (fin_bad(wr)) { wr = 0.0f; h_trips++; h_wet = 99.0f; }
+                    {
+                        float wa = fm_fabsf(wl), wb = fm_fabsf(wr);
+                        float wp = wa > wb ? wa : wb;
+                        if (wp > h_wet)
+                            h_wet = wp;
+                    }
+                    outl[i] += wl * s.verb_g * VERB_WET;
+                    outr[i] += wr * s.verb_g * VERB_WET;
+                } else
+                    s.verb_on = 0;
+            }
             {   /* the master: trimmed (the groove's peaks near 0.88), a limiter over 0.89 (at once down, back in
                  * ~90 ms, the two sides together), and a soft clip for what still gets past */
                 float ol, orr, pk;
                 s.gap_g += ((s.gap ? 0.0f : 1.0f) - s.gap_g) * 0.012f;   /* GAP: all of it out, ~2 ms slopes */
                 ol = outl[i] * MASTER_TRIM * s.gap_g;
                 orr = outr[i] * MASTER_TRIM * s.gap_g;
+                /* v39 (diagnosis §5.1): the pre-master finite guard —
+                 * no non-finite sample reaches the limiter or the
+                 * soft clip from any path, plate or otherwise. A
+                 * no-op on finite audio by construction. */
+                if (fin_bad(ol)) { ol = 0.0f; h_trips++; }
+                if (fin_bad(orr)) { orr = 0.0f; h_trips++; }
                 pk = fm_maxf(fm_fabsf(ol), fm_fabsf(orr));
                 if (pk * s.lim > 0.89f)
                     s.lim = 0.89f / pk;
@@ -2664,8 +3166,33 @@ void ps_render(float *outl, float *outr, uint32_t n)
                     s.lim += (1.0f - s.lim) * 0.00025f;
                 outl[i] = soft(ol * s.lim);
                 outr[i] = soft(orr * s.lim);
+                {   /* v39: the watcher's post-master ear */
+                    float qa = fm_fabsf(outl[i]), qb = fm_fabsf(outr[i]);
+                    float qp = qa > qb ? qa : qb;
+                    if (qp > h_post)
+                        h_post = qp;
+                }
             }
         }
+    }
+    /* v39 (diagnosis §5.1): the plate canary. A block whose wet
+     * peak leaves the sane band means the plate's feedback state
+     * is poisoned or running away — reset it in place now (a
+     * ~100 ms tail dropout) instead of letting it take the
+     * master out permanently. The host's watcher logs the reset
+     * from the counter. The bound is 32, not the brief's example
+     * 4.0: the first v39 proof run measured healthy Freeverb wet
+     * peaks past 4.0 on the stock groove (the raw wet is summed
+     * comb output, before VERB_WET scales it into the mix), and
+     * the canary fired 7 times in the 5 s gate render. A poisoned
+     * plate is flagged at 99 by the wet sanitiser above, and a
+     * finite runaway grows exponentially through any bound; 32
+     * sits far above every healthy peak the proofs measured
+     * (see RELEASE-v39) and far below 99. */
+    if (h_wet > 32.0f) {
+        verb_reset();
+        h_plate_resets++;
+        h_wet = 0.0f;
     }
     {   /* the meters (the UI reads them): a peak held, falling back ~20 dB in 0.3 s */
         static float held[NPART];

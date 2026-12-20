@@ -1,0 +1,196 @@
+--- a/base/device/gfx.c
++++ b/base/device/gfx.c
+@@ -36,12 +36,23 @@
+  * labels); only the two brightest carry the theme's hue (values, highlights). Colour on the
+  * screen then means something: a part, a value, an alarm. */
+ #define NEUTRALS RGB(34, 34, 40), RGB(74, 74, 82), RGB(150, 150, 158)
++/* v32 (WARP theming v2): ten palettes, one per theme — before v32 the
++ * nine themes shared these five rows (NEON=EMBER, ACID=FOREST,
++ * ICE=VIOLET, INFRA=BLOOD on screen steps). The row order is app.c's
++ * THEME order and THEME[].pal is the identity map. The first three
++ * steps stay near-neutral (tinted per theme within the legibility
++ * bound); only steps 4-5 carry the hue. */
+ static const palette_t PALETTES[] = {
+-    {"GREEN", {NEUTRALS, RGB(80, 220, 120), RGB(150, 255, 175)}},
+-    {"AMBER", {NEUTRALS, RGB(232, 136, 30), RGB(255, 184, 70)}},
+-    {"CYAN", {NEUTRALS, RGB(60, 180, 235), RGB(150, 225, 255)}},
+-    {"RED", {NEUTRALS, RGB(232, 76, 60), RGB(255, 132, 112)}},
+-    {"MONO", {NEUTRALS, RGB(196, 196, 202), RGB(236, 236, 240)}},
++    {"NEON", {NEUTRALS, RGB(232, 136, 30), RGB(255, 184, 70)}},
++    {"ACID", {NEUTRALS, RGB(140, 230, 60), RGB(200, 255, 110)}},
++    {"INFRA", {RGB(40, 32, 32), RGB(82, 66, 62), RGB(158, 140, 132), RGB(232, 76, 60), RGB(255, 132, 112)}},
++    {"ICE", {RGB(30, 36, 44), RGB(66, 78, 92), RGB(140, 158, 175), RGB(60, 180, 235), RGB(150, 225, 255)}},
++    {"MONO", {RGB(34, 34, 34), RGB(74, 74, 74), RGB(150, 150, 150), RGB(196, 196, 202), RGB(236, 236, 240)}},
++    {"EMBER", {RGB(42, 34, 28), RGB(84, 68, 56), RGB(160, 140, 120), RGB(238, 92, 26), RGB(255, 150, 60)}},
++    {"VIOLET", {RGB(36, 32, 48), RGB(76, 68, 100), RGB(152, 142, 180), RGB(150, 90, 255), RGB(200, 160, 255)}},
++    {"FOREST", {RGB(28, 38, 30), RGB(60, 80, 64), RGB(128, 152, 130), RGB(46, 160, 90), RGB(120, 235, 160)}},
++    {"BLOOD", {RGB(36, 26, 26), RGB(72, 52, 50), RGB(140, 118, 112), RGB(200, 30, 26), RGB(255, 80, 64)}},
++    {"SOLAR", {RGB(40, 36, 26), RGB(82, 74, 54), RGB(158, 148, 118), RGB(240, 180, 40), RGB(255, 220, 120)}},
+ };
+ #define NPALETTES (sizeof(PALETTES) / sizeof(PALETTES[0]))
+ static uint16_t pal[5];
+--- a/app/app.c
++++ b/app/app.c
+@@ -108,9 +108,10 @@
+ #define SET_MIDI 2u                      /* v1.0's MIDI IN (GLOBAL's K4): MIDI in always on now; a save with it
+                                           * still read */
+ static uint8_t set_dirty;                /* changed since the last save: SAVE is lit */
+-#define NTHEME 9                         /* THEME's (the screen's): NEON, ACID, INFRA, ICE, MONO, EMBER, VIOLET,
++#define NTHEME 10                        /* THEME's (the screen's): NEON, ACID, INFRA, ICE, MONO, EMBER, VIOLET,
+                                           * FOREST, BLOOD (v28: four more, appended — the first five keep
+-                                          * their indices, so a stored theme still selects the same one) */
++                                          * their indices, so a stored theme still selects the same one);
++                                          * SOLAR appended at 9 in v32, same rule */
+ static void theme_apply(void);
+ static const char *theme_name(int t);
+ 
+@@ -1343,7 +1344,9 @@
+  *   EMBER  orange, banked: a slow sway, a coal's glow (v28)
+  *   VIOLET violet, deep: blue to magenta, unhurried, no jolt (v28)
+  *   FOREST green, deep: a slow sway, the breaks near dark (v28)
+- *   BLOOD  red alone: a slow heavy pulse on each beat, the breaks drained (v28) */
++ *   BLOOD  red alone: a slow heavy pulse on each beat, the breaks drained (v28)
++ *   SOLAR  gold, radiant: gathered round gold, an unhurried sway, a warm
++ *          jolt on the beat (v32; appended — indices above never move) */
+ typedef struct {
+     const char *name;
+     int16_t center;                      /* the hue they gather round */
+@@ -1357,18 +1360,29 @@
+     uint8_t pal;                         /* gfx.c PALETTES */
+ } theme_t;
+ static const theme_t THEME[NTHEME] = {
+-    {"NEON", 0, 256, 255, 100, 32, 100, 100, 0, 130, 1},
+-    {"ACID", 330, 145, 255, 260, 8, 150, 120, 70, 190, 0},
+-    {"INFRA", 1490, 100, 255, 120, 16, 100, 200, 0, 110, 3},
+-    {"ICE", 880, 85, 185, 50, 64, 40, 40, 0, 90, 2},
++    {"NEON", 0, 256, 255, 100, 32, 100, 100, 0, 130, 0},
++    {"ACID", 330, 145, 255, 260, 8, 150, 120, 70, 190, 1},
++    {"INFRA", 1490, 100, 255, 120, 16, 100, 200, 0, 110, 2},
++    {"ICE", 880, 85, 185, 50, 64, 40, 40, 0, 90, 3},
+     {"MONO", 0, 256, 0, 0, 32, 0, 0, 0, 0, 4},
+-    {"EMBER", 100, 120, 255, 110, 48, 70, 110, 20, 120, 1},
+-    {"VIOLET", 1173, 110, 255, 90, 24, 80, 130, 0, 105, 2},
+-    {"FOREST", 520, 105, 230, 60, 32, 50, 90, 0, 95, 0},
+-    {"BLOOD", 8, 70, 255, 35, 16, 30, 170, 85, 70, 3},
++    {"EMBER", 100, 120, 255, 110, 48, 70, 110, 20, 120, 5},
++    {"VIOLET", 1173, 110, 255, 90, 24, 80, 130, 0, 105, 6},
++    {"FOREST", 520, 105, 230, 60, 32, 50, 90, 0, 95, 7},
++    {"BLOOD", 8, 70, 255, 35, 16, 30, 170, 85, 70, 8},
++    {"SOLAR", 162, 110, 255, 90, 32, 80, 120, 30, 115, 9},
+ };
+ static const char *theme_name(int t) { return THEME[clamp(t, 0, NTHEME - 1)].name; }
+-static void theme_apply(void) { palette_set(THEME[set.theme % NTHEME].pal); }
++static void theme_apply(void)
++{
++    int t = set.theme % NTHEME;
++    palette_set(THEME[t].pal);
++    /* v32 (theming v2): the theme's font set rides along — font_cur is
++     * generated/felucca_font.h's table of the ten sets; app.c's FONT_*
++     * call sites resolve through it. A pointer swap only: no audio
++     * path, no layout constants move. */
++    for (int r = 0; r < 6; r++)
++        font_cur[r] = FONT_SETS[t][r];
++}
+ 
+ static uint16_t hsv_lift(int32_t h, int32_t sat, int32_t v, int32_t lo);
+ static uint16_t hsv(int32_t h, int32_t sat, int32_t v) { return hsv_lift(h, sat, v, 0); }
+--- a/base/tools/gen_font.py
++++ b/base/tools/gen_font.py
+@@ -46,17 +46,51 @@
+               ("B", "Inter[opsz,wght].ttf@wght=700", 14, 1, False, 32, 126),
+               ("M", "Inter[opsz,wght].ttf@wght=650", 21, 1, False, 32, 95),
+               ("L", "Inter[opsz,wght].ttf@wght=700", 29, 1, False, 32, 95)],
+-    "rajdhani": [("T", "Rajdhani-SemiBold.ttf", 12, 1, False, 32, 95),
++    "rajdhani": [("T", "Rajdhani-SemiBold.ttf", 11, 1, False, 32, 95),
+                  ("XS", "Rajdhani-Bold.ttf", 14, 1, False, 32, 126),
+-                 ("S", "Rajdhani-SemiBold.ttf", 17, 1, False, 32, 126),
+-                 ("B", "Rajdhani-Bold.ttf", 17, 1, False, 32, 126),
+-                 ("M", "Rajdhani-Bold.ttf", 26, 1, False, 32, 95),
+-                 ("L", "Rajdhani-Bold.ttf", 35, 1, False, 32, 95)],
+-    "chakra": [("XS", "ChakraPetch-SemiBold.ttf", 11, 1, False, 32, 126),
+-               ("S", "ChakraPetch-Medium.ttf", 14, 1, False, 32, 126),
+-               ("B", "ChakraPetch-Bold.ttf", 14, 1, False, 32, 126),
+-               ("M", "ChakraPetch-SemiBold.ttf", 21, 1, False, 32, 95),
+-               ("L", "ChakraPetch-Bold.ttf", 29, 1, False, 32, 95)],
++                 ("S", "Rajdhani-SemiBold.ttf", 16, 1, False, 32, 126),
++                 ("B", "Rajdhani-Bold.ttf", 16, 1, False, 32, 126),
++                 ("M", "Rajdhani-Bold.ttf", 24, 1, False, 32, 95),
++                 ("L", "Rajdhani-Bold.ttf", 31, 1, False, 32, 95)],
++    "chakra": [("T", "ChakraPetch-SemiBold.ttf", 10, 1, False, 32, 95),
++               ("XS", "ChakraPetch-SemiBold.ttf", 11, 1, False, 32, 126),
++               ("S", "ChakraPetch-Medium.ttf", 13, 1, False, 32, 126),
++               ("B", "ChakraPetch-Bold.ttf", 13, 1, False, 32, 126),
++               ("M", "ChakraPetch-SemiBold.ttf", 20, 1, False, 32, 95),
++               ("L", "ChakraPetch-Bold.ttf", 27, 1, False, 32, 95)],
++    # v32 (WARP theming v2): per-theme sets. A set may mix faces per role
++    # (a display face for M/L over a text face), as the barlow set itself
++    # mixes weights. Sizes keep the role heights near 12/16/24/32.
++    "sharetech": [("T", "ShareTechMono-Regular.ttf", 10, 1, False, 32, 95),
++               ("XS", "ShareTechMono-Regular.ttf", 12, 1, False, 32, 126),
++               ("S", "ShareTechMono-Regular.ttf", 14, 1, False, 32, 126),
++               ("B", "ShareTechMono-Regular.ttf", 14, 1, False, 32, 126),
++               ("M", "ShareTechMono-Regular.ttf", 21, 1, False, 32, 95),
++               ("L", "ShareTechMono-Regular.ttf", 28, 1, False, 32, 95)],
++    "spacegrotesk": [("T", "SpaceGrotesk[wght].ttf@wght=500", 10, 1, False, 32, 95),
++               ("XS", "SpaceGrotesk[wght].ttf@wght=500", 12, 1, False, 32, 126),
++               ("S", "SpaceGrotesk[wght].ttf@wght=500", 13, 1, False, 32, 126),
++               ("B", "SpaceGrotesk[wght].ttf@wght=700", 13, 1, False, 32, 126),
++               ("M", "SpaceGrotesk[wght].ttf@wght=700", 21, 1, False, 32, 95),
++               ("L", "SpaceGrotesk[wght].ttf@wght=700", 28, 1, False, 32, 95)],
++    "violet": [("T", "Rajdhani-SemiBold.ttf", 11, 1, False, 32, 95),
++               ("XS", "Rajdhani-Bold.ttf", 14, 1, False, 32, 126),
++               ("S", "Rajdhani-SemiBold.ttf", 16, 1, False, 32, 126),
++               ("B", "Rajdhani-Bold.ttf", 16, 1, False, 32, 126),
++               ("M", "Orbitron[wght].ttf@wght=800", 18, 1, False, 32, 95),
++               ("L", "Orbitron[wght].ttf@wght=800", 27, 1, False, 32, 95)],
++    "blood": [("T", "ShareTechMono-Regular.ttf", 10, 1, False, 32, 95),
++               ("XS", "ShareTechMono-Regular.ttf", 12, 1, False, 32, 126),
++               ("S", "ShareTechMono-Regular.ttf", 14, 1, False, 32, 126),
++               ("B", "ShareTechMono-Regular.ttf", 14, 1, False, 32, 126),
++               ("M", "ter-u24b.bdf", 24, 1, True, 32, 95),
++               ("L", "ter-u32b.bdf", 32, 1, True, 32, 95)],
++    "solar": [("T", "Inter[opsz,wght].ttf@wght=600", 9, 1, False, 32, 95),
++               ("XS", "Inter[opsz,wght].ttf@wght=600", 11, 1, False, 32, 126),
++               ("S", "Inter[opsz,wght].ttf@wght=500", 14, 1, False, 32, 126),
++               ("B", "Inter[opsz,wght].ttf@wght=700", 14, 1, False, 32, 126),
++               ("M", "Cinzel[wght].ttf@wght=700", 20, 1, False, 32, 95),
++               ("L", "Cinzel[wght].ttf@wght=700", 27, 1, False, 32, 95)],
+ }
+ import os  # noqa: E402
+ FONTSET = os.environ.get("X0X_FONTSET", "barlow")    # the others need X0X_FONT_DIRS (not in assets/)
+@@ -267,6 +301,11 @@
+ 
+ 
+ def main(out):
++    # v32 (WARP theming v2): X0X_PREFIX prefixes every emitted symbol
++    # (FONT_T -> FONT_NEON_T with X0X_PREFIX=NEON_), so several sets can
++    # live in one header (generated/felucca_font.h, see
++    # tools/gen_theme_fonts.py in the harness tree).
++    prefix = os.environ.get("X0X_PREFIX", "")
+     lines = [f"/* generated by tools/gen_font.py: font set {FONTSET} */",
+              "#pragma once", "#include <stdint.h>", f"#define FONT_PAD {PAD}  /* x scale for L, see below */", ""]
+     if TRIM:
+@@ -297,17 +336,17 @@
+             data, offs = pack_face(boxes)
+             print(f"font {name}: packed {raw} B -> {len(data)} B")
+         assert len(data) < 65536
+-        lines.append(f"static const uint8_t FONT_{name}_DATA[{len(data)}] = {{")
++        lines.append(f"static const uint8_t FONT_{prefix}{name}_DATA[{len(data)}] = {{")
+         for i in range(0, len(data), 24):
+             lines.append("    " + ", ".join(f"0x{b:02x}" for b in data[i:i + 24]) + ",")
+         lines.append("};")
+-        lines.append(f"static const uint16_t FONT_{name}_OFF[{len(offs)}] = {{" + ", ".join(map(str, offs)) + "};")
+-        lines.append(f"static const uint8_t FONT_{name}_ADV[{len(glyphs)}] = {{" +
++        lines.append(f"static const uint16_t FONT_{prefix}{name}_OFF[{len(offs)}] = {{" + ", ".join(map(str, offs)) + "};")
++        lines.append(f"static const uint8_t FONT_{prefix}{name}_ADV[{len(glyphs)}] = {{" +
+                      ", ".join(str(a) for a, _, _ in glyphs) + "};")
+-        lines.append(f"static const uint8_t FONT_{name}_BW[{len(glyphs)}] = {{" +
++        lines.append(f"static const uint8_t FONT_{prefix}{name}_BW[{len(glyphs)}] = {{" +
+                      ", ".join(map(str, bws)) + "};")
+-        lines.append(f"static const felucca_font_t FONT_{name} = {{ {h}, {PAD * scale}, {first}, {last}, "
+-                     f"FONT_{name}_ADV, FONT_{name}_BW, FONT_{name}_OFF, FONT_{name}_DATA }};")
++        lines.append(f"static const felucca_font_t FONT_{prefix}{name} = {{ {h}, {PAD * scale}, {first}, {last}, "
++                     f"FONT_{prefix}{name}_ADV, FONT_{prefix}{name}_BW, FONT_{prefix}{name}_OFF, FONT_{prefix}{name}_DATA }};")
+         lines.append("")
+         print(f"font {name}: {ttf} {px}px h {h}, digit adv {glyphs[ord('0') - first][0]}, {len(data)} B")
+     if PACK:

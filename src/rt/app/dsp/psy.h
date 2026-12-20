@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only
  * Copyright (C) 2026 hacha */
-/* RhinoTiger's engine: the kick and the rolling FM bass sharing the grid, the percussion over them, and the events.
+/* The firmware's engine: the kick and the rolling FM bass sharing the grid, the percussion over them, and the events.
  *
  * STATUS: a sketch. Eight worlds; the kick, the bass (a sixteenth roll, K-B-B-B), the percussion, the line, the events and
  * the atmos, with the parameters the pages turn (four to a page) and the main page's four macros; the sections (a break,
@@ -198,6 +198,9 @@ const char *ps_line_style_name(int v);
 #define PS_KIT_GROOVE 6
 void ps_kit(int turns);
 void ps_octave(int o);                 /* the keys' events an octave or two up or down (-1..2) */
+void ps_roll_oct(int semis);           /* max2frames: the DICE full re-roll's register offset on the generated voices (0 or -24) */
+int ps_roll_oct_now(void);             /* max2frames: the offset in force (0 at boot and after any hand genre pick) */
+int ps_root_gen(void);                 /* max2frames: the generated material's root — ps_root() with the roll offset applied */
 
 /* the performance (fx.c): the white keys' grid of sixteen effects, each while held (from the next sixteenth where it
  * takes the music's time), and the parts: muted (a black key tapped, again: back), out while a black key is held, and
@@ -205,6 +208,163 @@ void ps_octave(int o);                 /* the keys' events an octave or two up o
 #define PS_NFX 16
 void ps_fx(int id, int on);
 const char *ps_fx_name(int id);
+/* v25: the MIX GLITCH knob (fx.c) — a 0..100 random glitch amount:
+ * CHOP (a 1/8 buffer slice, FX_R8), REVERSE (FX_REVERSE) and STUTTER
+ * (FX_AUTO) fire at random, more often and harder as it rises; 0 is
+ * no glitch at all. The knob lives on KICK/BASS's K3 (no send there);
+ * ps_glitch is its setter, ps_glitch_now its amount now. */
+void ps_glitch(int amt);
+int ps_glitch_now(void);
+int ps_glitch_count(int t);            /* glitch events fired, by type (0 CHOP, 1 REVERSE, 2 STUTTER) */
+/* v28: the GLOBAL K4 WARP knob (fx.c) — the new WARP effect's depth,
+ * 0..100, default 50; 0 is a complete no-op. Session-only, never
+ * saved. ps_warp_amt is its setter, ps_warp_amt_now its amount now,
+ * ps_warp_count the WARP-held glitch chops fired, by type. */
+void ps_warp_amt(int amt);
+int ps_warp_amt_now(void);
+int ps_warp_count(int t);              /* WARP-held chops fired, by type (0 CHOP, 1 REVERSE, 2 STUTTER) */
+/* v29: the BUILD K4 REVERB knob (fx.c) — the reverb send's amount,
+ * 0..100, default 35; at 0 the plate is not run at all (a true
+ * no-op). The knob lives in the BUILD page's spare K4 slot (the performer's
+ * pick, spotted mid-performance on v28). Session-only, never
+ * saved, like the WARP and GLITCH amounts. ps_reverb_amt is its
+ * setter, ps_reverb_amt_now its amount now. */
+void ps_reverb_amt(int amt);
+int ps_reverb_amt_now(void);
+/* v30: per-track ENGINE selection — every backing track (KICK, BASS,
+ * PERC, EVENTS, ATMOS, LINE) may swap its own voice (CORE, index 0,
+ * the boot default) for a macro-bank voice. v31: the list is ONE
+ * unified list on every track — CORE plus all 24 bank engines in
+ * bank order (see psy.c's TRK_ENGINES), no role subsets. Session-
+ * only, never saved; genre picks, DICE re-rolls and AUTO PLAY
+ * chapters never touch it — only the performer does, from the
+ * track's own page (K5). A change crossfades over 2 beats
+ * (equal-power cosine) between the core voice (delayed one block,
+ * so the two stay in step) and the bank voice, which the host
+ * renders a block ahead through the glue below — the same
+ * one-block-late path the events part has always used. With every
+ * track on CORE the render is untouched. */
+void ps_track_engine(int part, int idx);
+int ps_track_engine_now(int part);     /* the performer's pick (the fade's target) */
+int ps_track_snd(int part);            /* the engine the bank voice sounds now */
+int ps_track_nengines(int part);
+const char *ps_track_engine_name(int part, int idx);
+/* v36: the genre rhythm grammar — the layer the v24 genre design
+ * always said was missing ("the engine is a fixed 4/4 groove...
+ * they need the rhythm-pattern layer + swing"). The host's genre
+ * layer sets one grammar per genre; the step functions consult it
+ * for WHERE the groove's strikes may fall (16th masks for kick /
+ * hats / clap / bass), WHEN (swing, applied to the tick grid
+ * itself), HOW MUCH (drum weight: 0 none, 1 light, 2 full;
+ * openness: density relief) and AGAINST WHAT (poly: the perc
+ * layer's masks cycle in 12 against the bar's 16). bass_off is a
+ * per-16th semitone offset on the bass's note (walking lines).
+ * on == 0 (or never set) is the engine's native groove EXACTLY —
+ * every consultation below is a no-op then, which is what keeps
+ * the shipped-default render bit-identical. */
+typedef struct {
+    uint8_t on;             /* 0: native groove, untouched */
+    uint8_t swing;          /* 0..50: odd 16ths delayed by this % of a 16th */
+    uint8_t drum_w;         /* 0 none / 1 light / 2 full */
+    uint8_t poly;           /* 1: perc masks cycle in 12 against 16 */
+    uint8_t open;           /* openness 0..100 (100: most open) */
+    uint8_t hat_prob;       /* 0..100: a masked hat's strike probability */
+    uint16_t kick_mask, hat_mask, clap_mask, bass_mask;   /* bit i: 16th i of the bar */
+    int8_t bass_off[16];    /* semitone offset per 16th (0: the root line) */
+    /* v39 (genre-truth audit items 3/7/9/10/13/14 + the Amen):
+     * every field below defaults to 0 = the legacy behaviour, so
+     * a grammar that does not opt in renders exactly as v38 did. */
+    uint8_t mode;           /* the LINE's scale: 0 Phrygian (legacy), 1 Aeolian,
+                               2 Dorian, 3 Ionian, 4 Mixolydian, 5 harmonic minor */
+    uint8_t swing_mode;     /* 0: 16th swing (legacy); 1: 8th-note triplet swing (jazz time) */
+    uint8_t swing_hats;     /* 1: the swing moves the HATS only — kick/snare stay on the grid */
+    uint8_t line_poly;      /* LINE polyrhythm cycle (0 off; 12: a 12-cycle against the bar) */
+    uint8_t bass_lead;      /* arrangement flag (goth): the line rests half its strikes,
+                               the bass never rests for openness */
+    int8_t chord[4];        /* chord-root offset (semitones) per bar of a 4-bar loop,
+                               followed by the bass and the line (0: tonic all through) */
+    uint16_t ghost_mask;    /* ghost snare steps: quiet strikes of the clap voice */
+    uint16_t ride_mask;     /* the ride's own pattern (0: the legacy ride rule) */
+    uint8_t pat4;           /* 1: kick/hat/clap/ghost masks come from the 4-bar tables */
+    uint16_t p4_kick[4], p4_snare[4], p4_hat[4], p4_ghost[4];   /* one mask per bar */
+} ps_grammar_t;
+void ps_grammar_set(const ps_grammar_t *g);   /* NULL: back to the native groove */
+void ps_grammar_get(ps_grammar_t *g);
+/* v39 (audio-bug fix, diagnosis §5): the master-path health the
+ * host's watcher reads once a block, and the in-place resets it
+ * climbs. ps_health reports the LAST rendered block: pre_peak is
+ * the finished dry mix's peak before the plate send (the parts
+ * alive?), post_peak the post-limiter peak (the master alive?);
+ * their split is the watcher's downstream/upstream discriminator.
+ * The plate guard counters are cumulative since boot. All of it
+ * is measurement only on healthy audio — the guard substitutes
+ * 0 for a non-finite sample and the canary resets the plate when
+ * its wet peak leaves the sane band; on finite audio neither
+ * fires, which is what keeps the default render bit-identical. */
+typedef struct {
+    float pre_peak, post_peak, wet_peak;
+    uint32_t guard_trips;    /* non-finite samples substituted (plate in/out + pre-master) */
+    uint32_t plate_resets;   /* canary resets of the plate, in place */
+    int playing;
+    int gap;                 /* a composed silence is sounding (GAP): never a fault */
+} ps_health_t;
+void ps_health(ps_health_t *h);
+void ps_master_reset(void);   /* ladder step 1: plate + limiter + master filter state */
+void ps_engine_reset(void);   /* ladder step 2: step 1 + echo lines + all voices to rest,
+                                 the sequencer keeps its place */
+void ps_fault_plate_nan(void);   /* proof only: the next plate input sample is a NaN */
+int ps_play_toggles(void);    /* play/stop edges ps_render has consumed (diagnostics) */
+/* v30: the bank-voice glue, implemented by the host (part_track.c).
+ * ps_render calls trk_prep once a block while any track is banked;
+ * it renders each banked part's voice for the block into trk_buf
+ * (the part's own level/send are applied by ps_render as it blends,
+ * trk_send being the voice's mono mean for the echo send). The
+ * engine's strike sites call trk_note_in as notes strike; the glue
+ * holds the latest strike per part for the next block. */
+#define TRK_N 256                      /* one render block (ATM_N) */
+extern float trk_buf[6][2][TRK_N];     /* [part][l/r][sample] */
+extern float trk_send[6][TRK_N];
+void trk_prep(uint32_t n);
+void trk_reset_all(void);   /* v39: the watcher's ladder step 2 — every bank voice's state cleared */
+void trk_note_in(int part, int note, float vel);
+/* v30: GLOBAL K3 PERFORMANCE — 0 FULL (never shed), 1 AUTO (the
+ * shed as it has always been; the boot default), 2 ECONOMY (shed
+ * held on: the lighter render, one core). Session-only, never
+ * saved — the GLOBAL page's saved slots are the settings record's,
+ * and a performance mode is a mood, not a setting. The CPU %/peak
+ * readout stays on the knob's value beside the setting. */
+void ps_perf(int mode);
+int ps_perf_now(void);
+/* v26: the MIX HOOK track (track 7) — a host track, not a firmware
+ * part: it has no level parameter, send or meter of its own, so the
+ * host supplies them. Its level is a host gain on the summed hook
+ * bus (0..100, 100 = the v25 mix), its mute silences the bus, its
+ * voice is the hook voice (0 LUSH + the 6 DX7 voices, the same list
+ * the HOOKS page cycles with L1/R1), and its meter is the hook bus's
+ * instantaneous peak (the host writes it per block; draw_mix decays
+ * it like the other meters). The knob state lives here, as the GLITCH
+ * amount does; the host reads it and applies it in hook_mix. The
+ * voice name lives in the host (hook_dx7_names) — ps_hook_voice_name
+ * is implemented there, like the plat_* functions. */
+void ps_hook_level(int v);
+int ps_hook_level_now(void);
+void ps_hook_mute(int m);
+int ps_hook_mute_now(void);
+void ps_hook_voice(int v);
+int ps_hook_voice_now(void);
+const char *ps_hook_voice_name(int v);
+void ps_hook_meter(float peak);
+float ps_hook_meter_now(void);
+/* the GLITCH knob's STUTTER slice, ticks, by amount: the stutter
+ * build's own slice lengths (24/12/6/3 = 1/4, 1/8, 1/16, 1/32), so
+ * the harder the knob the shorter the stutter. 0 means no glitch. */
+static inline int glitch_slice_for(int amt)
+{
+    static const int SL[4] = { 24, 12, 6, 3 };
+    if (amt <= 0) return 0;
+    if (amt > 100) amt = 100;
+    return SL[(amt - 1) / 25];
+}
 enum { PART_KICK, PART_BASS, PART_PERC, PART_LINE, PART_EVENTS, PART_ATMOS, NPART };
 void ps_mute(int part);                /* muted, or back */
 void ps_out(int part, int on);         /* out while held */

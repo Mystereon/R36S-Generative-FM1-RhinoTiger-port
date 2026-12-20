@@ -1,0 +1,89 @@
+# timeout-global.patch — v28: the idle timeout knob moves from CALIB to GLOBAL K1.
+#
+# The GLOBAL page's K1 was LIGHTS (set.lights OFF/LOW/HIGH) — dead on
+# the R36S, which has no per-key LEDs (plat_lights is a no-op) — so it
+# makes way for the idle timeout knob. K1 is now "TIMEOUT": the value
+# text is OFF / 30S / 60S / 2MIN / 5MIN / 10MIN, cycling with wrap on
+# a turn, in the same step order as the v27 CALIB knob. The store
+# object (OBJ_TIMEOUT in warp.store2), the boot re-apply
+# (idle_timeout_boot) and the step order are unchanged — only the
+# control moved. CALIB's D-pad U/D timeout control is gone with it
+# (part_calib.c in the host tree, not here); CALIB keeps its credit
+# line and its footer is restored to the pre-v27 text.
+#
+# How it is wired:
+#  - app/app.c: knob_name returns "TIMEOUT" for GLOBAL K1; knob_value
+#    shows the timeout name with pos/span 0..5; knob_turn steps it
+#    (idle_timeout_step, wrapping). set.lights is untouched (it still
+#    defaults to 1; only the knob control moved).
+#  - app/auto.h: extern declarations for the host's timeout helpers
+#    (idle_timeout_name_now/idx_now/step — the genre_lock_on
+#    precedent). The helpers are non-static in part_idle.c.
+#
+# Against the v27 vendored sources (the tree's rt/ carries the
+# idle-timeout patch already). build.sh applies it at build time
+# (guarded by a grep for the marker, so re-running the build never
+# re-applies it) and fails the build if the TIMEOUT knob does not
+# take. To restore pristine vendored sources, re-copy rt/ from the
+# repo clone (the upstream repo @ 2405ccf) and re-apply the tempo,
+# genre-lock, tempo-hand, glitch-knob, hook-track, idle-timeout and
+# this patch.
+#
+--- a/app/app.c
++++ b/app/app.c
+@@ -474,7 +474,7 @@
+ static const char *knob_name(int page, int k)
+ {
+     if (page == PG_GLOBAL)
+-        return k == 0 ? "LIGHTS" : k == 1 ? "THEME" : k == 2 ? (plat_cpu2_on() ? "2 CORES" : "1 CORE") : "LIGHTER";   /* (one
++        return k == 0 ? "TIMEOUT" : k == 1 ? "THEME" : k == 2 ? (plat_cpu2_on() ? "2 CORES" : "1 CORE") : "LIGHTER";   /* v28: K1 is the idle timeout now (the LIGHTS knob was dead on the R36S — no per-key LEDs — so it made way); (one
+                                                          * core: the second given up, or never started) */
+     if (page == PG_BUILD)
+         return k == 0 ? "TYPE" : k == 1 ? "ENDING" : k == 2 ? "LENGTH" : "";
+@@ -513,14 +513,13 @@
+ static void knob_value(int page, int k, char *t, int32_t *pos, int32_t *span)   /* text, and where in its range */
+ {
+     if (page == PG_GLOBAL) {
+-        static const char *const LIGHTS[3] = {"OFF", "LOW", "HIGH"};
+         *t = 0;
+         *pos = 0;
+         *span = 0;
+-        if (k == 0) {
+-            str_put(t, 12, LIGHTS[set.lights]);
+-            *pos = set.lights;
+-            *span = 2;
++        if (k == 0) {                /* v28: the idle timeout (the GLOBAL K1 knob; v27: CALIB D-pad U/D) */
++            str_put(t, 12, idle_timeout_name_now());
++            *pos = idle_timeout_idx_now();
++            *span = 5;               /* six steps, OFF..10min */
+         } else if (k == 1) {
+             str_put(t, 12, theme_name(set.theme));
+             *pos = set.theme;
+@@ -684,8 +683,8 @@
+     ui.turned_at[k] = plat_ms();
+     ui.redraw = 1;
+     if (page == PG_GLOBAL) {
+-        if (k == 0)
+-            set.lights = (uint8_t)clamp(set.lights + d, 0, 2);
++        if (k == 0)                  /* v28: the idle timeout (wraps OFF..10min; the host persists it) */
++            idle_timeout_step(d);
+         else if (k == 1) {
+             set.theme = (uint8_t)clamp(set.theme + d, 0, NTHEME - 1);
+             theme_apply();
+--- a/app/auto.h
++++ b/app/auto.h
+@@ -38,6 +38,14 @@
+ extern int genre_lock_world;
+ extern int genre_lock_root;
+ extern int genre_lock_mac0, genre_lock_mac1, genre_lock_mac2, genre_lock_mac3;
++/* v28: the idle timeout knob (part_idle.c) — the GLOBAL page's K1
++ * drives it now (v27: it lived on CALIB, D-pad U/D). The host owns
++ * the step index and its persistence; the firmware only reads the
++ * name/index and steps it, so these are the host's non-static
++ * helpers (the genre_lock_on precedent above). */
++extern const char *idle_timeout_name_now(void);
++extern int idle_timeout_idx_now(void);
++extern void idle_timeout_step(int d);
+ #define AU_NCH 20
+ #define AU_FADE_BARS 12
+ #define AU_NSEG 6

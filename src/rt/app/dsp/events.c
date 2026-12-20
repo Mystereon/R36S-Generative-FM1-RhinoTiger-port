@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only
  * Copyright (C) 2026 hacha */
-/* RhinoTiger's events: the one-shot FM sounds that dark psy and hi-tech are made of (zaps, gurgles, dives, a talking
+/* The firmware's events: the one-shot FM sounds that dark psy and hi-tech are made of (zaps, gurgles, dives, a talking
  * growl, chirps, lasers), single or in runs (a staircase of pitches, a roll), and the generator that places them.
  * #included by psy.c (its rnd(), note_hz(), TPB, the world, and the ev_*_now() that the macros lean).
  *
@@ -263,6 +263,7 @@ static void ev_voice(const recipe_t *r, int i, float bite, float level)   /* a v
     c->i = (int16_t)i;
     c->r = *r;
     c->f = note_hz(r->note + par[P_EV_PITCH]);   /* (PITCH: semitones) */
+    trk_note_in(PART_EVENTS, r->note + par[P_EV_PITCH], level > 1.0f ? 1.0f : level);   /* v30: the bank voice's note */
     c->bite = bite;
     c->level = level;
     ev.fired++;

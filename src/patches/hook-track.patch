@@ -1,0 +1,289 @@
+# hook-track.patch — v26: rotation on any page's companion — the MIX page's 7th track, HOOK.
+#
+# The MIX page shows seven strips (the six firmware parts + HOOK, the host's hook bus), squeezed to a
+# 33 px pitch so all seven fit the same 240 px panel, and K1 cycles seven tracks. HOOK is a host track,
+# not a firmware part, so it has no level parameter, send or meter of its own — the host supplies them:
+# its level is a host gain on the summed hook bus (0..100, 100 = the v25 mix), its K3 is the hook voice
+# (LUSH + the 6 DX7 voices, cycled like an engine/algorithm), its K4 mutes the bus (the way to silence a
+# hook from any page, now that a selected hook keeps sounding off the HOOKS page). The knob state lives
+# in psy.c, as the GLITCH amount does; the host reads it and applies it in hook_mix, and the voice name
+# lives in the host (hook_dx7_names) — ps_hook_voice_name is implemented there, like the plat_* functions.
+#
+# How it is wired:
+#  - app/app.c: MIX_NTRACK 7 + HOOK_TRACK 6 + mix_track_name(); page_par returns -1 for HOOK (no firmware
+#    parameter); algo_part returns -1 on HOOK (ps_ntypes(-1) is 1, so no ALGO display); knob_name gives
+#    TRACK/LEVEL/VOICE/MUTE on HOOK; knob_value shows the track name, level, voice name and mute; the
+#    knob turns cycle 7 tracks, set the level (knob_step, 0..100), cycle the voice (wraps), and mute the
+#    bus; draw_mix draws 7 strips at x = 11 + i*33 with the HOOK strip's rose hue (HUE_HOOK 1470), the
+#    host's peak/level/mute, and no send bar; ui.meter_s grows one entry for the HOOK strip.
+#  - app/dsp/psy.h: ps_hook_level/ps_hook_level_now, ps_hook_mute/ps_hook_mute_now, ps_hook_voice/
+#    ps_hook_voice_now, ps_hook_voice_name (host-implemented), ps_hook_meter/ps_hook_meter_now.
+#  - app/dsp/psy.c: the four statics + setters/getters (direct writes, as ps_glitch does).
+#
+# Against the v25-patched vendored sources (the tree's rt/ carries the tempo, genre-lock, tempo-hand and
+# glitch-knob patches already). The vendored sources stay pristine apart from patches; build.sh applies
+# it at build time (guarded by a grep for the marker, so re-running the build never re-applies it) and
+# fails the build if the HOOK track does not take. To restore pristine vendored sources, re-copy rt/ from
+# the repo clone (the upstream repo @ 2405ccf) and re-apply the tempo, genre-lock, tempo-hand, glitch-knob
+# and this patch.
+#
+--- a/app/app.c
++++ b/app/app.c
+@@ -244,14 +244,23 @@
+ static const uint8_t PAGE_BTN[NPAGE] = {B_HOME, B_HOME, B_SEQ, B_SEQ, B_SEQ, B_SEL, B_SEL, B_ENV, B_ENV, B_ENV, B_LFO, B_LFO, B_LFO, B_LFO, B_EDIT,
+                                         B_FX, B_GLO};
+ /* MIX's tracks: the parts (PART_*), each its level, its send into the echo (-1: none, the kick's and the bass's low
+- * end kept out of it) and its mute */
++ * end kept out of it) and its mute — plus, from v26, a seventh track, HOOK: the host's hook bus, not a firmware
++ * part, so it has no level parameter, send or meter of its own (the host supplies them: ps_hook_level/mute/
++ * voice/meter). Its level is the host gain on the hook bus (0..100, 100 = the v25 mix), its K3 is the hook voice,
++ * its K4 mutes the bus. */
+ #define NTRACK NPART
++#define MIX_NTRACK 7                    /* v26: the MIX page shows 7 tracks — the six parts + HOOK */
++#define HOOK_TRACK 6                    /* v26: the HOOK track's index in the MIX cycle */
+ /* (in the sounds' pages' order: the events, the atmos, then the line) */
+ static const int8_t TRACK_PART[NTRACK] = {PART_KICK, PART_BASS, PART_PERC, PART_EVENTS, PART_ATMOS, PART_LINE};
+ static const char *const TRACK_NAME[NTRACK] = {"KICK", "BASS", "PERC", "EVENTS", "ATMOS", "LINE"};
+ static const int8_t TRACK_LEVEL[NTRACK] = {P_KICK_LEVEL, P_BASS_LEVEL, P_PERC_LEVEL, P_EV_LEVEL, P_ATMOS_LEVEL,
+                                            P_LINE_LEVEL};
+ static const int8_t TRACK_SEND[NTRACK] = {-1, -1, P_PERC_SEND, P_EV_ECHO, P_ATMOS_WASH, P_LINE_SEND};
++static const char *mix_track_name(int tr)   /* v26: the MIX track's name (HOOK is not in TRACK_NAME) */
++{
++    return tr == HOOK_TRACK ? "HOOK" : TRACK_NAME[tr % NTRACK];
++}
+ static uint8_t mix_track;                /* MIX's K1: the track K2 and K3 act on */
+ /* the performance's keys (ECHO), and the parts muted (ECHO's black keys, MIX's K4) */
+ enum { ROLE_EVENT, ROLE_FX, ROLE_BLACK };
+@@ -283,8 +292,10 @@
+         {-1, -1, -1, -1},
+     };
+     static const int8_t RIFF[4] = {P_RF_DENSITY, P_RF_MUTATE, P_RF_JUMP, P_RF_HOLD};   /* LINE SEQ on a riff */
+-    if (p == PG_MIX)
++    if (p == PG_MIX) {
++        if (mix_track == HOOK_TRACK) return -1;   /* v26: HOOK has no firmware parameter (its knobs are host-side) */
+         return k == 1 ? TRACK_LEVEL[mix_track % NTRACK] : k == 2 ? TRACK_SEND[mix_track % NTRACK] : -1;
++    }
+     if (p == PG_LINE_SEQ && ps_line_riff_now())
+         return RIFF[k & 3];
+     return PAR[clamp(p, 0, NPAGE - 1)][k & 3];
+@@ -325,7 +336,7 @@
+     uint32_t save_at;                    /* SAVE pressed on GLOBAL at (tapped: saved; held: the knobs' defaults) */
+     uint8_t save_wait;                   /* SAVE down on GLOBAL, neither yet */
+     uint8_t kits_seen;                   /* the engine's kits as last said */
+-    float meter_s[NPART];                /* the mix's meters as drawn (falling back) */
++    float meter_s[NPART + 1];                /* the mix's meters as drawn (falling back) — one more, for the HOOK strip (v26) */
+     uint8_t msg_kit;                     /* the message a kit's: its words its parts' types, in their hues (the parts) */
+     int8_t thrown_type;
+     uint8_t page;
+@@ -352,7 +363,7 @@
+ }
+ static int algo_part(void)              /* ALGORITHM's part: the page's; on MIX, the track's (-1: none) */
+ {
+-    return ui.page == PG_MIX ? TRACK_PART[mix_track % NTRACK] : page_part(ui.page);
++    return ui.page == PG_MIX ? (mix_track == HOOK_TRACK ? -1 : TRACK_PART[mix_track % NTRACK]) : page_part(ui.page);
+ }
+ 
+ static int grid_mode(void) { return ui.page == PG_ECHO; }   /* the keys the performance's */
+@@ -470,8 +481,8 @@
+     if (page == PG_AUTO)
+         return k == 0 ? "AUTO PLAY" : k == 1 ? "MINUTES" : k == 2 ? "SEED" : "PERFORM";
+     if (page == PG_MIX)
+-        return k == 0 ? "TRACK" : k == 1 ? "LEVEL" : k == 2 ? (TRACK_SEND[mix_track % NTRACK] < 0 ? "GLITCH" : "SEND")
+-             : "MUTE";                   /* (no send: the K3 slot is the GLITCH knob, v25) */
++        return k == 0 ? "TRACK" : k == 1 ? "LEVEL" : k == 2 ? (mix_track == HOOK_TRACK ? "VOICE" : TRACK_SEND[mix_track % NTRACK] < 0 ? "GLITCH" : "SEND")
++             : "MUTE";                   /* (no send: the K3 slot is the GLITCH knob, v25; on HOOK it is the VOICE, v26) */
+     return page_par(page, k) < 0 ? "" : ps_param(page_par(page, k))->name;
+ }
+ 
+@@ -561,18 +572,30 @@
+         return;
+     }
+     if (page == PG_MIX && k == 0) {      /* the track */
+-        str_put(t, 12, TRACK_NAME[mix_track % NTRACK]);
++        str_put(t, 12, mix_track_name(mix_track));
+         *pos = mix_track;
+-        *span = NTRACK - 1;
++        *span = MIX_NTRACK - 1;
+         return;
+     }
+     if (page == PG_MIX && k == 3) {      /* its mute */
+-        int mu = pf.muted >> TRACK_PART[mix_track % NTRACK] & 1u;
++        int mu = mix_track == HOOK_TRACK ? ps_hook_mute_now() : pf.muted >> TRACK_PART[mix_track % NTRACK] & 1u;
+         str_put(t, 12, mu ? "ON" : "OFF");
+         *pos = mu;
+         *span = 1;
+         return;
+     }
++    if (page == PG_MIX && mix_track == HOOK_TRACK && k == 1) {   /* v26: the HOOK track's LEVEL (host gain, 0..100) */
++        int_text(ps_hook_level_now(), t);
++        *pos = ps_hook_level_now();
++        *span = 100;
++        return;
++    }
++    if (page == PG_MIX && mix_track == HOOK_TRACK && k == 2) {   /* v26: the HOOK track's VOICE (LUSH / DX9.*) */
++        str_put(t, 12, ps_hook_voice_name(ps_hook_voice_now()));
++        *pos = ps_hook_voice_now();
++        *span = 6;
++        return;
++    }
+     if (page == PG_MIX && k == 2 && TRACK_SEND[mix_track % NTRACK] < 0) {   /* v25: the GLITCH knob — KICK/BASS's K3 */
+         int_text(ps_glitch_now(), t);
+         *pos = ps_glitch_now();
+@@ -708,7 +731,7 @@
+         else
+             set.auto_set = (uint8_t)clamp(set.auto_set + d, 0, 99);
+     } else if (page == PG_MIX && k == 0) {   /* the track */
+-        int32_t tr = clamp(mix_track + d, 0, NTRACK - 1);
++        int32_t tr = clamp(mix_track + d, 0, MIX_NTRACK - 1);
+         if (tr == mix_track)
+             return;
+         mix_track = (uint8_t)tr;
+@@ -716,6 +739,14 @@
+         app_say("TRACK", t);
+         return;
+     } else if (page == PG_MIX && k == 3) {   /* its mute: right on, left off (the same as ECHO's black keys) */
++        if (mix_track == HOOK_TRACK) {   /* v26: the HOOK track mutes the host's hook bus */
++            int mu = ps_hook_mute_now();
++            if ((d > 0) == mu)
++                return;
++            ps_hook_mute(mu ? 0 : 1);
++            app_say("HOOK", mu ? "BACK" : "MUTED");
++            return;
++        }
+         int tr = mix_track % NTRACK, pt = TRACK_PART[tr], mu = pf.muted >> pt & 1u;
+         if ((d > 0) == mu)
+             return;
+@@ -724,6 +755,16 @@
+         pf.muted ^= (uint8_t)(1u << pt);
+         app_say(TRACK_NAME[tr], mu ? "BACK" : "MUTED");
+         return;
++    } else if (page == PG_MIX && mix_track == HOOK_TRACK && k == 1) {   /* v26: the HOOK track's LEVEL (host gain) */
++        int32_t v = clamp(ps_hook_level_now() + knob_step(since, d, 100) * d, 0, 100);
++        if (v == ps_hook_level_now())
++            return;
++        ps_hook_level((int)v);
++    } else if (page == PG_MIX && mix_track == HOOK_TRACK && k == 2) {   /* v26: the HOOK track's VOICE (cycles like an engine) */
++        int v = ps_hook_voice_now() + d;
++        v %= 7;
++        if (v < 0) v += 7;
++        ps_hook_voice(v);
+     } else if (page == PG_MIX && k == 2 && TRACK_SEND[mix_track % NTRACK] < 0) {   /* v25: the GLITCH knob — KICK/BASS's K3 */
+         int32_t v = clamp(ps_glitch_now() + knob_step(since, d, 100) * d, 0, 100);
+         if (v == ps_glitch_now())
+@@ -761,7 +802,7 @@
+         uint32_t n = str_put(v, sizeof v, knob_name(page, k));
+         n += str_put(v + n, sizeof v - n, " ");
+         str_put(v + n, sizeof v - n, t);
+-        app_say(TRACK_NAME[mix_track % NTRACK], v);
++        app_say(mix_track_name(mix_track), v);
+     } else
+         app_say(knob_name(page, k), t);
+ }
+@@ -1231,7 +1272,7 @@
+  * from step to step along a bar, sink (less saturated) in a break, turn faster and faster through a build and jump
+  * half way round at a drop, coming back over two bars. Hues are 0..1535 (six sextants of 256). */
+ #define HUE_FULL 1536
+-enum { HUE_MAGENTA = 1365, HUE_VIOLET = 1173, HUE_BLUE = 981, HUE_CYAN = 789, HUE_ACID = 405, HUE_GOLD = 162 };
++enum { HUE_MAGENTA = 1365, HUE_VIOLET = 1173, HUE_BLUE = 981, HUE_CYAN = 789, HUE_ACID = 405, HUE_GOLD = 162, HUE_HOOK = 1470 };   /* v26: HOOK's rose, between magenta and red */
+ static const int16_t LANE_HUE[NLANE] = {HUE_MAGENTA, HUE_VIOLET, HUE_CYAN, HUE_ACID, HUE_GOLD};
+ static const int16_t PART_HUE[NPART] = {HUE_MAGENTA, HUE_VIOLET, HUE_CYAN, HUE_ACID, HUE_GOLD, HUE_BLUE};
+ 
+@@ -1492,19 +1533,21 @@
+ 
+ /* the mix: a strip a part, its meter lit in segments up its hue as it sounds (its peak, -36..0 dB), beside it its
+  * level's slot and cap, under its name its send (a short bar; the kick and the bass none). The track K1 chose framed
+- * and brighter, a muted part dark */
++ * and brighter, a muted part dark — v26: seven strips, the six parts + HOOK (the host's hook bus: the host's peak,
++ * level and mute, no send), squeezed to a 33 px pitch so all seven fit the same 240 px panel. */
+ static void draw_mix(uint32_t now)
+ {
+     int32_t i, j;
+-    int sel = mix_track % NTRACK, lit = (ui.turned_at[1] && now - ui.turned_at[1] < 600u) ||
++    int sel = mix_track % MIX_NTRACK, lit = (ui.turned_at[1] && now - ui.turned_at[1] < 600u) ||
+                                         (ui.turned_at[2] && now - ui.turned_at[2] < 600u);
+     cv_begin(240, 148, C_BLACK);
+-    for (i = 0; i < NTRACK; i++) {
+-        int pt = TRACK_PART[i];
+-        int32_t x = 11 + i * 38, y0 = 8, h = 96, hue = PART_HUE[pt], cap, lit_n;
+-        int mu = ps_ui.muted >> pt & 1u, f = i == sel, sp = TRACK_SEND[i];
++    for (i = 0; i < MIX_NTRACK; i++) {
++        int is_hook = (i == HOOK_TRACK);
++        int pt = is_hook ? -1 : TRACK_PART[i];
++        int32_t x = 11 + i * 33, y0 = 8, h = 96, hue = is_hook ? HUE_HOOK : PART_HUE[pt], cap, lit_n;
++        int mu = is_hook ? ps_hook_mute_now() : ps_ui.muted >> pt & 1u, f = i == sel, sp = is_hook ? -1 : TRACK_SEND[i];
+         int32_t v = f ? 255 : 150;           /* the chosen brighter */
+-        float m = (float)ps_ui.meter[pt] / 255.0f, db;
++        float m = is_hook ? ps_hook_meter_now() : (float)ps_ui.meter[pt] / 255.0f, db;
+         ui.meter_s[i] = fm_maxf(m, ui.meter_s[i] * 0.9f);   /* (the engine's held; a little more here) */
+         db = ui.meter_s[i] > 0.0001f ? 6.0206f * fm_log2f(ui.meter_s[i]) : -99.0f;
+         lit_n = mu ? 0 : clamp((int32_t)((db + 36.0f) / 36.0f * 23.0f + 0.5f), 0, 23);
+@@ -1519,13 +1562,13 @@
+                     j < lit_n ? part_col(hue + j * 10, j >= 21 ? 255 : v * 9 / 10)
+                               : mu ? C_BLACK : part_col(hue + j * 10, f ? 40 : 26));
+         cv_rect(x + 18, y0, 2, h, mu ? C_LINE : part_col(hue, f ? 90 : 55));   /* the level's slot, its cap */
+-        cap = clamp(set.par[TRACK_LEVEL[i]], 0, 100);
+-        if (TRACK_PART[i] == PART_ATMOS)
++        cap = is_hook ? ps_hook_level_now() : clamp(set.par[TRACK_LEVEL[i]], 0, 100);
++        if (!is_hook && TRACK_PART[i] == PART_ATMOS)
+             cap = cap * ps_stat(14) / 100;   /* (as AUTO PLAY rides it) */
+         cap = y0 + h - 2 - cap * (h - 4) / 100;
+         cv_rect(x + 14, cap, 10, 3, f && lit ? C_WHITE : mu ? C_GRAY : part_txt(hue, v));
+         {
+-            static const char *const SHORT[NTRACK] = {"KICK", "BASS", "PERC", "EVT", "ATM", "LINE"};
++            static const char *const SHORT[MIX_NTRACK] = {"KICK", "BASS", "PERC", "EVT", "ATM", "LINE", "HOOK"};
+             const char *nm = SHORT[i];       /* (a strip's width) */
+             int32_t tw = text_w(&FONT_XS, nm);
+             cv_text(x + 12 - tw / 2, 110, &FONT_XS, nm, mu ? C_LINE : f ? C_WHITE : part_txt(hue, 190));
+--- a/app/dsp/psy.h
++++ b/app/dsp/psy.h
+@@ -213,6 +213,26 @@
+ void ps_glitch(int amt);
+ int ps_glitch_now(void);
+ int ps_glitch_count(int t);            /* glitch events fired, by type (0 CHOP, 1 REVERSE, 2 STUTTER) */
++/* v26: the MIX HOOK track (track 7) — a host track, not a firmware
++ * part: it has no level parameter, send or meter of its own, so the
++ * host supplies them. Its level is a host gain on the summed hook
++ * bus (0..100, 100 = the v25 mix), its mute silences the bus, its
++ * voice is the hook voice (0 LUSH + the 6 DX7 voices, the same list
++ * the HOOKS page cycles with L1/R1), and its meter is the hook bus's
++ * instantaneous peak (the host writes it per block; draw_mix decays
++ * it like the other meters). The knob state lives here, as the GLITCH
++ * amount does; the host reads it and applies it in hook_mix. The
++ * voice name lives in the host (hook_dx7_names) — ps_hook_voice_name
++ * is implemented there, like the plat_* functions. */
++void ps_hook_level(int v);
++int ps_hook_level_now(void);
++void ps_hook_mute(int m);
++int ps_hook_mute_now(void);
++void ps_hook_voice(int v);
++int ps_hook_voice_now(void);
++const char *ps_hook_voice_name(int v);
++void ps_hook_meter(float peak);
++float ps_hook_meter_now(void);
+ /* the GLITCH knob's STUTTER slice, ticks, by amount: the stutter
+  * build's own slice lengths (24/12/6/3 = 1/4, 1/8, 1/16, 1/32), so
+  * the harder the knob the shorter the stutter. 0 means no glitch. */
+--- a/app/dsp/psy.c
++++ b/app/dsp/psy.c
+@@ -775,6 +775,21 @@
+ void ps_glitch(int amt) { fx.glitch_amt = (int8_t)(amt < 0 ? 0 : amt > 100 ? 100 : amt); }   /* v25: the MIX GLITCH knob, 0..100 — a single byte, read once a sixteenth, so the direct write is safe (the same pattern as au_turn's) */
+ int ps_glitch_now(void) { return fx.glitch_amt; }
+ int ps_glitch_count(int t) { return (t < 0 || t > 2) ? 0 : (int)fx.glitch_n[t]; }
++/* v26: the MIX HOOK track's state (track 7) — level 0..100 (100 = the
++ * v25 mix), mute, voice 0 LUSH + 6 DX7, and the hook bus's
++ * instantaneous peak 0..1 (the host writes it per block). Session-only,
++ * never saved. Direct writes, as ps_glitch does — the host loop is
++ * single-threaded, and the host reads them once a block at most. */
++static int hook_trk_level = 100, hook_trk_mute, hook_trk_voice;
++static float hook_trk_meter;
++void ps_hook_level(int v) { hook_trk_level = v < 0 ? 0 : v > 100 ? 100 : v; }
++int ps_hook_level_now(void) { return hook_trk_level; }
++void ps_hook_mute(int m) { hook_trk_mute = m ? 1 : 0; }
++int ps_hook_mute_now(void) { return hook_trk_mute; }
++void ps_hook_voice(int v) { hook_trk_voice = v < 0 ? 0 : v > 6 ? 6 : v; }
++int ps_hook_voice_now(void) { return hook_trk_voice; }
++void ps_hook_meter(float peak) { hook_trk_meter = peak < 0.0f ? 0.0f : peak > 1.0f ? 1.0f : peak; }
++float ps_hook_meter_now(void) { return hook_trk_meter; }
+ void ps_mute(int part) { cmd_post((uint32_t)CMD_MUTE << 16 | (uint32_t)(part & 7)); }
+ void ps_out(int part, int on) { cmd_post((uint32_t)CMD_OUT << 16 | (uint32_t)(part & 7) | (uint32_t)(on != 0) << 5); }
+ void ps_fill(void) { cmd_post((uint32_t)CMD_FILL << 16); }

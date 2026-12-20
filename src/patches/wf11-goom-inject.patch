@@ -1,0 +1,64 @@
+diff -ruN orig/goom/goom.h new/goom/goom.h
+--- orig/goom/goom.h	2026-12-18 02:15:39.396906500 +0000
++++ new/goom/goom.h	2026-12-18 02:15:39.448092170 +0000
+@@ -37,6 +37,14 @@
+ /* returns 0 if the buffer wasn't accepted */
+ int goom_set_screenbuffer(PluginInfo *goomInfo, void *buffer);
+ 
++/* wf11 (Warp host patch, patches/wf11-goom-inject.patch): a host
++ * inject callback, invoked inside goom_update on the frame the
++ * zoom filter is ABOUT to read (p1), before the zoom runs — so
++ * whatever the host draws there is warped by the field itself.
++ * NULL (the default) changes nothing. */
++void goom_set_inject_cb(PluginInfo *goomInfo,
++    void (*cb)(Pixel *buf, int width, int height, void *data), void *data);
++
+ void goom_close (PluginInfo *goomInfo);
+ 
+ #endif
+diff -ruN orig/goom/goom_core.c new/goom/goom_core.c
+--- orig/goom/goom_core.c	2026-12-18 02:15:39.397525027 +0000
++++ new/goom/goom_core.c	2026-12-18 02:15:39.448923836 +0000
+@@ -153,6 +153,15 @@
+   return 1;
+ }
+ 
++/* wf11: register the host inject callback (see goom.h). */
++void
++goom_set_inject_cb (PluginInfo * goomInfo,
++    void (*cb)(Pixel *buf, int width, int height, void *data), void *data)
++{
++  goomInfo->inject_cb = cb;
++  goomInfo->inject_data = data;
++}
++
+ /********************************************
+ *                  UPDATE                  *
+ ********************************************
+@@ -650,6 +659,12 @@
+   }
+ #endif
+ 
++  /* wf11: the host inject — drawn into p1 BEFORE the zoom, so
++   * the field itself warps it (see goom_set_inject_cb). */
++  if (goomInfo->inject_cb)
++    goomInfo->inject_cb (goomInfo->p1, goomInfo->screen.width,
++        goomInfo->screen.height, goomInfo->inject_data);
++
+   /* Zoom here ! */
+   zoomFilterFastRGB (goomInfo, goomInfo->p1, goomInfo->p2, pzfd,
+       goomInfo->screen.width, goomInfo->screen.height,
+diff -ruN orig/goom/goom_plugin_info.h new/goom/goom_plugin_info.h
+--- orig/goom/goom_plugin_info.h	2026-12-18 02:15:39.398496740 +0000
++++ new/goom/goom_plugin_info.h	2026-12-18 02:15:39.448251899 +0000
+@@ -123,6 +123,10 @@
+ 	Pixel *conv;
+   Pixel *outputBuf;
+ 
++	/* wf11 host inject callback (see goom.h) */
++	void (*inject_cb)(Pixel *buf, int width, int height, void *data);
++	void *inject_data;
++
+ 	/* state of goom */
+ 	guint32 cycle;
+ 	GoomState states[STATES_MAX_NB];

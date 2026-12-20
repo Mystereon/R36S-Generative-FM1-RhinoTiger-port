@@ -29,15 +29,15 @@ static struct {
     } m[PS_MOTIF_N];
 } hd;
 enum { MV_ROLL8, MV_ROLL8T, MV_ROLLUP, MV_REV, MV_GATE, MV_HIGH, MV_LOW, MV_STAIRS, MV_TAPE, MV_BAND, MV_GAP, MV_KICK,
-       MV_KB, MV_BASS, MV_HALF, MV_FILL, MV_DUB, MV_WASH, MV_FREEZE, MV_N };
+       MV_KB, MV_BASS, MV_HALF, MV_FILL, MV_DUB, MV_WASH, MV_WARP, MV_N };
 #ifdef PLAT_HOST
 static const char *const MV_NAME[MV_N] = {"ROLL8", "ROLL8T", "ROLLUP", "REV", "GATE", "HIGH", "LOW", "STAIRS", "TAPE",
-                                          "BAND", "GAP", "KICK", "KB", "BASS", "HALF", "FILL", "DUB", "WASH", "FREEZE"};
+                                          "BAND", "GAP", "KICK", "KB", "BASS", "HALF", "FILL", "DUB", "WASH", "WARP"};
 #define HD_LOG(...) do { if (host_auto_log) printf(__VA_ARGS__); } while (0)
 #else
 #define HD_LOG(...) do { } while (0)
 #endif
-enum { HF_R4, HF_R4T, HF_R8, HF_R8T, HF_LOW, HF_HIGH, HF_FLANGE, HF_BAND, HF_WASH, HF_DUB, HF_FREEZE, HF_REV, HF_TAPE,
+enum { HF_R4, HF_R4T, HF_R8, HF_R8T, HF_LOW, HF_HIGH, HF_FLANGE, HF_BAND, HF_WASH, HF_DUB, HF_WARP, HF_REV, HF_TAPE,
        HF_RISER, HF_STAIRS, HF_GATE };   /* (the grid's order) */
 #define HD_BAR 96u
 #define HD_ATM_GAP 64                    /* bars from one ride of the atmos to the next, at the least */
@@ -206,7 +206,7 @@ static int hd_move(uint32_t e, int size, int last)
 {
     /* how likely each, by the size; a break's */
     static const uint8_t WT[4][MV_N] = {
-        /*  R8 R8T UP REV GATE HI LOW STAIR TAPE BAND GAP KICK KB BASS HALF FILL DUB WASH FRZ */
+        /*  R8 R8T UP REV GATE HI LOW STAIR TAPE BAND GAP KICK KB BASS HALF FILL DUB WASH WRP */
         {12, 6, 0, 8, 0, 0, 0, 2, 0, 3, 5, 4, 3, 0, 0, 6, 4, 0, 0},
         {6, 5, 8, 6, 5, 7, 0, 5, 1, 4, 5, 8, 6, 5, 5, 2, 3, 0, 0},
         {2, 2, 8, 3, 5, 12, 8, 6, 4, 3, 5, 6, 8, 6, 11, 0, 2, 0, 0},
@@ -259,7 +259,7 @@ static int hd_move(uint32_t e, int size, int last)
     case MV_FILL: hd_do(PS_AG_FILL, 0, e - 24u, e, 0); return 0;
     case MV_DUB: hd_do(PS_AG_FX, HF_DUB, e - (last ? 24u : 48u), last ? e + 192u : e, last ? PS_AG_BREAK : 0); return 0;
     case MV_WASH: hd_do(PS_AG_FX, HF_WASH, e - 24u, e + 192u, PS_AG_BREAK); return 0;
-    case MV_FREEZE: hd_do(PS_AG_FX, HF_FREEZE, e - 24u, e + 192u, PS_AG_BREAK); return 0;
+    case MV_WARP: hd_do(PS_AG_FX, HF_WARP, e - 24u, e + 192u, PS_AG_BREAK); return 0;
     }
     return 0;
 }
@@ -368,8 +368,8 @@ static void hd_break(int at)             /* a break's bar (at from its start) */
 {
     int len = au.ours ? au.brk : 16;
     if (at == 1 && len >= 8 && hd_fx_ok() && hd_ch(0.6f)) {   /* a long effect in its middle */
-        static const uint8_t F[6] = {HF_WASH, HF_DUB, HF_FREEZE, HF_GATE, HF_BAND, HF_LOW};
-        int f = F[hd_rnd(6u)], b = f == HF_FREEZE || f == HF_DUB ? 2 : 4;
+        static const uint8_t F[6] = {HF_WASH, HF_DUB, HF_WARP, HF_GATE, HF_BAND, HF_LOW};
+        int f = F[hd_rnd(6u)], b = f == HF_WARP || f == HF_DUB ? 2 : 4;
         uint32_t t0 = HD_BAR * (uint32_t)(au.bar - 1 + len / 2);
         if (f != HF_WASH || !ps_shedding()) {
             hd_do(PS_AG_FX, f, t0, t0 + HD_BAR * (uint32_t)b, 0);

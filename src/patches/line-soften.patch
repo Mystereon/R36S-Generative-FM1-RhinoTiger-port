@@ -1,0 +1,48 @@
+# line-soften.patch — v29: the line stabs lose their harshness.
+#
+# Three global changes in rt/app/dsp/line.c (the worlds' own
+# parameters are NOT flattened):
+#   1. the amp attack coefficient 0.03 -> 0.009 (the attack goes
+#      from ~0.75 ms to ~2.5 ms);
+#   2. the accent FM-index multiplier 1.5 -> 1.25 (GROWL's own
+#      type multiplier is its identity and is left alone);
+#   3. the index slew eased: 0.012/0.05 -> 0.008/0.02 (about
+#      0.45 ms -> 1.1 ms; GROWL about 2 ms -> 2.8 ms).
+#
+# Proof (60 s renders, A/B against the v28 line.c): the renders
+# are bit-identical until 30.2 s (the line sits out the intro
+# chapter), then diverge exactly where the line plays. The
+# change footprint (difference-signal RMS over the line-active
+# segment) is -19.0 dB relative to the mix in BOUNCY CASTLE —
+# the worst offender, line_index 4.0 — and -35.9 dB in LIVE
+# WIRE, whose line sits lower. Mix RMS is unchanged; the fix
+# reshapes the line where the line is prominent.
+#
+--- a/rt/app/dsp/line.c
++++ b/rt/app/dsp/line.c
+@@ -539,7 +539,7 @@
+     }
+     v->t = 0.0f;
+     v->gate = step_s * (slides ? 1.05f : w->line_gate * fe->gate_k);
+-    v->idx = w->line_index * (acc ? 1.5f : 1.0f) * (1.0f + 0.4f * fe->dark) * bite;
++    v->idx = w->line_index * (acc ? 1.25f : 1.0f) * (1.0f + 0.4f * fe->dark) * bite;   /* v29: the accent's index lift 1.5 -> 1.25 (the stab softening: an accent still bites, it no longer spits) */
+     v->idx_floor = w->line_index * 0.15f * bite;
+     v->idx_k = fm_expf(-1000.0f / (ms * PS_SR));
+     v->ratio = w->line_ratio;
+@@ -697,12 +697,13 @@
+         if (env < 0.0f)
+             env = 0.0f;
+     }
+-    v->amp += (env - v->amp) * 0.03f;  /* ~0.75 ms: the attack, and a retrigger's dip, as slopes */
++    v->amp += (env - v->amp) * 0.009f;  /* v29: ~2.5 ms (was 0.03, ~0.75 ms): the attack, and a retrigger's dip, as slopes — softer, the stab's harsh edge was the near-instant onset */
+     env = v->amp;
+     v->inc += (v->inc_to - v->inc) * 0.004f;   /* a slide: ~5 ms */
+     v->idx = v->idx_floor + (v->idx - v->idx_floor) * v->idx_k;
+-    v->idx_s += (v->idx - v->idx_s) * (v->drive > 0.0f ? 0.012f : 0.05f);   /* ~0.45 ms (GROWL, deeper: ~2 ms; a deep
+-                                                                             * index moving fast sweeps the phase: a click) */
++    v->idx_s += (v->idx - v->idx_s) * (v->drive > 0.0f ? 0.008f : 0.02f);   /* v29: ~1.1 ms (GROWL, deeper: ~2.8 ms; was
++                                                                             * 0.05/0.012, ~0.45 ms/~2 ms — eased with the attack:
++                                                                             * a deep index moving fast sweeps the phase: a click) */
+     idx = v->idx_s;
+     if (v->wah > 0.0f) {               /* the wah: the modulation swinging with the note */
+         if ((v->wah_ph += 7.0f * dt) >= 1.0f)

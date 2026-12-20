@@ -1,0 +1,579 @@
+# macro-dsp.patch — v29: the real macro-oscillator DSP lands.
+#
+# The MACRO track's from-scratch sine stub is deleted. Behind the
+# unchanged macro_voice.h interface, part_macro.cpp now wraps the
+# vendored macro-oscillator DSP (whole tree under macro_dsp/ —
+# "Macro-oscillator DSP by Emilie Gillet (MIT licence)"; the
+# vendored files ship alongside this patch, so this file only
+# carries the wrapper-side diffs: part_macro.c, part_macro.cpp,
+# macro_voice.h, build.sh). The sequencer, dice behaviour,
+# crossfades and page behaviour are unchanged — only the sound
+# source changed. The selectable set grows from 8 to 12 engines
+# (the v24 eight first, in order, plus MODAL, SIXOP BANK 1,
+# ADDITIVE, PHASE DISTORTION — all 24 engines were measured for
+# cost; see RELEASE-v29.md). LEVEL's scale doubled (50 -> 0.16)
+# after re-measurement with the real DSP.
+#
+--- a/part_macro.c
++++ b/part_macro.c
+@@ -5,16 +5,11 @@
+  * the MACRO and DICE pages and the 3D dice that randomises the
+  * track's engine/config. DESIGN.md §4-§7 in the MACRO prep pack.
+  *
+- * THE DSP IS NOT IN THIS COPY. The upstream fetch failed an
+- * execution-risk check, so the vendored DSP (part_macro.cpp +
+- * macro_dsp/) is blocked until that is cleared — see
+- * MACRO_DSP_NOTES.md for the exact landing steps, the SixOp
+- * overlap verdict, the sweet-spot table and the measurement
+- * plan. Until then the track runs on the from-scratch STUB voice
+- * below (sine-based, clearly marked): the sequencer, the
+- * crossfade, the pages and the dice are all real and proven, and
+- * the stub swaps out for the DSP behind macro_voice.h with no
+- * other change. Do not mistake the stub's sound for the DSP's.
++ * THE DSP HAS LANDED (v29). The vendored macro-oscillator DSP
++ * (part_macro.cpp + macro_dsp/) is the track's voice — see
++ * MACRO_DSP_NOTES.md for the landing record, the SixOp overlap
++ * verdict, the sweet-spot table and the measurements. The
++ * from-scratch sine stub that stood in until v28 is deleted.
+  *
+  * PAGE ORDER (coordinator decision, shared with the genre
+  * worker): GLOBAL -> VIS -> HOOKS -> CALIB -> MACRO -> DICE ->
+@@ -53,9 +48,10 @@
+  *
+  * MIX: macro_mix() runs after hook_mix() and before gain_apply
+  * in both main loops (part_main.c), like the hooks. LEVEL 50
+- * maps to 0.08 — the same ballpark as HOOK_VOICE_LEVEL 0.07,
+- * measured to sit ~-9 dB under the engine (see the v24-p1
+- * proof; re-measure when the DSP lands).
++ * maps to 0.16 (v29: doubled from the stub's 0.08 after the
++ * re-measurement the v24 note below asked for — with the real
++ * DSP the median engine sits ~-10.8 dB under the backing at
++ * the default; see macro_level()).
+  *
+  * The track is OFF at boot (a plain headless run is
+  * bit-identical to v23). It turns ON the first time the MACRO
+@@ -68,18 +64,24 @@
+ #include "macro_voice.h"
+ 
+ /* --- the subset (DESIGN.md §4; the tables live here, in C, so
+- * both the stub and the C++ DSP backend share them) --- */
+-static const int macro_sub_engine[MACRO_NENGINES] = { 0, 4, 8, 9, 13, 14, 19, 5 };
++ * the C++ DSP backend shares them) --- */
++static const int macro_sub_engine[MACRO_NENGINES] = { 0, 4, 8, 9, 13, 14, 19, 5, 20, 3, 12, 1 };
+ static const char *const macro_sub_name[MACRO_NENGINES] = {
+     "VA-VCF", "SIXOP BANK 2", "VIRTUAL ANALOG", "WAVESHAPING",
+     "WAVETABLE", "CHORD", "STRING", "WAVE TERRAIN",
++    "MODAL", "SIXOP BANK 1", "ADDITIVE", "PHASE DISTORTION",
+ };
+ static const char *const macro_sub_short[MACRO_NENGINES] = {
+     "VA-VCF", "SIXOP", "VA", "WAVESHAPE",
+     "WAVETABLE", "CHORD", "STRING", "TERRAIN",
++    "MODAL", "SIXOP 1", "ADDITIVE", "PHASE DIST",
+ };
+-/* aux mix per subset index (ENGINES.md §c): 1 = mix out+aux, 0 = out only. */
+-static const int macro_sub_auxmix[MACRO_NENGINES] = { 1, 0, 1, 1, 0, 0, 0, 1 };
++/* aux mix per subset index (ENGINES.md §c): 1 = mix out+aux, 0 = out only.
++ * v29 additions measured: MODAL's aux is a faint variant (0.11x out) -> 0;
++ * SIXOP BANK 1's aux is identical to out -> 0; ADDITIVE's aux is a real
++ * second signal (the harmonic split, 1.06x) -> 1; PHASE DISTORTION's too
++ * (0.94x) -> 1. */
++static const int macro_sub_auxmix[MACRO_NENGINES] = { 1, 0, 1, 1, 0, 0, 0, 1, 0, 0, 1, 1 };
+ /* per-engine dice ranges (sweet spots — macro_voice.h documents why). */
+ static const macro_ranges_t macro_sub_ranges[MACRO_NENGINES] = {
+     { 0.20f, 0.80f, 0.15f, 0.60f, 0.20f, 0.80f, 0.30f, 0.70f },  /* 0 VA-VCF */
+@@ -90,6 +92,10 @@
+     { 0.10f, 0.90f, 0.10f, 0.90f, 0.10f, 0.90f, 0.30f, 0.70f },  /* 14 Chord */
+     { 0.20f, 0.80f, 0.20f, 0.80f, 0.20f, 0.80f, 0.30f, 0.70f },  /* 19 String */
+     { 0.15f, 0.85f, 0.15f, 0.85f, 0.15f, 0.85f, 0.30f, 0.70f },  /* 5 Wave Terrain */
++    { 0.20f, 0.80f, 0.20f, 0.80f, 0.20f, 0.80f, 0.30f, 0.70f },  /* 20 Modal (v29) */
++    { 0.20f, 0.80f, 0.05f, 0.95f, 0.20f, 0.80f, 0.30f, 0.70f },  /* 3 SixOp bank 1 (v29) */
++    { 0.15f, 0.85f, 0.15f, 0.85f, 0.15f, 0.85f, 0.30f, 0.70f },  /* 12 Additive (v29) */
++    { 0.20f, 0.80f, 0.15f, 0.60f, 0.20f, 0.80f, 0.30f, 0.70f },  /* 1 Phase Distortion (v29) */
+ };
+ int macro_engine_index(int sub)
+ {
+@@ -159,163 +165,14 @@
+     return (float)(macro_rand() >> 8) * (1.0f / 16777216.0f);
+ }
+ 
+-#ifndef MACRO_USE_DSP
+-/* --- the STUB voice (no DSP vendored yet — see the file header).
+- * From scratch, sine-based, one osc (+ a detuned twin for the
+- * mix-both engines). It exists only so the sequencer, the
+- * crossfade, the pages and the dice prove out; its sound is NOT
+- * the DSP's, and it must be deleted when the DSP lands (build.sh
+- * defines MACRO_USE_DSP then and links part_macro.cpp instead).
+- * Continuity is deliberate: the phase never resets (a reset
+- * would click) and the envelope attacks over ~2 ms, so the
+- * voice output has no discontinuity for the crossfade proof to
+- * trip over. --- */
+-struct macro_voice {
+-    int engine;          /* subset index */
+-    float timbre, harmonics, morph, decay;
+-    float note;          /* MIDI, float */
+-    float vel;           /* 0..1 */
+-    float phase, phase2; /* 0..1 */
+-    float freq, freq2;   /* Hz */
+-    float env;           /* 0..1 */
+-    int attacking;       /* envelope is in its ~2 ms attack */
+-    int trig_at;         /* pending trigger offset in the next render, -1 none */
+-};
+-static float macro_stub_freq(float note)
+-{
+-    return 440.0f * powf(2.0f, (note - 69.0f) / 12.0f);
+-}
+-macro_voice_t *macro_voice_new(void)
+-{
+-    macro_voice_t *v = (macro_voice_t *)calloc(1, sizeof(macro_voice_t));
+-    if (!v) return NULL;
+-    v->engine = 0;
+-    v->timbre = v->harmonics = v->morph = 0.5f;
+-    v->decay = 0.5f;
+-    v->note = 60.0f;
+-    v->vel = 0.8f;
+-    v->freq = macro_stub_freq(60.0f);
+-    v->freq2 = v->freq * 1.00405f;
+-    v->trig_at = -1;
+-    return v;
+-}
+-void macro_voice_free(macro_voice_t *v) { free(v); }
+-void macro_voice_engine(macro_voice_t *v, int sub)
+-{
+-    if (!v) return;
+-    if (sub < 0) sub = 0;
+-    if (sub >= MACRO_NENGINES) sub = MACRO_NENGINES - 1;
+-    v->engine = sub;
+-}
+-void macro_voice_params(macro_voice_t *v, float timbre, float harmonics,
+-                        float morph, float decay)
+-{
+-    if (!v) return;
+-    v->timbre = timbre < 0.0f ? 0.0f : timbre > 1.0f ? 1.0f : timbre;
+-    v->harmonics = harmonics < 0.0f ? 0.0f : harmonics > 1.0f ? 1.0f : harmonics;
+-    v->morph = morph < 0.0f ? 0.0f : morph > 1.0f ? 1.0f : morph;
+-    v->decay = decay < 0.0f ? 0.0f : decay > 1.0f ? 1.0f : decay;
+-}
+-void macro_voice_note(macro_voice_t *v, float note, float vel)
+-{
+-    if (!v) return;
+-    v->note = note;
+-    v->vel = vel < 0.0f ? 0.0f : vel > 1.0f ? 1.0f : vel;
+-    v->freq = macro_stub_freq(note);
+-    /* the detuned twin follows the engine's detune (VA) or sits a
+-     * few cents off (the mix-both engines' second voice). */
+-    float det = v->engine == 2 ? (1.0f + v->harmonics * 0.06f) : 1.00405f;
+-    v->freq2 = v->freq * det;
+-}
+-void macro_voice_trigger(macro_voice_t *v, int at)
+-{
+-    if (!v) return;
+-    v->trig_at = at;
+-}
+-void macro_voice_render(macro_voice_t *v, float *out, float *aux, uint32_t frames)
+-{
+-    if (!v) {
+-        for (uint32_t i = 0; i < frames; i++) { out[i] = 0.0f; aux[i] = 0.0f; }
+-        return;
+-    }
+-    /* envelope: ~2 ms attack to 1 on a trigger, then an
+-     * exponential decay (tau from the decay param, 0.15..1.35 s)
+-     * toward silence — the sequencer retriggers per step, so
+-     * notes overlap slightly, like the design's ~90% gate. */
+-    float tau = 0.15f + v->decay * 1.2f;
+-    float dec = expf(-1.0f / (tau * 44100.0f));
+-    float atk = expf(-1.0f / (0.002f * 44100.0f));
+-    float w = 2.0f * (float)M_PI;
+-    for (uint32_t i = 0; i < frames; i++) {
+-        if ((int)i == v->trig_at) v->attacking = 1;
+-        if (v->attacking) {
+-            /* ~2 ms attack: approach 1.0 exponentially, never jump. */
+-            v->env += (1.0f - v->env) * (1.0f - atk);
+-            if (v->env > 0.999f) { v->env = 1.0f; v->attacking = 0; }
+-        } else {
+-            v->env *= dec;
+-        }
+-        float p = v->phase, p2 = v->phase2;
+-        float s = 0.0f, a = 0.0f;
+-        float t = v->timbre, h = v->harmonics, m = v->morph;
+-        switch (v->engine) {
+-        case 0: {   /* VA-VCF: 3 harmonics, brightness by timbre */
+-            float b = 0.6f + 0.4f * (1.0f - t);
+-            s = sinf(w * p) + 0.4f * b * sinf(w * 2.0f * p) + 0.2f * b * sinf(w * 3.0f * p);
+-            a = sinf(w * p2) + 0.4f * b * sinf(w * 2.0f * p2);
+-            break;
+-        }
+-        case 1: {   /* SixOp: carrier + modulator at ratio 2, index by morph/timbre */
+-            float idx = 0.5f + m * 2.5f + t;
+-            s = sinf(w * p + idx * sinf(w * 2.0f * p));
+-            a = 0.0f;
+-            break;
+-        }
+-        case 2: {   /* VA: two detuned saws (sine sums) */
+-            s = sinf(w * p) + 0.5f * sinf(w * 2.0f * p) + 0.25f * sinf(w * 3.0f * p);
+-            a = sinf(w * p2) + 0.5f * sinf(w * 2.0f * p2) + 0.25f * sinf(w * 3.0f * p2);
+-            break;
+-        }
+-        case 3: {   /* Waveshaping: tanh-folded sine, drive by timbre */
+-            float d = 1.0f + t * 4.0f;
+-            s = tanhf(d * sinf(w * p)) / tanhf(d);
+-            a = tanhf(d * sinf(w * p2)) / tanhf(d);
+-            break;
+-        }
+-        case 4: {   /* Wavetable: sine -> square blend by morph */
+-            float sq = sinf(w * p) > 0.0f ? 0.8f : -0.8f;
+-            s = (1.0f - m) * sinf(w * p) + m * sq + 0.3f * h * sinf(w * 3.0f * p);
+-            a = 0.0f;
+-            break;
+-        }
+-        case 5: {   /* Chord: root + fifth + octave (minor third when harmonics < 0.5) */
+-            float third = h < 0.5f ? 1.18921f : 1.25992f;   /* minor / major third */
+-            s = sinf(w * p) + 0.6f * sinf(w * p * 1.49831f) + 0.4f * sinf(w * p * third);
+-            a = 0.0f;
+-            break;
+-        }
+-        case 6: {   /* String: plucked sine, fast attack noise via the 3rd harmonic */
+-            s = sinf(w * p) + 0.3f * sinf(w * 3.0f * p) * (1.0f - m * 0.5f);
+-            a = 0.0f;
+-            break;
+-        }
+-        default: {  /* Wave Terrain: phase-wobbled sine */
+-            s = sinf(w * p + m * 1.5f * sinf(w * 3.0f * p));
+-            a = sinf(w * p2 + m * 1.5f * sinf(w * 3.0f * p2));
+-            break;
+-        }
+-        }
+-        float g = v->env * v->vel * 0.5f;
+-        out[i] = s * g;
+-        aux[i] = a * g;
+-        v->phase += v->freq / 44100.0f;
+-        v->phase2 += v->freq2 / 44100.0f;
+-        if (v->phase >= 1.0f) v->phase -= 1.0f;
+-        if (v->phase2 >= 1.0f) v->phase2 -= 1.0f;
+-    }
+-    v->trig_at = -1;   /* consumed */
+-}
+-#endif /* MACRO_USE_DSP */
++/* --- the voice backend (v29): the real macro-oscillator DSP,
++ * vendored under macro_dsp/ and wrapped by part_macro.cpp behind
++ * macro_voice.h. The from-scratch sine stub that stood here until
++ * v28 was deleted when the DSP landed (the go-ahead was given
++ * in plain words on 2026-12-08)
++ * — build.sh now always builds the real backend, unit tests
++ * included. Credit: "Macro-oscillator DSP by Emilie Gillet
++ * (MIT licence)". --- */
+ 
+ /* --- forward declarations (defined below, used above) --- */
+ static void macro_gen_pattern(void);
+@@ -329,7 +186,7 @@
+ /* --- the track -------------------------------------------------- */
+ /* Parameters (the MACRO page, L2/R2 cycle order): TRACK, ENGINE,
+  * TIMBRE, HARMONICS, MORPH, DECAY, LEVEL. Values 0..100; the
+- * voice takes 0..1. LEVEL 50 -> 0.08 (see the file header). */
++ * voice takes 0..1. LEVEL 50 -> 0.16 (see the file header). */
+ enum { MACRO_P_TRACK, MACRO_P_ENGINE, MACRO_P_TIMBRE, MACRO_P_HARM,
+        MACRO_P_MORPH, MACRO_P_DECAY, MACRO_P_LEVEL, MACRO_P_N };
+ static const char *const macro_p_names[MACRO_P_N] = {
+@@ -407,9 +264,17 @@
+     if (bpm > 250) bpm = 250;
+     return 480.0f * (float)bpm / (44100.0f * 60.0f);
+ }
+-static float macro_level(void)   /* the track mix level, 0..0.16 (50 -> 0.08) */
++static float macro_level(void)   /* the track mix level, 0..0.32 (50 -> 0.16) */
+ {
+-    return 0.16f * (float)macro_p[MACRO_P_LEVEL] / 100.0f;
++    /* v29: the scale doubled from the stub's 0.16. Re-measured
++     * with the real DSP (headless, LEVEL 50, per-engine renders
++     * against the backing): at the stub's scale the median
++     * engine sat -16.8 dB under the backing — too shy for a
++     * lead line. At 0.32 the median sits ~-10.8 dB under, the
++     * loud engines (VA, WAVE TERRAIN, PHASE DISTORTION) ~-4.8,
++     * the quiet ones (STRING, by decay not by peak) ~-23 RMS
++     * with healthy peaks. LEVEL's default stays 50. */
++    return 0.32f * (float)macro_p[MACRO_P_LEVEL] / 100.0f;
+ }
+ static int macro_track_on(void) { return macro_p[MACRO_P_TRACK] != 0; }
+ static void macro_ensure_voices(void)
+--- a/part_macro.cpp
++++ b/part_macro.cpp
+@@ -5,12 +5,9 @@
+ // which the track runs, so the host (part_macro.c) never sees
+ // C++.
+ //
+-// NOT COMPILED YET. build.sh compiles this file only when the
+-// vendored DSP tree is present (macro_dsp/ + -DMACRO_USE_DSP);
+-// until then the track runs on the from-scratch stub voice in
+-// part_macro.c. The vendoring is blocked: the upstream fetch
+-// failed an execution-risk check — see MACRO_DSP_NOTES.md for
+-// the exact landing steps (vendor list, the 44.1 kHz retarget,
++// build.sh compiles this file when the vendored DSP tree is
++// present (macro_dsp/). It landed in v29 — see MACRO_DSP_NOTES.md
++// for the landing record (vendor list, the 44.1 kHz retarget,
+ // the 256-sample block, the float tap, the credit line).
+ //
+ // What the wrapper assumes about the vendored tree (all of it
+@@ -35,19 +32,23 @@
+ //
+ // Triggering: ONE RenderFloat per host block. The sequencer
+ // arms a trigger for the block a step boundary falls in
+-// (macro_voice_trigger) and the wrapper passes trigger=1 for
+-// that block, 0 otherwise — the Voice's rising-edge detection
+-// + decay envelope + LPG then shape the note, exactly as the
+-// design intends (the trigger lands within one block, 5.8 ms,
+-// of the step boundary — inaudible on a 110 ms step). The
+-// note is held across blocks (modulations.note), so a drone
+-// engine sustains between steps and a plucked engine decays
+-// under its own envelope.
++// (macro_voice_trigger). The gate model is HOLD-WITH-GAP
++// (v29, measured): a bare one-block pulse leaves the gated
++// FM voice (SixOp) silent — its keyboard-style voices need the
++// gate HELD between steps (a 1-block pulse measured peak
++// 0.0001; ~50% duty measured 0.74). So the wrapper holds
++// trigger=1 from each step until the next, forcing exactly
++// one low block at each step so the Voice still sees a fresh
++// rising edge per step (its decay envelope, LPG and the
++// percussive engines all retrigger on that edge). Attacks
++// land one block (5.8 ms) after the step boundary — inaudible
++// on a 110 ms step. The note is held across blocks
++// (modulations.note), so a drone engine sustains between
++// steps and a plucked engine decays under its own envelope.
+ //
+-// Credit (source/README when the DSP lands): "Macro-oscillator
+-// DSP by Emilie Gillet (MIT licence)" — the upstream module name
+-// and its maker's company name appear nowhere user-facing. The MIT
+-// headers stay in the vendored files.
++// Credit: "Macro-oscillator DSP by Emilie Gillet (MIT licence)"
++// — the upstream module name and its maker's company name appear
++// nowhere user-facing. The MIT headers stay in the vendored files.
+ 
+ #include "macro_voice.h"
+ 
+@@ -70,6 +71,8 @@
+   plaits::Modulations mod;
+   int engine;            // subset index
+   int trig_at;           // pending trigger offset, -1 none
++  int gate_on;           // a note has been triggered: hold the gate
++  int gate_low;          // forced-low blocks left (the step gap)
+   float out_buf[256];    // one host block, float tap
+   float aux_buf[256];
+ };
+@@ -101,7 +104,10 @@
+ extern "C" {
+ 
+ macro_voice_t* macro_voice_new(void) {
+-  macro_voice_t* v = (macro_voice_t*)std::calloc(1, sizeof(macro_voice_t));
++  /* WARP v29 port patch: value-initialise with new, NOT calloc — the
++   * plaits::Voice member and its 24 engine objects carry vtables that
++   * calloc leaves zeroed (first virtual Init call segfaults). */
++  macro_voice_t* v = new macro_voice_t();
+   if (!v) return NULL;
+   VoiceStore* s = voice_store();
+   s->allocator.Init(s->ram, sizeof(s->ram));
+@@ -132,18 +138,25 @@
+   return v;
+ }
+ 
+-void macro_voice_free(macro_voice_t* v) { std::free(v); }
++void macro_voice_free(macro_voice_t* v) { delete v; }
+ 
+ void macro_voice_engine(macro_voice_t* v, int sub) {
+   if (!v) return;
+   if (sub < 0) sub = 0;
+   if (sub >= MACRO_NENGINES) sub = MACRO_NENGINES - 1;
+   v->engine = sub;
+-  // The Voice quantises patch.engine (with hysteresis) to the
+-  // engine index; the engine switch itself (LoadUserData +
+-  // Reset) happens inside Render on the next block.
++  // The Voice quantises (patch.engine, modulations.engine) with a
++  // HysteresisQuantizer2: patch.engine is the integer BASE index
++  // and modulations.engine is a NORMALISED 0..1 CV added on top
++  // (scaled by num_engines-1). So the index goes in patch.engine
++  // ONLY and the CV stays 0 — setting both to the index (the
++  // original prep-phase code) double-applied it and clamped every
++  // engine >= 1 to the last registered engine. Caught by the v29
++  // per-engine cost benchmark: all engines measured identical.
++  // The switch itself (LoadUserData + Reset) happens inside
++  // Render on the next block.
+   v->patch.engine = (float)macro_engine_index(sub);
+-  v->mod.engine = (float)macro_engine_index(sub);
++  v->mod.engine = 0.0f;
+ }
+ 
+ void macro_voice_params(macro_voice_t* v, float timbre, float harmonics,
+@@ -176,10 +189,21 @@
+   }
+   if (frames > 256) frames = 256;  // one host block, by construction
+   // One RenderFloat per host block (see the file header): the
+-  // trigger is a per-block level, not a sample offset.
+-  v->mod.trigger = (v->trig_at >= 0) ? 1.0f : 0.0f;
++  // gate is hold-with-gap — a pending step trigger forces one
++  // low block (the gap), then the gate holds high until the
++  // next step. Before the first trigger the gate stays low.
++  if (v->trig_at >= 0) {
++    v->gate_on = 1;
++    v->gate_low = 1;
++    v->trig_at = -1;
++  }
++  if (v->gate_low > 0) {
++    v->mod.trigger = 0.0f;
++    v->gate_low--;
++  } else {
++    v->mod.trigger = v->gate_on ? 1.0f : 0.0f;
++  }
+   v->voice.RenderFloat(v->patch, v->mod, v->out_buf, v->aux_buf, frames);
+-  v->trig_at = -1;
+   std::memcpy(out, v->out_buf, frames * sizeof(float));
+   std::memcpy(aux, v->aux_buf, frames * sizeof(float));
+ }
+--- a/macro_voice.h
++++ b/macro_voice.h
+@@ -4,18 +4,12 @@
+  * TWO of them (A/B) so an engine change crossfades instead of
+  * cutting. The API is deliberately backend-neutral:
+  *
+- *   - the real DSP backend is part_macro.cpp (a thin C++ wrapper
+- *     over the vendored macro-oscillator DSP), compiled only when
+- *     the vendored DSP tree is present (build.sh: macro_dsp/ +
+- *     -DMACRO_USE_DSP). That tree is NOT in this copy yet: the
+- *     upstream fetch failed an execution-risk check, so vendoring
+- *     is blocked until it is cleared — see MACRO_DSP_NOTES.md.
+- *   - until then part_macro.c provides a small from-scratch stub
+- *     backend behind the same API, so the sequencer, the
+- *     crossfade, the pages and the dice all prove out end to end.
+- *     The stub is NOT the DSP: it is a sine-based placeholder
+- *     whose only job is to make the plumbing audible and
+- *     measurable. It must be deleted when the DSP lands.
++ *   - the DSP backend is part_macro.cpp (a thin C++ wrapper over
++ *     the vendored macro-oscillator DSP under macro_dsp/), built
++ *     by build.sh whenever the vendored tree is present. It landed
++ *     in v29 (the user's go-ahead, 2026-12-08); the from-scratch
++ *     sine stub that stood behind this API until v28 is deleted.
++ *     See MACRO_DSP_NOTES.md for the landing record.
+  *
+  * Engine addressing: the caller uses SUBSET indices 0..7
+  * (macro_engine_index() maps them to the DSP's engine numbers).
+@@ -37,10 +31,9 @@
+  * macro_voice_aux_mix() answers that per engine; v24 sums both
+  * to mono centre (L+R) — true stereo panning is a later version.
+  *
+- * Credit (for the DSP backend, when it lands): "Macro-oscillator
+- * DSP by Emilie Gillet (MIT licence)" — the upstream module name
+- * and its maker's company name appear nowhere user-facing. The MIT
+- * headers stay in the vendored files.
++ * Credit: "Macro-oscillator DSP by Emilie Gillet (MIT licence)"
++ * — the upstream module name and its maker's company name appear
++ * nowhere user-facing. The MIT headers stay in the vendored files.
+  */
+ #ifndef MACRO_VOICE_H_
+ #define MACRO_VOICE_H_
+@@ -52,7 +45,7 @@
+ #endif
+ 
+ /* --- the subset (DESIGN.md §4) --- */
+-#define MACRO_NENGINES 8
++#define MACRO_NENGINES 12   /* v29: 12 selectable engines (the v24 eight first, in order, plus MODAL / SIXOP BANK 1 / ADDITIVE / PHASE DISTORTION — all measured to fit the block budget with the dual-voice crossfade; see RELEASE-v29.md) */
+ /* subset index -> DSP engine number */
+ int macro_engine_index(int sub);
+ /* subset index -> display name (what the MACRO page shows) */
+--- a/build.sh
++++ b/build.sh
+@@ -293,13 +293,14 @@
+ INCS="-I$HERE -I$RT/app -I$RT/app/dsp -I$RT/base/include -I$RT/base/lib -I$RT/base/device -I$GEN -I$HERE/goom-shim"
+ CFLAGS="-O3 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -fno-strict-aliasing $INCS"
+ # v24-p1: the MACRO DSP backend (part_macro.cpp + the vendored DSP).
+-# It compiles only when the vendored tree is present (macro_dsp/ —
+-# blocked until the upstream fetch clears the execution-risk check;
+-# see MACRO_DSP_NOTES.md). Without it the track runs on the
+-# from-scratch stub voice in part_macro.c (no -DMACRO_USE_DSP),
+-# and part_macro.cpp is not compiled at all. Voice::Init registers
+-# all 24 engines, so every plaits/dsp .cc must be compiled, not
+-# just the subset's — the registry would not link otherwise.
++# It compiles only when the vendored tree is present (macro_dsp/).
++# Without it the track runs on the from-scratch stub voice in
++# part_macro.c (no -DMACRO_USE_DSP), and part_macro.cpp is not
++# compiled at all. Voice::Init registers all 24 engines, so every
++# plaits/dsp .cc must be compiled, not just the subset's — the
++# registry would not link otherwise. (v29: the tree is vendored —
++# the DSP has landed; the stub remains only as the no-tree
++# fallback for the unit-test build.)
+ # Call build_macro_dsp BEFORE compiling host.c: it sets
+ # MACRO_DSP_FLAGS, which host.c (via part_macro.c) needs.
+ MACRO_DSP_FLAGS=""
+@@ -320,9 +321,16 @@
+     $cxx $cxxflags -c "$HERE/part_macro.cpp" -o "$OUT/macro${suf}.o"
+     $cxx $cxxflags -c "$HERE/macro_dsp/plaits/dsp/voice.cc" -o "$OUT/macro-voice${suf}.o"
+     $cxx $cxxflags -c "$HERE/macro_dsp/plaits/resources.cc" -o "$OUT/macro-resources${suf}.o"
+-    MACRO_DSP_OBJS="$OUT/macro${suf}.o $OUT/macro-voice${suf}.o $OUT/macro-resources${suf}.o"
++    # v29 landing deviation from MACRO_DSP_NOTES.md: the notes said
++    # no stmlib .cc was needed, but the speech engine references
++    # stmlib::lut_pitch_ratio_low/high, which live in units.cc —
++    # so units.cc is vendored and compiled too.
++    $cxx $cxxflags -c "$HERE/macro_dsp/stmlib/dsp/units.cc" -o "$OUT/macro-units${suf}.o"
++    $cxx $cxxflags -c "$HERE/macro_dsp/stmlib/utils/random.cc" -o "$OUT/macro-random${suf}.o"
++    $cxx $cxxflags -c "$HERE/macro_dsp/stmlib/dsp/atan.cc" -o "$OUT/macro-atan${suf}.o"
++    MACRO_DSP_OBJS="$OUT/macro${suf}.o $OUT/macro-voice${suf}.o $OUT/macro-resources${suf}.o $OUT/macro-units${suf}.o $OUT/macro-random${suf}.o $OUT/macro-atan${suf}.o"
+     local f base
+-    for f in $(find "$HERE/macro_dsp/plaits/dsp" -name "*.cc" ! -name "voice.cc"); do
++    for f in $(find "$HERE/macro_dsp/plaits/dsp" -name "*.cc" ! -name "voice.cc" | LC_ALL=C sort); do   # sorted: find's order is filesystem-dependent and the link order must reproduce byte-identically from a clean copy (v29 proof catch)
+         base=$(basename "$f" .cc)
+         $cxx $cxxflags -c "$f" -o "$OUT/macro-${base}${suf}.o"
+         MACRO_DSP_OBJS="$MACRO_DSP_OBJS $OUT/macro-${base}${suf}.o"
+@@ -367,8 +375,16 @@
+     $CC -O2 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -fno-strict-aliasing $INCS $ASOUND_INC \
+         -c "$RT/app/dsp/psy.c" -o "$OUT/psy-aarch64.o"
+     build_goom "$CC" "-mcpu=cortex-a35" "-aarch64"
++    # v29: with the MACRO DSP objects in the link the binary carries
++    # C++ — link with the C++ driver, and pin libstdc++/libgcc
++    # statically: KNULLI's own libstdc++ is of unknown vintage and
++    # the host must not depend on its GLIBCXX symbols.
++    LINKDRV="$CC"; LINKCXX=""
++    if [ -n "$MACRO_DSP_OBJS" ]; then
++        LINKDRV="aarch64-linux-gnu-g++"; LINKCXX="-static-libstdc++ -static-libgcc"
++    fi
+     # shellcheck disable=SC2086
+-    $CC -o "$BIN" "$OUT/host-aarch64.o" "$OUT/unity-aarch64.o" "$OUT/psy-aarch64.o" $GOOM_OBJS $MACRO_DSP_OBJS \
++    $LINKDRV $LINKCXX -o "$BIN" "$OUT/host-aarch64.o" "$OUT/unity-aarch64.o" "$OUT/psy-aarch64.o" $GOOM_OBJS $MACRO_DSP_OBJS \
+         $ASOUND_LIB -lasound -lm
+     echo "built $BIN"
+     file "$BIN"
+@@ -381,6 +397,9 @@
+     if ! aarch64-linux-gnu-readelf -d "$BIN" | grep -q "libasound.so.2"; then
+         echo "ERROR: binary does not link libasound.so.2" >&2; exit 1
+     fi
++    if aarch64-linux-gnu-readelf -d "$BIN" | grep -q "libstdc++.so"; then
++        echo "ERROR: binary dynamically links libstdc++ — it must be static (v29)" >&2; exit 1
++    fi
+     if aarch64-linux-gnu-readelf --version-info "$BIN" 2>/dev/null | grep -qE "GLIBC_2\.(4[0-9]|[5-9][0-9])"; then
+         echo "ERROR: binary requires GLIBC_2.40+ — it would not run on KNULLI (glibc 2.40)" >&2
+         aarch64-linux-gnu-readelf --version-info "$BIN" | grep -E "GLIBC_2\." | sort -u
+@@ -404,8 +423,13 @@
+     $CC -O2 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -fno-strict-aliasing $INCS \
+         -c "$RT/app/dsp/psy.c" -o "$OUT/psy-x86_64.o"
+     build_goom "$CC" "" "-x86_64"
++    # v29: link with the C++ driver when the MACRO DSP objects are
++    # in the link (same as the arm64 branch, minus the static pin —
++    # the build machine's own libstdc++ is fine here).
++    LINKDRV="$CC"
++    if [ -n "$MACRO_DSP_OBJS" ]; then LINKDRV="g++"; fi
+     # shellcheck disable=SC2086
+-    $CC -o "$BIN" "$OUT/host-x86_64.o" "$OUT/unity-x86_64.o" "$OUT/psy-x86_64.o" $GOOM_OBJS $MACRO_DSP_OBJS -lasound -lm
++    $LINKDRV -o "$BIN" "$OUT/host-x86_64.o" "$OUT/unity-x86_64.o" "$OUT/psy-x86_64.o" $GOOM_OBJS $MACRO_DSP_OBJS -lasound -lm
+     echo "built $BIN"
+     file "$BIN"
+     strip "$BIN" || true
+@@ -416,8 +440,15 @@
+         exit 1
+     fi
+     build_goom "$CC" "" "-test"
++    # v29: the sine stub is deleted — the tests link the real DSP
++    # backend (part_macro.cpp + macro_dsp/), built with the host
++    # g++. The test compile itself stays C; only the link needs
++    # libstdc++ for the C++ objects.
++    build_macro_dsp g++ "" "-test"
++    TESTCXXLIBS=""
++    if [ -n "$MACRO_DSP_OBJS" ]; then TESTCXXLIBS="-lstdc++"; fi
+     # shellcheck disable=SC2086
+-    $CC $CFLAGS -o "$OUT/test_evdev" "$HERE/test_evdev.c" $GOOM_OBJS -lasound -lm
++    $CC $CFLAGS $MACRO_DSP_FLAGS -o "$OUT/test_evdev" "$HERE/test_evdev.c" $GOOM_OBJS $MACRO_DSP_OBJS -lasound -lm $TESTCXXLIBS
+     echo "built $OUT/test_evdev"
+     "$OUT/test_evdev"
+ else

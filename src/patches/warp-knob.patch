@@ -1,0 +1,122 @@
+# warp-knob.patch — v28: the GLOBAL page's K4 becomes the WARP amount knob.
+#
+# K4 was LIGHTER — a read-only display of the shed count (how often
+# the render went lighter since the start). It is now "WARP": a live
+# 0..100 knob, default 50, session-only (like the v25 GLITCH knob),
+# clamped 0..100 and stepped like GLITCH (knob_step, so a slow turn
+# is 1 a detent and a fast spin is more). knob_value shows the number
+# with pos/span 0..100. The knob sets the depth of the new WARP
+# effect (warp-effect.patch): at 0 the effect is a complete no-op.
+# The shed count itself is untouched (psy.c still counts it; only
+# the GLOBAL K4 readout made way).
+#
+# How it is wired:
+#  - app/app.c: knob_name returns "WARP" for GLOBAL K4; knob_value
+#    shows the amount (0..100); knob_turn's read-only early return
+#    drops from k >= 2 to k == 2 (CPU only — K4 is live now), and
+#    the GLOBAL branch gains a k == 3 arm that steps the amount
+#    like the MIX GLITCH knob.
+#  - app/dsp/fx.c: the amount lives in fx.warp_amt (default 50, in
+#    the fx initializer) and the WARP-held chop counts in fx.warp_n.
+#  - app/dsp/psy.h: ps_warp_amt/ps_warp_amt_now/ps_warp_count.
+#  - app/dsp/psy.c: ps_warp_amt/ps_warp_amt_now/ps_warp_count
+#    defined next to ps_glitch.
+#
+# Against the timeout-global-patched v27 vendored sources (the
+# tree's rt/ carries it already). build.sh applies it at build time
+# (guarded by a grep for the marker, so re-running the build never
+# re-applies it) and fails the build if the WARP knob does not take.
+# To restore pristine vendored sources, re-copy rt/ from the repo
+# clone (the upstream repo @ 2405ccf) and re-apply the tempo,
+# genre-lock, tempo-hand, glitch-knob, hook-track, idle-timeout,
+# timeout-global and this patch.
+#
+--- a/app/app.c
++++ b/app/app.c
+@@ -474,7 +474,7 @@
+ static const char *knob_name(int page, int k)
+ {
+     if (page == PG_GLOBAL)
+-        return k == 0 ? "TIMEOUT" : k == 1 ? "THEME" : k == 2 ? (plat_cpu2_on() ? "2 CORES" : "1 CORE") : "LIGHTER";   /* v28: K1 is the idle timeout now (the LIGHTS knob was dead on the R36S — no per-key LEDs — so it made way); (one
++        return k == 0 ? "TIMEOUT" : k == 1 ? "THEME" : k == 2 ? (plat_cpu2_on() ? "2 CORES" : "1 CORE") : "WARP";   /* v28: K1 is the idle timeout now (the LIGHTS knob was dead on the R36S — no per-key LEDs — so it made way); K4 is the WARP amount (was LIGHTER, the shed count, read only); (one
+                                                          * core: the second given up, or never started) */
+     if (page == PG_BUILD)
+         return k == 0 ? "TYPE" : k == 1 ? "ENDING" : k == 2 ? "LENGTH" : "";
+@@ -538,8 +538,10 @@
+             str_put(t + k, 4, ps_shedding() ? "%!" : "%");   /* (!: lighter, the render was near its time) */
+             *pos = (int32_t)(c > 100u ? 100u : c);
+             *span = 100;
+-        } else {                         /* how often it went lighter since the start (read only) */
+-            int_text((int32_t)shed_n, t);
++        } else {                         /* v28: the WARP amount (the GLOBAL K4 knob; was LIGHTER, the shed count, read only) */
++            int_text(ps_warp_amt_now(), t);
++            *pos = ps_warp_amt_now();
++            *span = 100;
+         }
+         return;
+     }
+@@ -678,7 +680,7 @@
+     char t[16];
+     int32_t pos, span;
+     uint32_t since = plat_ms() - ui.turned_at[k];   /* (since its last detent: how fast it turns) */
+-    if (page == PG_GLOBAL && k >= 2)     /* (CPU, LIGHTER: read only, not lit by a turn) */
++    if (page == PG_GLOBAL && k == 2)    /* (CPU: read only, not lit by a turn; v28: K4 is a live knob now — the WARP amount) */
+         return;
+     ui.turned_at[k] = plat_ms();
+     ui.redraw = 1;
+@@ -688,6 +690,11 @@
+         else if (k == 1) {
+             set.theme = (uint8_t)clamp(set.theme + d, 0, NTHEME - 1);
+             theme_apply();
++        } else if (k == 3) {             /* v28: the WARP amount (0..100, stepped like GLITCH) */
++            int32_t v = clamp(ps_warp_amt_now() + knob_step(since, d, 100) * d, 0, 100);
++            if (v == ps_warp_amt_now())
++                return;
++            ps_warp_amt((int)v);
+         } else
+             return;
+     } else if (page == PG_BUILD && k < 2) {   /* the builds' type (K1), their ending (K2): AUTO at the left */
+--- a/app/dsp/fx.c
++++ b/app/dsp/fx.c
+@@ -82,10 +82,12 @@
+     uint8_t auto_buf;                  /* a build's ending's buffer effect, FX_TAPE or FX_REVERSE (0: none): so too */
+     int8_t glitch_amt;                 /* v25: the MIX GLITCH knob, 0..100 (0: none) */
+     uint32_t glitch_n[3];              /* v25: glitch events fired, by type (0 CHOP 1/8, 1 REVERSE, 2 STUTTER) */
++    int8_t warp_amt;                   /* v28: the GLOBAL K4 WARP knob, 0..100 (0: none) — the new WARP effect's depth */
++    uint32_t warp_n[3];                /* v28: WARP-held glitch chops fired, by type (0 CHOP 1/8, 1 REVERSE, 2 STUTTER) */
+     uint8_t auto_dub;                  /* a build's ending thrown into the echo, as DUB held: so too */
+     uint8_t auto_gate, ag_len;         /* a GATE build's slice, ticks (0: none): so too; the latest's */
+     float ag_el, ag_g, ag_s;           /* frames since its slice began (psy.c: 0 as it does), its depth, the cut heard */
+-} fx = {.buf_want = -1, .auto_key = -1, .auto_atm = 1.0f, .cur = {.id = -1}, .old = {.id = -1}};
++} fx = {.buf_want = -1, .auto_key = -1, .auto_atm = 1.0f, .warp_amt = 50, .cur = {.id = -1}, .old = {.id = -1}};   /* v28: the WARP amount defaults to 50 (half depth) */
+ 
+ /* the read: frame position p (a count, fractional), channel ch, between two samples */
+ static int fx_on(int id) { return (int)((uint32_t)(fx.held | fx.auto_held) >> id & 1u); }   /* held, or AUTO PLAY's */
+--- a/app/dsp/psy.c
++++ b/app/dsp/psy.c
+@@ -775,6 +775,9 @@
+ void ps_glitch(int amt) { fx.glitch_amt = (int8_t)(amt < 0 ? 0 : amt > 100 ? 100 : amt); }   /* v25: the MIX GLITCH knob, 0..100 — a single byte, read once a sixteenth, so the direct write is safe (the same pattern as au_turn's) */
+ int ps_glitch_now(void) { return fx.glitch_amt; }
+ int ps_glitch_count(int t) { return (t < 0 || t > 2) ? 0 : (int)fx.glitch_n[t]; }
++void ps_warp_amt(int amt) { fx.warp_amt = (int8_t)(amt < 0 ? 0 : amt > 100 ? 100 : amt); }   /* v28: the GLOBAL K4 WARP knob, 0..100, default 50 — a single byte, read once a sixteenth / once a frame, so the direct write is safe (the same pattern as ps_glitch) */
++int ps_warp_amt_now(void) { return fx.warp_amt; }
++int ps_warp_count(int t) { return (t < 0 || t > 2) ? 0 : (int)fx.warp_n[t]; }
+ /* v26: the MIX HOOK track's state (track 7) — level 0..100 (100 = the
+  * v25 mix), mute, voice 0 LUSH + 6 DX7, and the hook bus's
+  * instantaneous peak 0..1 (the host writes it per block). Session-only,
+--- a/app/dsp/psy.h
++++ b/app/dsp/psy.h
+@@ -213,6 +213,13 @@
+ void ps_glitch(int amt);
+ int ps_glitch_now(void);
+ int ps_glitch_count(int t);            /* glitch events fired, by type (0 CHOP, 1 REVERSE, 2 STUTTER) */
++/* v28: the GLOBAL K4 WARP knob (fx.c) — the new WARP effect's depth,
++ * 0..100, default 50; 0 is a complete no-op. Session-only, never
++ * saved. ps_warp_amt is its setter, ps_warp_amt_now its amount now,
++ * ps_warp_count the WARP-held glitch chops fired, by type. */
++void ps_warp_amt(int amt);
++int ps_warp_amt_now(void);
++int ps_warp_count(int t);              /* WARP-held chops fired, by type (0 CHOP, 1 REVERSE, 2 STUTTER) */
+ /* v26: the MIX HOOK track (track 7) — a host track, not a firmware
+  * part: it has no level parameter, send or meter of its own, so the
+  * host supplies them. Its level is a host gain on the summed hook

@@ -36,12 +36,23 @@ typedef struct {
  * labels); only the two brightest carry the theme's hue (values, highlights). Colour on the
  * screen then means something: a part, a value, an alarm. */
 #define NEUTRALS RGB(34, 34, 40), RGB(74, 74, 82), RGB(150, 150, 158)
+/* v32 (WARP theming v2): ten palettes, one per theme — before v32 the
+ * nine themes shared these five rows (NEON=EMBER, ACID=FOREST,
+ * ICE=VIOLET, INFRA=BLOOD on screen steps). The row order is app.c's
+ * THEME order and THEME[].pal is the identity map. The first three
+ * steps stay near-neutral (tinted per theme within the legibility
+ * bound); only steps 4-5 carry the hue. */
 static const palette_t PALETTES[] = {
-    {"GREEN", {NEUTRALS, RGB(80, 220, 120), RGB(150, 255, 175)}},
-    {"AMBER", {NEUTRALS, RGB(232, 136, 30), RGB(255, 184, 70)}},
-    {"CYAN", {NEUTRALS, RGB(60, 180, 235), RGB(150, 225, 255)}},
-    {"RED", {NEUTRALS, RGB(232, 76, 60), RGB(255, 132, 112)}},
-    {"MONO", {NEUTRALS, RGB(196, 196, 202), RGB(236, 236, 240)}},
+    {"NEON", {NEUTRALS, RGB(232, 136, 30), RGB(255, 184, 70)}},
+    {"ACID", {NEUTRALS, RGB(140, 230, 60), RGB(200, 255, 110)}},
+    {"INFRA", {RGB(40, 32, 32), RGB(82, 66, 62), RGB(158, 140, 132), RGB(232, 76, 60), RGB(255, 132, 112)}},
+    {"ICE", {RGB(30, 36, 44), RGB(66, 78, 92), RGB(140, 158, 175), RGB(60, 180, 235), RGB(150, 225, 255)}},
+    {"MONO", {RGB(34, 34, 34), RGB(74, 74, 74), RGB(150, 150, 150), RGB(196, 196, 202), RGB(236, 236, 240)}},
+    {"EMBER", {RGB(42, 34, 28), RGB(84, 68, 56), RGB(160, 140, 120), RGB(238, 92, 26), RGB(255, 150, 60)}},
+    {"VIOLET", {RGB(36, 32, 48), RGB(76, 68, 100), RGB(152, 142, 180), RGB(150, 90, 255), RGB(200, 160, 255)}},
+    {"FOREST", {RGB(28, 38, 30), RGB(60, 80, 64), RGB(128, 152, 130), RGB(46, 160, 90), RGB(120, 235, 160)}},
+    {"BLOOD", {RGB(36, 26, 26), RGB(72, 52, 50), RGB(140, 118, 112), RGB(200, 30, 26), RGB(255, 80, 64)}},
+    {"SOLAR", {RGB(40, 36, 26), RGB(82, 74, 54), RGB(158, 148, 118), RGB(240, 180, 40), RGB(255, 220, 120)}},
 };
 #define NPALETTES (sizeof(PALETTES) / sizeof(PALETTES[0]))
 static uint16_t pal[5];

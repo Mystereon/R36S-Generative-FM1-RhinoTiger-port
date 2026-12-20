@@ -2,7 +2,11 @@
 """Convert the WARP splash PNG to a C header of RGB565 pixels.
 
 v15: Indy's WARP logo (warp-logo-indy-640x480.png, 640x480, pure
-black background) is the port's startup splash. The device cannot
+black background) is the port's startup splash. v28: the logo carries
+two orange taglines — "Open Source evolving sauce" in bold orange
+under WARP, and "made for free to free you" in orange along the
+bottom (the wording settled on 2026-12-07; the v27 hold on building it
+in was lifted for v28). The device cannot
 decode a PNG, so the conversion happens here, at build time, into
 src/generated/warp_splash.h — a flat uint16_t array, 640x480, one
 entry per screen pixel, true RGB565 (the framebuffer's own format:

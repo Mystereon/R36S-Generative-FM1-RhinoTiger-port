@@ -1,0 +1,55 @@
+# dice-reroll.patch — v28: the DICE full re-roll's seed entry point.
+#
+# A on DICE now re-rolls EVERYTHING (world, genre, macros, line
+# style, part types, seed) instead of the MACRO engine/config only.
+# The world/genre/macros/style/types arrive through the host's
+# genre_apply() (a random genre pick — the lock is bypassed for the
+# roll itself and then follows the new genre for later chapters).
+# This patch adds the one firmware entry point the host needs for
+# the last piece, the seed: au_dice_reseed(s) sets au.nset (so the
+# next plan — the next hour, or the next set — draws from the new
+# seed) and re-seeds the hand's RNG + draws a fresh motif, like
+# hd_begin minus hd_clear (the roll must not cut a held effect or
+# a part-out the hand is holding). The tempo is never touched (the
+# v25 global BPM rule) and the running set is NOT re-planned
+# mid-chapter.
+#
+# Against the worlds-rename-patched v27 vendored sources (the
+# tree's rt/ carries it already). build.sh applies it at build time
+# (guarded by a grep for the marker, so re-running the build never
+# re-applies it) and fails the build if the reseed does not take.
+# To restore pristine vendored sources, re-copy rt/ from the repo
+# clone (the upstream repo @ 2405ccf) and re-apply the tempo,
+# genre-lock, tempo-hand, glitch-knob, hook-track, idle-timeout,
+# timeout-global, warp-knob, warp-effect, worlds-rename and this
+# patch.
+#
+--- a/app/auto.h
++++ b/app/auto.h
+@@ -446,6 +446,26 @@
+         if (genre_lock_on) au.ch[au.cur].mac[k] = (uint8_t)mac[k];
+     }
+ }
++/* v28: the DICE full re-roll — a fresh seed for the set and the
++ * hand, so the roll's later chapters and motif differ from the
++ * last. The host calls it with a fresh seed (drawn from the dice
++ * face's RNG stream, so an identical-face run reproduces the roll).
++ * Only the seed moves: the tempo is never touched (the v25 global
++ * BPM rule), and the running set is NOT re-planned mid-chapter
++ * (the roll's world/genre/macros arrive through genre_apply, and
++ * the next plan — the next hour, or the next set — uses the new
++ * seed). The hand is re-seeded like hd_begin, minus hd_clear (the
++ * roll must not cut a held effect or a part-out the hand is
++ * holding): a fresh motif is drawn for the new seed. */
++void au_dice_reseed(uint32_t s)
++{
++    uint32_t k;
++    au.nset = (uint8_t)(s % 100u);
++    hd.rng = (0x9E3779B9u * (au.nset + 1u)) ^ (0xB5297A4Du * (au.len + 1u)) ^ 0x68E31DA4u;
++    for (k = 0; k < 8u; k++)
++        hd_rnd(2u);
++    hd_chapter();
++}
+ static void au_stop(int keep)            /* off: keep, the music goes on, the knobs where they stand; else the hand's */
+ {
+     int k;

@@ -28,6 +28,24 @@
  * Its dice are its own (never the engine's): the same seed draws the same set; what the generator plays within it is
  * its own each time. */
 #define AU_HOLD 32                       /* bars a thing touched stays the hand's */
+/* v24: GENRE-LOCK — the host's genre system (part_genre.c) constrains
+ * AUTO PLAY chapters to the selected genre. The lock state lives in
+ * the host; au_plan reads it, and au_genre_apply() (below, after
+ * au_start) moves a running set onto a genre picked mid-set. When
+ * the lock is off (or no genre is selected) genre_lock_on is 0 and
+ * the plan is untouched. */
+extern int genre_lock_on;
+extern int genre_lock_world;
+extern int genre_lock_root;
+extern int genre_lock_mac0, genre_lock_mac1, genre_lock_mac2, genre_lock_mac3;
+/* v28: the idle timeout knob (part_idle.c) — the GLOBAL page's K1
+ * drives it now (v27: it lived on CALIB, D-pad U/D). The host owns
+ * the step index and its persistence; the firmware only reads the
+ * name/index and steps it, so these are the host's non-static
+ * helpers (the genre_lock_on precedent above). */
+extern const char *idle_timeout_name_now(void);
+extern int idle_timeout_idx_now(void);
+extern void idle_timeout_step(int d);
 #define AU_NCH 20
 #define AU_FADE_BARS 12
 #define AU_NSEG 6
@@ -169,6 +187,9 @@ static void au_plan(int go_on, int world, int root, float bpm)
                           ((int)k == prev ? 200.0f : (int)k == prev2 ? 8.0f : 0.0f);
                 if (d > 14.0f || d < -14.0f)
                     q += 40.0f;
+                if (genre_lock_on && (int)k != genre_lock_world && (int)k != (genre_lock_world + 7) % 8 &&
+                    (int)k != (genre_lock_world + 1) % 8)
+                    q += 200.0f;   /* v24: GENRE-LOCK — chapters stay in the genre's world ±1 */
                 if (q < best) {
                     best = q;
                     c->world = (uint8_t)k;
@@ -176,6 +197,12 @@ static void au_plan(int go_on, int world, int root, float bpm)
             }
             c->root = (uint8_t)(i || go_on ? au_key(i ? au.ch[i - 1u].root : root, !i || c->high >= au.ch[i - 1u].high)
                                            : ps_world_root(c->world));
+            if (genre_lock_on) {   /* v24: GENRE-LOCK — the chapter's key stays near the genre's root */
+                int gr = genre_lock_root < 27 ? 27 : genre_lock_root > 33 ? 33 : genre_lock_root;
+                int lo = gr - 2 < 27 ? 27 : gr - 2, hi = gr + 2 > 33 ? 33 : gr + 2;
+                if ((int)c->root < lo) c->root = (uint8_t)lo;
+                if ((int)c->root > hi) c->root = (uint8_t)hi;
+            }
         }
         bpm = want;
         prev2 = prev;
@@ -186,6 +213,15 @@ static void au_plan(int go_on, int world, int root, float bpm)
         c->mac[2] = (uint8_t)fm_clampf((x < 0.5f ? d0 + (d1 - d0) * 2.0f * x : d1 + (d2 - d1) * (2.0f * x - 1.0f)) +
                                        au_rndf(-7.0f, 7.0f), 20.0f, 88.0f);
         c->mac[3] = (uint8_t)fm_clampf(drift + au_rndf(-6.0f, 6.0f), 25.0f, 80.0f);
+        if (genre_lock_on) {   /* v24: GENRE-LOCK — the chapter's macros stay near the genre's */
+            int gm[4] = { genre_lock_mac0, genre_lock_mac1, genre_lock_mac2, genre_lock_mac3 };
+            int k2;
+            for (k2 = 0; k2 < 4; k2++) {
+                int lo = gm[k2] - 15 < 0 ? 0 : gm[k2] - 15, hi = gm[k2] + 15 > 100 ? 100 : gm[k2] + 15;
+                if ((int)c->mac[k2] < lo) c->mac[k2] = (uint8_t)lo;
+                if ((int)c->mac[k2] > hi) c->mac[k2] = (uint8_t)hi;
+            }
+        }
     }
     /* the peak, and how each chapter comes in (drawn after the rest: the worlds, the keys and the tempos as they were):
      * into the peak with a break (B more often than A); out of it in the groove (C); rising, a break as often as not;
@@ -392,6 +428,44 @@ static void au_start(void)
     au_segment();
     hd_begin();
 }
+/* v24: GENRE-LOCK — a genre picked while a set runs moves the set
+ * onto it: the macro glide values (so the genre's macros sound now,
+ * not at the next chapter). With the lock on, the current chapter's
+ * macros move too, so the genre holds until the next plan; with it
+ * off, the chapter's own macros glide back in over the next bars
+ * (the genre was the starting point). The world and the root move
+ * through the host's ps_world / ps_auto_root, as a hand change
+ * would. v25: the tempo is never moved here — the set's tempo base
+ * (au.base) is the global BPM, and only the TEMPO knob moves it. */
+void au_genre_apply(const int mac[4])
+{
+    int k;
+    if (!au.on) return;
+    for (k = 0; k < 4; k++) {
+        au.val[k] = (float)mac[k];
+        if (genre_lock_on) au.ch[au.cur].mac[k] = (uint8_t)mac[k];
+    }
+}
+/* v28: the DICE full re-roll — a fresh seed for the set and the
+ * hand, so the roll's later chapters and motif differ from the
+ * last. The host calls it with a fresh seed (drawn from the dice
+ * face's RNG stream, so an identical-face run reproduces the roll).
+ * Only the seed moves: the tempo is never touched (the v25 global
+ * BPM rule), and the running set is NOT re-planned mid-chapter
+ * (the roll's world/genre/macros arrive through genre_apply, and
+ * the next plan — the next hour, or the next set — uses the new
+ * seed). The hand is re-seeded like hd_begin, minus hd_clear (the
+ * roll must not cut a held effect or a part-out the hand is
+ * holding): a fresh motif is drawn for the new seed. */
+void au_dice_reseed(uint32_t s)
+{
+    uint32_t k;
+    au.nset = (uint8_t)(s % 100u);
+    hd.rng = (0x9E3779B9u * (au.nset + 1u)) ^ (0xB5297A4Du * (au.len + 1u)) ^ 0x68E31DA4u;
+    for (k = 0; k < 8u; k++)
+        hd_rnd(2u);
+    hd_chapter();
+}
 static void au_stop(int keep)            /* off: keep, the music goes on, the knobs where they stand; else the hand's */
 {
     int k;
@@ -424,6 +498,15 @@ static int au_turn(int p, int step)
         au.bpm = fm_clampf((float)ps_bpm() + (float)step, 50.0f, 250.0f);   /* v19: global tempo — the hand's
                                           * nudge moves the set (and au.base, so later chapters inherit it) */
         au.base = au.bpm;
+        /* v25: the current chapter's tempo moves too. au_tick glides
+         * au.bpm toward the chapter's planned tempo (c->bpm) once the
+         * 32-bar hold expires, and the plan fixed c->bpm from the old
+         * au.base — without this the hand's tempo would drift back
+         * toward the old chapter tempo, the engine adjusting the BPM
+         * the hand just set. Moving au.from with it leaves the glide
+         * with nothing to undo, so the hand's tempo sticks. */
+        au.ch[au.cur].bpm = au.bpm;
+        au.from = au.bpm;
         au_push();
         return 1;
     }

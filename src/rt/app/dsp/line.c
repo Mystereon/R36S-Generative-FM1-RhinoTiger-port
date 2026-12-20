@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only
  * Copyright (C) 2026 hacha */
-/* RhinoTiger's line (psy.c includes this; its world, rnd(), note_hz(), m and s): a repeating phrase of two bars of
+/* The firmware's line (psy.c includes this; its world, rnd(), note_hz(), m and s): a repeating phrase of two bars of
  * sixteenths over the bass, a two-operator FM voice, mono; and a second voice, B, that shares the phrase with it
  * (LINE 2: below, before ln_step).
  *
@@ -138,11 +138,24 @@ static struct {
 #define LNB (ln.v[1])
 
 static const int8_t PHRYGIAN[7] = {0, 1, 3, 5, 7, 8, 10};
+/* v39 (audit item 7): the grammar's scale selector. Mode 0 is
+ * the legacy Phrygian — the only scale the line has ever known —
+ * and stays the default everywhere; a genre whose grammar names
+ * a mode walks that scale instead. The walk's shape (degrees,
+ * slides, rests) is unchanged; only the semitone map moves. */
+static const int8_t LN_SCALES[6][7] = {
+    {0, 1, 3, 5, 7, 8, 10},    /* 0 Phrygian (legacy) */
+    {0, 2, 3, 5, 7, 8, 10},    /* 1 Aeolian */
+    {0, 2, 3, 5, 7, 9, 10},    /* 2 Dorian */
+    {0, 2, 4, 5, 7, 9, 11},    /* 3 Ionian */
+    {0, 2, 4, 5, 7, 9, 10},    /* 4 Mixolydian */
+    {0, 2, 3, 5, 7, 8, 11},    /* 5 harmonic minor */
+};
 
-static int ln_scale_note(int deg)      /* a degree (any whole number) of the Phrygian scale, in semitones */
+static int ln_scale_note(int deg)      /* a degree (any whole number) of the scale, in semitones */
 {
     int o = deg >= 0 ? deg / 7 : -((6 - deg) / 7);
-    return o * 12 + PHRYGIAN[deg - o * 7];
+    return o * 12 + LN_SCALES[grm_mode_v <= 5 ? grm_mode_v : 0][deg - o * 7];
 }
 
 static int ln_range(const world_t *w)  /* how far the notes go up (Range: none .. twice the world's) */
@@ -539,7 +552,7 @@ static void ln_strike(const world_t *w, ln_voice_t *v, int type, float f, int ac
     }
     v->t = 0.0f;
     v->gate = step_s * (slides ? 1.05f : w->line_gate * fe->gate_k);
-    v->idx = w->line_index * (acc ? 1.5f : 1.0f) * (1.0f + 0.4f * fe->dark) * bite;
+    v->idx = w->line_index * (acc ? 1.25f : 1.0f) * (1.0f + 0.4f * fe->dark) * bite;   /* v29: the accent's index lift 1.5 -> 1.25 (the stab softening: an accent still bites, it no longer spits) */
     v->idx_floor = w->line_index * 0.15f * bite;
     v->idx_k = fm_expf(-1000.0f / (ms * PS_SR));
     v->ratio = w->line_ratio;
@@ -606,7 +619,7 @@ static float ln_breath(uint32_t rb, uint32_t pos16)   /* a riff's breath: the mo
 }
 static void ln_a_strike(const world_t *w, uint32_t i, int mode, uint32_t rb, uint32_t pos16, int again)
 {                                      /* A's note at step i (again: a riff's 32nd double, no glide) */
-    float f = note_hz(m.root + s.lift + w->line_oct + ln_note(w, i)) / PS_SR;
+    float f = note_hz(m.root + s.lift + grm_chord_v + w->line_oct + ln_note(w, i)) / PS_SR;   /* v39: + the chord loop's root */
     uint32_t prev = (i + LN_STEPS - 1u) % LN_STEPS;
     ln_feel_t fe;
     ln_feel(&fe);
@@ -618,6 +631,7 @@ static void ln_a_strike(const world_t *w, uint32_t i, int mode, uint32_t rb, uin
             fe.hold = (float)(len - 1u);
         rf_lay(prev, &prev, &len);
     }
+    trk_note_in(PART_LINE, m.root + s.lift + grm_chord_v + w->line_oct + ln_note(w, i), ln_acc(i) ? 1.0f : 0.75f);   /* v30; v39: + the chord root */
     ln_strike(w, &LNA, s.type[PART_LINE], f, ln_acc(i), !again && ln_slide(w, prev),
               !again && ln_slide(w, i), mode == LB_OFF ? ((i % 2u) ? 0.15f : -0.15f) : LN_PAN_A, &fe);
     ps_ui.hits[HIT_LINE]++;
@@ -667,8 +681,20 @@ static void ln_step(const world_t *w, uint32_t t, uint32_t bar, uint32_t rb, uin
     if (!ln.playing || build_breath(s.tick / TPB % 4u))
         return;
     mode = lb_mode();
-    if (ln_a_on(w, i))
-        ln_a_strike(w, i, mode, rb, pos16, 0);
+    if (ln_a_on(w, i)) {
+        /* v39: the grammar's claims on the line. A polyrhythm
+         * grammar lets only the 12-cycle's steps strike — a
+         * second rhythm running against the bar (goa/psy's
+         * layered leads); a bass-lead grammar rests half the
+         * line's strikes so the bass carries the tune. */
+        int pass = 1;
+        if (grm_line_poly_v == 12u && !((0x5ADu >> (pos16 % 12u)) & 1u))
+            pass = 0;
+        if (pass && grm_bass_lead_v && (rnd() % 2u))
+            pass = 0;
+        if (pass)
+            ln_a_strike(w, i, mode, rb, pos16, 0);
+    }
     if (mode != LB_OFF && !(shed && !lb_two()) && lb_on(w, i)) {   /* B (lighter, on one core: none) */
         uint32_t j = lb_from(mode, i);
         int follows = mode != LB_FILL && ln_on(w, j);
@@ -697,12 +723,13 @@ static float ln_voice(ln_voice_t *v, const ln_par_t *p, float dt, float *l, floa
         if (env < 0.0f)
             env = 0.0f;
     }
-    v->amp += (env - v->amp) * 0.03f;  /* ~0.75 ms: the attack, and a retrigger's dip, as slopes */
+    v->amp += (env - v->amp) * 0.009f;  /* v29: ~2.5 ms (was 0.03, ~0.75 ms): the attack, and a retrigger's dip, as slopes — softer, the stab's harsh edge was the near-instant onset */
     env = v->amp;
     v->inc += (v->inc_to - v->inc) * 0.004f;   /* a slide: ~5 ms */
     v->idx = v->idx_floor + (v->idx - v->idx_floor) * v->idx_k;
-    v->idx_s += (v->idx - v->idx_s) * (v->drive > 0.0f ? 0.012f : 0.05f);   /* ~0.45 ms (GROWL, deeper: ~2 ms; a deep
-                                                                             * index moving fast sweeps the phase: a click) */
+    v->idx_s += (v->idx - v->idx_s) * (v->drive > 0.0f ? 0.008f : 0.02f);   /* v29: ~1.1 ms (GROWL, deeper: ~2.8 ms; was
+                                                                             * 0.05/0.012, ~0.45 ms/~2 ms — eased with the attack:
+                                                                             * a deep index moving fast sweeps the phase: a click) */
     idx = v->idx_s;
     if (v->wah > 0.0f) {               /* the wah: the modulation swinging with the note */
         if ((v->wah_ph += 7.0f * dt) >= 1.0f)
@@ -779,7 +806,7 @@ static void lb_strike(const world_t *w, int note, int acc, int glide_ok, int sli
 {
     ln_feel_t fe;
     int ty = ln.b_type ? ln.b_type - 1 : s.type[PART_LINE], d = par[P_LB_DECAY];
-    float f = note_hz(m.root + s.lift + w->line_oct + note) / PS_SR;
+    float f = note_hz(m.root + s.lift + grm_chord_v + w->line_oct + note) / PS_SR;   /* v39: + the chord loop's root */
     ln_feel(&fe);
     fe.bite *= cf.lb_tone;
     if (d != 50) {
@@ -789,6 +816,7 @@ static void lb_strike(const world_t *w, int note, int acc, int glide_ok, int sli
     }
     fe.bright = bright;
     LNB.b = 1;
+    trk_note_in(PART_LINE, m.root + s.lift + grm_chord_v + w->line_oct + note, acc ? 1.0f : 0.75f);   /* v30; v39: + the chord root */
     ln_strike(w, &LNB, ty, f, acc, glide_ok, slides, LN_PAN_B, &fe);
     LNB.dry = shed;                    /* (lighter, two cores: B on, its layer not) */
 }

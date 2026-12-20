@@ -1,0 +1,43 @@
+# tempo-hand.patch — v25: the hand's TEMPO turn sticks.
+#
+# The rule is that only the hand adjusts the global BPM. The TEMPO
+# knob does move the set while AUTO PLAY runs (au_turn: au.bpm and
+# au.base move, and later chapters inherit the new base), but the
+# current chapter's planned tempo (c->bpm) was fixed at plan time
+# from the old au.base — and once the 32-bar AU_HOLD expires,
+# au_tick glides au.bpm back toward c->bpm at 0.1/bar. So within the
+# current chapter the hand's tempo would drift back toward the old
+# chapter tempo: the engine adjusting the BPM the hand just set.
+#
+# This patch moves the current chapter's tempo with the hand (and
+# au.from, the glide's start point), so the glide has nothing to
+# undo and the hand's tempo sticks for the rest of the chapter as
+# well as into the next ones.
+#
+# Against the tempo-patched + genre-lock-patched vendored sources
+# (the tree's rt/ carries both already). The vendored sources stay
+# pristine apart from patches; build.sh applies it at build time
+# (guarded by a grep for the marker, so re-running the build never
+# re-applies it) and fails the build if the hand's tempo does not
+# take. To restore pristine vendored sources, re-copy rt/ from the
+# repo clone (the upstream repo @ 2405ccf) and re-apply the tempo,
+# genre-lock and this patch.
+#
+--- a/app/auto.h
++++ b/app/auto.h
+@@ -470,6 +470,15 @@
+         au.bpm = fm_clampf((float)ps_bpm() + (float)step, 50.0f, 250.0f);   /* v19: global tempo — the hand's
+                                           * nudge moves the set (and au.base, so later chapters inherit it) */
+         au.base = au.bpm;
++        /* v25: the current chapter's tempo moves too. au_tick glides
++         * au.bpm toward the chapter's planned tempo (c->bpm) once the
++         * 32-bar hold expires, and the plan fixed c->bpm from the old
++         * au.base — without this the hand's tempo would drift back
++         * toward the old chapter tempo, the engine adjusting the BPM
++         * the hand just set. Moving au.from with it leaves the glide
++         * with nothing to undo, so the hand's tempo sticks. */
++        au.ch[au.cur].bpm = au.bpm;
++        au.from = au.bpm;
+         au_push();
+         return 1;
+     }

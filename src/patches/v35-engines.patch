@@ -1,0 +1,20 @@
+--- a/app/dsp/psy.c
++++ b/app/dsp/psy.c
+@@ -799,7 +799,7 @@
+  * bank). The performer's index is the bank's DSP number + 1;
+  * part_track.c loads by raw DSP number and holds the per-engine
+  * aux-mix table. */
+-#define TRK_NENGINES 25
++#define TRK_NENGINES 36   /* v35: + the eleven native engines (DSP 24..34) */
+ static const char *const TRK_ENGINES[TRK_NENGINES] = {
+     "CORE",
+     "VA-VCF", "PHASE DIST", "SIXOP BANK 0", "SIXOP BANK 1", "SIXOP BANK 2",
+@@ -807,6 +807,8 @@
+     "FM", "GRAIN", "ADDITIVE", "WAVETABLE", "CHORD",
+     "SPEECH", "SWARM", "NOISE", "PARTICLE", "STRING",
+     "MODAL", "BASS DRUM", "SNARE", "HI-HAT",
++    "DX9 DRUMS", "DX7 DRUMS", "ACOUSTIC", "BREAKBEAT", "909 KIT", "808 KIT",
++    "ACID BASS", "ORGAN", "ANIMAL", "SAMPLER", "FORMANT",
+ };
+ int ps_track_nengines(int part) { (void)part; return TRK_NENGINES; }
+ void ps_track_engine(int part, int idx)

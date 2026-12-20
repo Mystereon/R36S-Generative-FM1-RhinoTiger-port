@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only
  * Copyright (C) 2026 hacha */
-/* The boot logo's characters: 犀 over 虎 (RhinoTiger), LOGO_PX square each, from Noto Sans JP at its heaviest
+/* The boot logo's characters: 犀 over 虎, LOGO_PX square each, from Noto Sans JP at its heaviest
  * (SIL Open Font License 1.1, Google). Made by tools/kanji.py; not to be edited by hand. Pixel by pixel, row by row,
  * the one then the other: the character's coverage (high four bits, 0..15) and its dark ring's (low four), run-
  * length coded in pairs: the value, then its run (1..255). */

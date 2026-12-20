@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only
  * Copyright (C) 2026 hacha */
-/* RhinoTiger's performance effects (psy.c includes this; psy.h ps_fx, ps_part): the sixteen of the white keys' grid,
+/* The firmware's performance effects (psy.c includes this; psy.h ps_fx, ps_part): the sixteen of the white keys' grid,
  * each while its key is held, over the whole mix, and the black keys' parts (muted, or out while held) and fill.
  *
  *   REPEAT   1/4, a quarter triplet, 1/8, an eighth triplet: that much of the music, again and again (the quarters
@@ -9,9 +9,10 @@
  *   SPACE    WASH (the music, but the kick and the bass, into a great hall: no repeats, a cloud round it, its own
  *            sound half sunk into it; let go, the music back, the hall dying away over a few seconds), DUB (into the
  *            echo, its return up, its own sound a third sunk, the echo darker, longer, its time stretching slowly, wavering
- *            like a tape's: its pitch sinking; let go, it springs back), FREEZE (the music above the kick and the bass
- *            taken into the echo for one echo's time, then looped there, no more in, its own sound sinking beneath),
- *            REVERSE (the last beat, backwards). FREEZE brings the echo's return up to most of its height (ECHO's
+ *            like a tape's: its pitch sinking; let go, it springs back), WARP (the music above the kick and the bass
+ *            taken into the echo for one echo's time, then looped there, no more in, its own sound sinking beneath,
+ *            and a phaser + flanger over it, its depth the GLOBAL K4 WARP amount; now and then a light chop),
+ *            REVERSE (the last beat, backwards). WARP brings the echo's return up to most of its height (ECHO's
  *            LEVEL lower), falling back over ~2 s after
  *   MOTION   TAPE (the music slows to a stop over two beats), RISER (a band of noise rising over two bars), STAIRS (a
  *            sixteenth again and again, a minor third higher each time, up to two octaves), GATE (what is above the
@@ -24,10 +25,10 @@
  * buffer keeps it (no more is written, and its count stands: what is behind it stays the music as it went). */
 
 enum { FX_R4, FX_R4T, FX_R8, FX_R8T, FX_LOW, FX_HIGH, FX_FLANGE, FX_BAND,
-       FX_WASH, FX_DUB, FX_FREEZE, FX_REVERSE, FX_TAPE, FX_RISER, FX_STAIRS, FX_GATE, FX_N,
+       FX_WASH, FX_DUB, FX_WARP, FX_REVERSE, FX_TAPE, FX_RISER, FX_STAIRS, FX_GATE, FX_N,
        FX_AUTO = FX_N };               /* (the buffer's own: a STUTTER build's repeat, auto_slice; under a key's) */
 static const char *const FX_NAME[FX_N] = {"1/4", "1/4T", "1/8", "1/8T", "LOW", "HIGH", "FLANGE", "BAND",
-                                          "WASH", "DUB", "FREEZE", "REVERSE", "TAPE", "RISER", "STAIRS", "GATE"};
+                                          "WASH", "DUB", "WARP", "REVERSE", "TAPE", "RISER", "STAIRS", "GATE"};
 
 #define CAP_N 45056u                   /* frames: 1.02 s (two beats at 125 bpm are 42336) */
 #define CAP_SEAM 64u                   /* frames: the buffer's seam softened, each side (writing again after a hold) */
@@ -65,8 +66,8 @@ static struct {
     float fl_ph;
     float riser_g, riser_t, rz[2];
     float gate_g, gate_s, six_el;      /* GATE: its depth (glides), the cut heard, frames since the sixteenth */
-    float wash_g, frz_g, dub_g;        /* WASH, FREEZE, DUB: how far the music above the kick and the bass has sunk (glide) */
-    float ret_lift;                    /* FREEZE, DUB: the echo's return at least this (falls back over ~2 s) */
+    float wash_g, warp_g, dub_g;       /* WASH, WARP, DUB: how far the music above the kick and the bass has sunk (glide) */
+    float ret_lift;                    /* WARP, DUB: the echo's return at least this (falls back over ~2 s) */
     uint32_t wash_n;                   /* WASH's hall: frames it still sounds (0: quiet, cleared, not worked) */
     float lo_f, hi_f, bp_f, rz_f;      /* worked out as a block begins (fx_block) */
     uint8_t muted;                     /* the parts muted (PART_* bits) */
@@ -80,10 +81,21 @@ static struct {
     float auto_atm;                    /* the atmos's level, x: its ride (1: none) */
     uint8_t auto_slice;                /* a STUTTER build's repeat, ticks (0: none): psy.c sets it a tick */
     uint8_t auto_buf;                  /* a build's ending's buffer effect, FX_TAPE or FX_REVERSE (0: none): so too */
+    int8_t glitch_amt;                 /* v25: the MIX GLITCH knob, 0..100 (0: none) */
+    uint32_t glitch_n[3];              /* v25: glitch events fired, by type (0 CHOP 1/8, 1 REVERSE, 2 STUTTER) */
+    int8_t warp_amt;                   /* v28: the GLOBAL K4 WARP knob, 0..100 (0: none) — the new WARP effect's depth */
+    int8_t reverb_amt;                 /* v29: the BUILD K4 REVERB knob, 0..100 (0: the plate is not run) — the reverb send's amount */
+    uint32_t warp_n[3];                /* v28: WARP-held glitch chops fired, by type (0 CHOP 1/8, 1 REVERSE, 2 STUTTER) */
+    float warp_ap_x[2][4];             /* v28: WARP's phaser — 4 one-pole all-passes a channel, their last inputs */
+    float warp_ap_y[2][4];             /* v28: ... their last outputs */
+    float warp_fb[2];                  /* v28: WARP's phaser feedback (the last output, a channel) */
+    float warp_fl[2][512];             /* v28: WARP's flanger — a short ring on the upper bus only */
+    uint32_t warp_fl_w;                /* v28: its write position */
+    float warp_ph;                     /* v28: WARP's LFO, turns (the phaser 0.15 Hz, the flanger twice it) */
     uint8_t auto_dub;                  /* a build's ending thrown into the echo, as DUB held: so too */
     uint8_t auto_gate, ag_len;         /* a GATE build's slice, ticks (0: none): so too; the latest's */
     float ag_el, ag_g, ag_s;           /* frames since its slice began (psy.c: 0 as it does), its depth, the cut heard */
-} fx = {.buf_want = -1, .auto_key = -1, .auto_atm = 1.0f, .cur = {.id = -1}, .old = {.id = -1}};
+} fx = {.buf_want = -1, .auto_key = -1, .auto_atm = 1.0f, .warp_amt = 50, .reverb_amt = 35, .cur = {.id = -1}, .old = {.id = -1}};   /* v28: the WARP amount defaults to 50 (half depth); v29: the REVERB amount defaults to 35 (a tasteful space, on out of the box) */
 
 /* the read: frame position p (a count, fractional), channel ch, between two samples */
 static int fx_on(int id) { return (int)((uint32_t)(fx.held | fx.auto_held) >> id & 1u); }   /* held, or AUTO PLAY's */
@@ -162,6 +174,41 @@ static void fx_sixteenth(int beat)     /* a sixteenth begins (beat: a beat too):
     } else if (fx.auto_slice) {        /* a STUTTER build's: anew as its slice shortens (a quarter's from a beat) */
         if ((fx.cur.id != FX_AUTO || !fx.buf_on || fx.cur.slice != (float)fx.auto_slice) && (beat || fx.auto_slice < 24u))
             fx_start(FX_AUTO, (float)fx.auto_slice);
+    } else if (fx.glitch_amt > 0 && (fx.cur.id < 0 || !fx.buf_on) &&
+               (int)(rnd() % 100u) < (int)fx.glitch_amt) {
+        /* v25: the MIX GLITCH knob — a random chop (1/8), reverse or
+         * stutter, one sixteenth at a time. The roll is in the
+         * condition, so when it misses the chain falls through to
+         * AUTO PLAY's effect (the knob never silences it); when it
+         * hits, the glitch takes this sixteenth. Punch-ins, build
+         * endings and STUTTER builds all come first, and the guard
+         * (nothing playing) means a glitch never cuts one short. */
+        int t = (int)(rnd() % 3u);
+        if (t == 0)
+            fx_start(FX_R8, 0.0f);                       /* CHOP: a 1/8 slice, again and again */
+        else if (t == 1)
+            fx_start(FX_REVERSE, 0.0f);                  /* REVERSE: the last beat, backwards */
+        else
+            fx_start(FX_AUTO, (float)glitch_slice_for(fx.glitch_amt));   /* STUTTER: a short slice */
+        fx.glitch_n[t]++;
+    } else if (fx_on(FX_WARP) && fx.warp_amt > 0 && (fx.cur.id < 0 || !fx.buf_on) &&
+               (int)(rnd() % 1000u) < (int)fx.warp_amt * 12 / 10) {
+        /* v28: WARP held — a sparse chop, reverse or stutter, one
+         * sixteenth at a time (at amount 100, ~12% a sixteenth,
+         * about one a second; at the default 50, half that). The roll
+         * is in the condition, so when it misses the chain falls
+         * through to AUTO PLAY's effect (WARP never silences it);
+         * when it hits, the chop takes this sixteenth. The guard
+         * (nothing playing) means a chop never cuts a punch-in, a
+         * build ending or a STUTTER build short. */
+        int t = (int)(rnd() % 3u);
+        if (t == 0)
+            fx_start(FX_R8, 0.0f);                       /* CHOP: a 1/8 slice, again and again */
+        else if (t == 1)
+            fx_start(FX_REVERSE, 0.0f);                  /* REVERSE: the last beat, backwards */
+        else
+            fx_start(FX_AUTO, (float)glitch_slice_for(fx.warp_amt));   /* STUTTER: a short slice */
+        fx.warp_n[t]++;
     } else if (fx.auto_key >= 0) {     /* AUTO PLAY's */
         if (fx.cur.id != fx.auto_key || !fx.buf_on)
             fx_start(fx.auto_key, 0.0f);
@@ -342,21 +389,70 @@ static float fx_render(float tick_len, float *l, float *r, float upper_l, float 
         dl *= 1.0f - fx.ag_g * fx.ag_s;
         dr *= 1.0f - fx.ag_g * fx.ag_s;
     }
-    /* WASH and FREEZE (its taking in is psy.c's): what is above the kick and the bass sinking beneath the hall, the
+    /* WASH and WARP (its taking in is psy.c's): what is above the kick and the bass sinking beneath the hall, the
      * echo (~10 ms down, ~40 ms back; a buffer's replay, all of it, stays) */
     {
-        int wa = fx_on(FX_WASH), fz = fx_on(FX_FREEZE), du = dub_on();
+        int wa = fx_on(FX_WASH), wz = fx_on(FX_WARP), du = dub_on();
+        float wamt = fx.warp_amt * 0.01f;   /* v28: WARP's depth, the GLOBAL K4 amount (0: a complete no-op) */
+        float d_warp;
         fx.wash_g += ((wa ? 1.0f : 0.0f) - fx.wash_g) * (wa ? 0.002f : 0.0006f);
-        fx.frz_g += ((fz ? 1.0f : 0.0f) - fx.frz_g) * (fz ? 0.002f : 0.0006f);
+        fx.warp_g += ((wz ? 1.0f : 0.0f) - fx.warp_g) * (wz ? 0.002f : 0.0006f);
         fx.dub_g += ((du ? 1.0f : 0.0f) - fx.dub_g) * (du ? 0.002f : 0.0006f);
-        fx.ret_lift = fz || du ? 0.9f : fx.ret_lift * 0.999985f;   /* (~1.5 s to a third) */
-        if (fx.wash_g > 0.0005f || fx.frz_g > 0.0005f || fx.dub_g > 0.0005f) {
-            float sink = (0.6f * fx.wash_g + 0.6f * fx.frz_g + 0.35f * fx.dub_g) * (1.0f - fx.wet) *
+        if (du)
+            fx.ret_lift = 0.9f;
+        else if (wz)
+            fx.ret_lift = 0.9f * wamt;   /* WARP lifts the return in proportion to its amount */
+        else
+            fx.ret_lift *= 0.999985f;   /* (~1.5 s to a third) */
+        d_warp = fx.warp_g * wamt;
+        if (fx.wash_g > 0.0005f || fx.warp_g > 0.0005f || fx.dub_g > 0.0005f) {
+            float sink = (0.6f * fx.wash_g + 0.6f * d_warp + 0.35f * fx.dub_g) * (1.0f - fx.wet) *
                          (1.0f - fx.gate_g * fx.gate_s);   /* (GATE's cut already gone) */
             if (sink > 0.75f)
                 sink = 0.75f;
             dl -= sink * upper_l;
             dr -= sink * upper_r;
+        }
+        /* v28: WARP's phaser + flanger over the music above the kick
+         * and the bass (the groove stays intact): a 4-stage one-pole
+         * all-pass chain a channel, with feedback, its coefficient
+         * swept by a slow LFO (0.15 Hz), plus a short modulated delay
+         * (0.5..5 ms, 0.3 Hz) on the upper bus only — its own ring,
+         * not FLANGE's (that one is written with the full mix, kick
+         * and bass included). The processed upper replaces the dry
+         * upper in proportion to the depth; at 0 nothing is added. */
+        if (d_warp > 0.0005f) {
+            float s = fm_sin_turns(fx.warp_ph);
+            float a = 0.25f + 0.55f * (0.5f + 0.5f * s);
+            float dly = 22.0f + 198.0f * (0.5f + 0.5f * fm_sin_turns(fx.warp_ph * 2.0f));
+            float mix_p = 0.6f * d_warp, mix_f = 0.5f * d_warp;
+            float u[2] = {upper_l, upper_r};
+            int c, k;
+            fx.warp_ph += 0.15f / PS_SR;
+            if (fx.warp_ph >= 1.0f)
+                fx.warp_ph -= 1.0f;
+            for (c = 0; c < 2; c++) {
+                float x = u[c] + 0.45f * fx.warp_fb[c];
+                float fl, out, fa, fb2, f = dly - (float)(uint32_t)dly;
+                uint32_t i = (uint32_t)dly;
+                for (k = 0; k < 4; k++) {
+                    float y = -a * x + fx.warp_ap_x[c][k] + a * fx.warp_ap_y[c][k];
+                    fx.warp_ap_x[c][k] = x;
+                    fx.warp_ap_y[c][k] = y;
+                    x = y;
+                }
+                fx.warp_fb[c] = x;
+                fx.warp_fl[c][fx.warp_fl_w % 512u] = u[c];
+                fa = fx.warp_fl[c][(fx.warp_fl_w - 1u - i) % 512u];
+                fb2 = fx.warp_fl[c][(fx.warp_fl_w - 2u - i) % 512u];
+                fl = fa + (fb2 - fa) * f;
+                out = u[c] + mix_p * (x - u[c]) + mix_f * fl;
+                if (c == 0)
+                    dl += out - u[0];
+                else
+                    dr += out - u[1];
+            }
+            fx.warp_fl_w++;
         }
         if (wa)                        /* the hall: sounding while held and ~8 s after, then cleared and still */
             fx.wash_n = 8u * (uint32_t)PS_SR;

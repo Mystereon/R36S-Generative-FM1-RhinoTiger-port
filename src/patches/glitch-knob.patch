@@ -1,0 +1,151 @@
+# glitch-knob.patch — v25: the MIX page GLITCH knob.
+#
+# The MIX page's K3 is empty on KICK and BASS (they have no echo send),
+# so it becomes a GLITCH knob: a 0..100 random glitch amount over the
+# firmware's own buffer effects — CHOP (a 1/8 slice, FX_R8), REVERSE
+# (FX_REVERSE) and STUTTER (FX_AUTO with auto_slice). At 0 there is no
+# glitch at all; as the knob rises, random glitch events fire more
+# often (a roll per sixteenth, probability = the amount) and hit harder
+# (the STUTTER slice shortens 24 -> 12 -> 6 -> 3 ticks). Which of the
+# three fires each time is random.
+#
+# How it is wired:
+#  - app/app.c: knob_name returns "GLITCH" for K3 where the send is
+#    empty (KICK/BASS; the other four tracks keep "SEND"); knob_value
+#    shows the amount (0..100); the knob turn adjusts it like the other
+#    MIX knobs (knob_step, 0..100) and the readout follows.
+#  - app/dsp/fx.c: the amount lives in fx.glitch_amt (0 at boot, kept
+#    for the session, never saved); fx_sixteenth gains a glitch branch
+#    after the STUTTER build and before AUTO PLAY's effect. The roll is
+#    in the branch condition, so when it misses the chain falls through
+#    to AUTO PLAY's effect (the knob never silences it); when it hits,
+#    the glitch takes that sixteenth. Punch-ins, build endings and
+#    STUTTER builds all come first, and the guard (nothing playing)
+#    means a glitch never cuts one short. Each event is one sixteenth
+#    (then it fades, as a one-shot buffer effect does); per-type counts
+#    (fx.glitch_n) let the host prove each type fired.
+#  - app/dsp/psy.h: ps_glitch/ps_glitch_now (the setter/getter) and
+#    glitch_slice_for (the amount -> STUTTER slice table, unit-tested).
+#  - app/dsp/psy.c: ps_glitch/ps_glitch_now defined next to ps_fx.
+#
+# Against the tempo-patched + genre-lock-patched vendored sources
+# (the tree's rt/ carries both already). The vendored sources stay
+# pristine apart from patches; build.sh applies it at build time
+# (guarded by a grep for the marker, so re-running the build never
+# re-applies it) and fails the build if the GLITCH knob does not take.
+# To restore pristine vendored sources, re-copy rt/ from the repo
+# clone (the upstream repo @ 2405ccf) and re-apply the tempo,
+# genre-lock and this patch.
+#
+--- a/app/dsp/psy.h
++++ b/app/dsp/psy.h
+@@ -205,6 +205,24 @@
+ #define PS_NFX 16
+ void ps_fx(int id, int on);
+ const char *ps_fx_name(int id);
++/* v25: the MIX GLITCH knob (fx.c) — a 0..100 random glitch amount:
++ * CHOP (a 1/8 buffer slice, FX_R8), REVERSE (FX_REVERSE) and STUTTER
++ * (FX_AUTO) fire at random, more often and harder as it rises; 0 is
++ * no glitch at all. The knob lives on KICK/BASS's K3 (no send there);
++ * ps_glitch is its setter, ps_glitch_now its amount now. */
++void ps_glitch(int amt);
++int ps_glitch_now(void);
++int ps_glitch_count(int t);            /* glitch events fired, by type (0 CHOP, 1 REVERSE, 2 STUTTER) */
++/* the GLITCH knob's STUTTER slice, ticks, by amount: the stutter
++ * build's own slice lengths (24/12/6/3 = 1/4, 1/8, 1/16, 1/32), so
++ * the harder the knob the shorter the stutter. 0 means no glitch. */
++static inline int glitch_slice_for(int amt)
++{
++    static const int SL[4] = { 24, 12, 6, 3 };
++    if (amt <= 0) return 0;
++    if (amt > 100) amt = 100;
++    return SL[(amt - 1) / 25];
++}
+ enum { PART_KICK, PART_BASS, PART_PERC, PART_LINE, PART_EVENTS, PART_ATMOS, NPART };
+ void ps_mute(int part);                /* muted, or back */
+ void ps_out(int part, int on);         /* out while held */
+--- a/app/dsp/fx.c
++++ b/app/dsp/fx.c
+@@ -80,6 +80,8 @@
+     float auto_atm;                    /* the atmos's level, x: its ride (1: none) */
+     uint8_t auto_slice;                /* a STUTTER build's repeat, ticks (0: none): psy.c sets it a tick */
+     uint8_t auto_buf;                  /* a build's ending's buffer effect, FX_TAPE or FX_REVERSE (0: none): so too */
++    int8_t glitch_amt;                 /* v25: the MIX GLITCH knob, 0..100 (0: none) */
++    uint32_t glitch_n[3];              /* v25: glitch events fired, by type (0 CHOP 1/8, 1 REVERSE, 2 STUTTER) */
+     uint8_t auto_dub;                  /* a build's ending thrown into the echo, as DUB held: so too */
+     uint8_t auto_gate, ag_len;         /* a GATE build's slice, ticks (0: none): so too; the latest's */
+     float ag_el, ag_g, ag_s;           /* frames since its slice began (psy.c: 0 as it does), its depth, the cut heard */
+@@ -162,6 +164,23 @@
+     } else if (fx.auto_slice) {        /* a STUTTER build's: anew as its slice shortens (a quarter's from a beat) */
+         if ((fx.cur.id != FX_AUTO || !fx.buf_on || fx.cur.slice != (float)fx.auto_slice) && (beat || fx.auto_slice < 24u))
+             fx_start(FX_AUTO, (float)fx.auto_slice);
++    } else if (fx.glitch_amt > 0 && (fx.cur.id < 0 || !fx.buf_on) &&
++               (int)(rnd() % 100u) < (int)fx.glitch_amt) {
++        /* v25: the MIX GLITCH knob — a random chop (1/8), reverse or
++         * stutter, one sixteenth at a time. The roll is in the
++         * condition, so when it misses the chain falls through to
++         * AUTO PLAY's effect (the knob never silences it); when it
++         * hits, the glitch takes this sixteenth. Punch-ins, build
++         * endings and STUTTER builds all come first, and the guard
++         * (nothing playing) means a glitch never cuts one short. */
++        int t = (int)(rnd() % 3u);
++        if (t == 0)
++            fx_start(FX_R8, 0.0f);                       /* CHOP: a 1/8 slice, again and again */
++        else if (t == 1)
++            fx_start(FX_REVERSE, 0.0f);                  /* REVERSE: the last beat, backwards */
++        else
++            fx_start(FX_AUTO, (float)glitch_slice_for(fx.glitch_amt));   /* STUTTER: a short slice */
++        fx.glitch_n[t]++;
+     } else if (fx.auto_key >= 0) {     /* AUTO PLAY's */
+         if (fx.cur.id != fx.auto_key || !fx.buf_on)
+             fx_start(fx.auto_key, 0.0f);
+--- a/app/app.c
++++ b/app/app.c
+@@ -470,8 +470,8 @@
+     if (page == PG_AUTO)
+         return k == 0 ? "AUTO PLAY" : k == 1 ? "MINUTES" : k == 2 ? "SEED" : "PERFORM";
+     if (page == PG_MIX)
+-        return k == 0 ? "TRACK" : k == 1 ? "LEVEL" : k == 2 ? (TRACK_SEND[mix_track % NTRACK] < 0 ? "" : "SEND")
+-             : "MUTE";                   /* (no send: no SEND) */
++        return k == 0 ? "TRACK" : k == 1 ? "LEVEL" : k == 2 ? (TRACK_SEND[mix_track % NTRACK] < 0 ? "GLITCH" : "SEND")
++             : "MUTE";                   /* (no send: the K3 slot is the GLITCH knob, v25) */
+     return page_par(page, k) < 0 ? "" : ps_param(page_par(page, k))->name;
+ }
+ 
+@@ -573,6 +573,12 @@
+         *span = 1;
+         return;
+     }
++    if (page == PG_MIX && k == 2 && TRACK_SEND[mix_track % NTRACK] < 0) {   /* v25: the GLITCH knob — KICK/BASS's K3 */
++        int_text(ps_glitch_now(), t);
++        *pos = ps_glitch_now();
++        *span = 100;
++        return;
++    }
+     {
+         int p = page_par(page, k);
+         const ps_param_t *d;
+@@ -718,6 +724,11 @@
+         pf.muted ^= (uint8_t)(1u << pt);
+         app_say(TRACK_NAME[tr], mu ? "BACK" : "MUTED");
+         return;
++    } else if (page == PG_MIX && k == 2 && TRACK_SEND[mix_track % NTRACK] < 0) {   /* v25: the GLITCH knob — KICK/BASS's K3 */
++        int32_t v = clamp(ps_glitch_now() + knob_step(since, d, 100) * d, 0, 100);
++        if (v == ps_glitch_now())
++            return;
++        ps_glitch((int)v);
+     } else {
+         int p = page_par(page, k);
+         const ps_param_t *pi = ps_param(p < 0 ? 0 : p);
+--- a/app/dsp/psy.c
++++ b/app/dsp/psy.c
+@@ -772,6 +772,9 @@
+ int ps_shedding(void) { return shed; }
+ void ps_fx(int id, int on) { cmd_post((uint32_t)CMD_FX << 16 | (uint32_t)(id & 31) | (uint32_t)(on != 0) << 5); }
+ const char *ps_fx_name(int id) { return FX_NAME[(unsigned)id % FX_N]; }
++void ps_glitch(int amt) { fx.glitch_amt = (int8_t)(amt < 0 ? 0 : amt > 100 ? 100 : amt); }   /* v25: the MIX GLITCH knob, 0..100 — a single byte, read once a sixteenth, so the direct write is safe (the same pattern as au_turn's) */
++int ps_glitch_now(void) { return fx.glitch_amt; }
++int ps_glitch_count(int t) { return (t < 0 || t > 2) ? 0 : (int)fx.glitch_n[t]; }
+ void ps_mute(int part) { cmd_post((uint32_t)CMD_MUTE << 16 | (uint32_t)(part & 7)); }
+ void ps_out(int part, int on) { cmd_post((uint32_t)CMD_OUT << 16 | (uint32_t)(part & 7) | (uint32_t)(on != 0) << 5); }
+ void ps_fill(void) { cmd_post((uint32_t)CMD_FILL << 16); }

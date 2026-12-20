@@ -1,0 +1,258 @@
+# reverb-send.patch — v29: a real stereo reverb send on the mix.
+#
+# There was no true reverb in the box (the dreaminess was detune +
+# phaser + echo smear). This adds a Freeverb-style stereo plate —
+# 8 damped combs into 4 series allpasses per channel, right channel
+# spread +23 samples — as a send in ps_render, after fx_render and
+# before the master trim/limiter (psy.c). The wet gain glides; at
+# amount 0 with the glide settled the plate is not run at all (a
+# true no-op), and re-enabling resets the plate so no stale tail
+# bursts in. The DSP is the new file rt/app/dsp/reverb.c, included
+# from psy.c right after fx.c; state is fx.reverb_amt (fx.c),
+# default 35, session-only (never saved, like WARP/GLITCH).
+#
+# The ONE user control is the BUILD page's K4, named REVERB —
+# K4 was the BUILD page's spare slot (its page_par entry was -1).
+# The placement is the performer's pick, spotted mid-performance
+# on v28. knob_name/knob_value/knob_turn in app.c mirror the
+# GLOBAL K4 WARP knob (knob_step glide, clamp 0..100).
+#
+# Measured (headless): dry RMS -14.64 dB; amount 35 -> wet about
+# -15 dB under the dry mix; amount 100 -> wet about -6 dB under;
+# a stopped tail decays -30 dB at 0.25 s to -69 dB by 5.75 s
+# (echo+plate cascade); 60 s at 100 is stable, peak at the
+# limiter ceiling, no runaway.
+#
+--- a/rt/app/app.c
++++ b/rt/app/app.c
+@@ -479,7 +479,7 @@
+         return k == 0 ? "TIMEOUT" : k == 1 ? "THEME" : k == 2 ? (plat_cpu2_on() ? "2 CORES" : "1 CORE") : "WARP";   /* v28: K1 is the idle timeout now (the LIGHTS knob was dead on the R36S — no per-key LEDs — so it made way); K4 is the WARP amount (was LIGHTER, the shed count, read only); (one
+                                                          * core: the second given up, or never started) */
+     if (page == PG_BUILD)
+-        return k == 0 ? "TYPE" : k == 1 ? "ENDING" : k == 2 ? "LENGTH" : "";
++        return k == 0 ? "TYPE" : k == 1 ? "ENDING" : k == 2 ? "LENGTH" : "REVERB";   /* v29: K4 was the page's spare slot — it is the REVERB send's amount now (the performer's pick, spotted mid-performance on v28) */
+     if (page == PG_AUTO)
+         return k == 0 ? "AUTO PLAY" : k == 1 ? "MINUTES" : k == 2 ? "SEED" : "PERFORM";
+     if (page == PG_MIX)
+@@ -553,6 +553,12 @@
+         *span = k == 0 ? PS_NBUILD - 1 : PS_NEND - 1;
+         return;
+     }
++    if (page == PG_BUILD && k == 3) {     /* v29: the REVERB send's amount (the page's spare slot) */
++        int_text(ps_reverb_amt_now(), t);
++        *pos = ps_reverb_amt_now();
++        *span = 100;
++        return;
++    }
+     if (page == PG_AUTO && k == 3) {     /* its hands */
+         int_text(set.auto_perf, t);
+         *pos = set.auto_perf;
+@@ -715,6 +721,14 @@
+         knob_value(page, k, t, &pos, &span);
+         app_say(knob_name(page, k), t);
+         return;
++    } else if (page == PG_BUILD && k == 3) {   /* v29: the REVERB send's amount (0..100, stepped like WARP/GLITCH) */
++        int32_t v = clamp(ps_reverb_amt_now() + knob_step(since, d, 100) * d, 0, 100);
++        if (v == ps_reverb_amt_now())
++            return;
++        ps_reverb_amt((int)v);
++        knob_value(page, k, t, &pos, &span);
++        app_say(knob_name(page, k), t);
++        return;
+     } else if (page == PG_AUTO) {        /* AUTO PLAY: on, off; its minutes and its seed, while off */
+         if (k == 0) {
+             if ((d > 0) == au.on)
+--- a/rt/app/dsp/fx.c
++++ b/rt/app/dsp/fx.c
+@@ -84,6 +84,7 @@
+     int8_t glitch_amt;                 /* v25: the MIX GLITCH knob, 0..100 (0: none) */
+     uint32_t glitch_n[3];              /* v25: glitch events fired, by type (0 CHOP 1/8, 1 REVERSE, 2 STUTTER) */
+     int8_t warp_amt;                   /* v28: the GLOBAL K4 WARP knob, 0..100 (0: none) — the new WARP effect's depth */
++    int8_t reverb_amt;                 /* v29: the BUILD K4 REVERB knob, 0..100 (0: the plate is not run) — the reverb send's amount */
+     uint32_t warp_n[3];                /* v28: WARP-held glitch chops fired, by type (0 CHOP 1/8, 1 REVERSE, 2 STUTTER) */
+     float warp_ap_x[2][4];             /* v28: WARP's phaser — 4 one-pole all-passes a channel, their last inputs */
+     float warp_ap_y[2][4];             /* v28: ... their last outputs */
+@@ -94,7 +95,7 @@
+     uint8_t auto_dub;                  /* a build's ending thrown into the echo, as DUB held: so too */
+     uint8_t auto_gate, ag_len;         /* a GATE build's slice, ticks (0: none): so too; the latest's */
+     float ag_el, ag_g, ag_s;           /* frames since its slice began (psy.c: 0 as it does), its depth, the cut heard */
+-} fx = {.buf_want = -1, .auto_key = -1, .auto_atm = 1.0f, .warp_amt = 50, .cur = {.id = -1}, .old = {.id = -1}};   /* v28: the WARP amount defaults to 50 (half depth) */
++} fx = {.buf_want = -1, .auto_key = -1, .auto_atm = 1.0f, .warp_amt = 50, .reverb_amt = 35, .cur = {.id = -1}, .old = {.id = -1}};   /* v28: the WARP amount defaults to 50 (half depth); v29: the REVERB amount defaults to 35 (a tasteful space, on out of the box) */
+ 
+ /* the read: frame position p (a count, fractional), channel ch, between two samples */
+ static int fx_on(int id) { return (int)((uint32_t)(fx.held | fx.auto_held) >> id & 1u); }   /* held, or AUTO PLAY's */
+--- a/rt/app/dsp/psy.c
++++ b/rt/app/dsp/psy.c
+@@ -273,6 +273,8 @@
+     float echo_d;                      /* the echo's delay in frames, gliding (a tempo moved, a time changed) */
+     float dub_ph;                      /* DUB's waver (turns) */
+     float warp_t;                      /* WARP: samples since it was pressed (0: not held) */
++    float verb_g;                      /* v29: the REVERB send's wet gain, gliding to the BUILD K4 amount */
++    uint8_t verb_on;                   /* v29: the plate is running (its lines hold a live tail) */
+     uint8_t gap;                       /* GAP: this beat silent (the bar's last) */
+     float gap_g;                       /* its gain, gliding (~2 ms) */
+     float p_lp[2];                     /* the percussion's TONE's low-pass */
+@@ -479,6 +481,7 @@
+ static int build_breath(uint32_t beat);
+ #include "events.c"
+ #include "fx.c"
++#include "reverb.c"                    /* v29: the REVERB send's plate (BUILD K4) */
+ #include "line.c"
+ #include "hands.c"
+ 
+@@ -777,6 +780,8 @@
+ int ps_glitch_count(int t) { return (t < 0 || t > 2) ? 0 : (int)fx.glitch_n[t]; }
+ void ps_warp_amt(int amt) { fx.warp_amt = (int8_t)(amt < 0 ? 0 : amt > 100 ? 100 : amt); }   /* v28: the GLOBAL K4 WARP knob, 0..100, default 50 — a single byte, read once a sixteenth / once a frame, so the direct write is safe (the same pattern as ps_glitch) */
+ int ps_warp_amt_now(void) { return fx.warp_amt; }
++void ps_reverb_amt(int amt) { fx.reverb_amt = (int8_t)(amt < 0 ? 0 : amt > 100 ? 100 : amt); }   /* v29: the BUILD K4 REVERB knob, 0..100, default 35 — a single byte, read per sample in ps_render, so the direct write is safe (the same pattern as ps_warp_amt) */
++int ps_reverb_amt_now(void) { return fx.reverb_amt; }
+ int ps_warp_count(int t) { return (t < 0 || t > 2) ? 0 : (int)fx.warp_n[t]; }
+ /* v26: the MIX HOOK track's state (track 7) — level 0..100 (100 = the
+  * v25 mix), mute, voice 0 LUSH + 6 DX7, and the hook bus's
+@@ -2672,6 +2677,26 @@
+                 outr[i] = c + mr + rg * xr;
+             }
+             fx_send = fx_render(s.tick_len, &outl[i], &outr[i], ml, mr, n);
++            {   /* v29: the REVERB send (BUILD K4, fx.reverb_amt): the finished dry mix — kick, bass, the
++                 * upper bus and the echo's return, post punch-in FX — excites the plate, and the wet
++                 * returns here, before the master trim and limiter, so the limiter keeps the final say.
++                 * The wet gain glides (~25 ms) so a turned knob does not zip. At amount 0, once the
++                 * glide has settled, the plate is not run at all: a true no-op, bit for bit; turning
++                 * it up again starts from cleared lines, so no stale tail bursts in. */
++                float target = (float)fx.reverb_amt * 0.01f;
++                s.verb_g += (target - s.verb_g) * 0.002f;
++                if (fx.reverb_amt > 0 || s.verb_g > 0.0004f) {
++                    float wl, wr;
++                    if (!s.verb_on) {
++                        verb_reset();
++                        s.verb_on = 1;
++                    }
++                    verb_sample(outl[i], outr[i], &wl, &wr);
++                    outl[i] += wl * s.verb_g * VERB_WET;
++                    outr[i] += wr * s.verb_g * VERB_WET;
++                } else
++                    s.verb_on = 0;
++            }
+             {   /* the master: trimmed (the groove's peaks near 0.88), a limiter over 0.89 (at once down, back in
+                  * ~90 ms, the two sides together), and a soft clip for what still gets past */
+                 float ol, orr, pk;
+--- a/rt/app/dsp/psy.h
++++ b/rt/app/dsp/psy.h
+@@ -220,6 +220,14 @@
+ void ps_warp_amt(int amt);
+ int ps_warp_amt_now(void);
+ int ps_warp_count(int t);              /* WARP-held chops fired, by type (0 CHOP, 1 REVERSE, 2 STUTTER) */
++/* v29: the BUILD K4 REVERB knob (fx.c) — the reverb send's amount,
++ * 0..100, default 35; at 0 the plate is not run at all (a true
++ * no-op). The knob lives in the BUILD page's spare K4 slot (the performer's
++ * pick, spotted mid-performance on v28). Session-only, never
++ * saved, like the WARP and GLITCH amounts. ps_reverb_amt is its
++ * setter, ps_reverb_amt_now its amount now. */
++void ps_reverb_amt(int amt);
++int ps_reverb_amt_now(void);
+ /* v26: the MIX HOOK track (track 7) — a host track, not a firmware
+  * part: it has no level parameter, send or meter of its own, so the
+  * host supplies them. Its level is a host gain on the summed hook
+--- a/rt/app/dsp/reverb.c
++++ b/rt/app/dsp/reverb.c
+@@ -0,0 +1,100 @@
++/* reverb.c — v29: the REVERB send. A real stereo plate for the
++ * whole mix: until now the box's "space" was detune, the phaser
++ * and the echo's SMEAR — no true reverb at all. This is the
++ * classic freeverb network (8 damped comb filters in parallel
++ * feeding 4 series all-passes per channel, the right channel's
++ * lengths offset for stereo width), tuned as a plate: the
++ * tunings are the well-known 44.1 kHz set, which is exactly
++ * this box's sample rate, so no scaling is needed.
++ *
++ * One control: BUILD K4 REVERB, 0..100 (fx.reverb_amt, default
++ * 35, session-only — the amount lives with the performance
++ * amounts like WARP and GLITCH, not in the saved settings).
++ * psy.c feeds the plate the finished dry mix (post punch-in
++ * FX) and adds the wet back before the master trim/limiter,
++ * so the limiter keeps the final say over peaks. At amount 0
++ * the plate is skipped entirely (psy.c) — a true no-op.
++ *
++ * Stability: every comb's feedback is 0.84 with a one-pole
++ * damper in the loop — the tail decays in ~2 s and cannot run
++ * away; the all-passes are gain 0.5, unconditionally stable.
++ * A 1e-20 DC whisper into the combs keeps the tail out of the
++ * denormals as it dies. Cost: ~40 flops a sample a channel —
++ * under 1% of the block budget, measured in the v29 proof.
++ *
++ * Memory: the lines are PLAT_POOL like the echo's (on the host
++ * build PLAT_POOL is plain static storage). */
++
++#define VERB_NCOMB 8
++#define VERB_NAP 4
++#define VERB_SPREAD 23          /* the right channel's extra samples */
++#define VERB_COMB_MAX 1617      /* the longest comb (before spread) */
++#define VERB_AP_MAX 556         /* the longest all-pass (before spread) */
++#define VERB_FB 0.84f           /* the combs' feedback: the tail's length */
++#define VERB_DAMP 0.20f         /* the combs' damper: the tail's warmth */
++#define VERB_AP_G 0.5f          /* the all-passes' gain */
++/* the wet trim: the comb bank sums hot by design, so the wet
++ * return is trimmed here. Measured (v29 proof): at 0.55 the
++ * wet RMS at amount 100 was ~1.5x the dry — a drowning wash.
++ * 0.18 puts the wet ~6 dB under the dry at 100 (a big space,
++ * the dry still in front) and ~15 dB under at the default 35. */
++#define VERB_WET 0.18f
++
++static const int verb_comb_len[VERB_NCOMB] = {1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617};
++static const int verb_ap_len[VERB_NAP] = {556, 441, 341, 225};
++
++typedef struct {
++    float comb[VERB_NCOMB][VERB_COMB_MAX + VERB_SPREAD];
++    float ap[VERB_NAP][VERB_AP_MAX + VERB_SPREAD];
++    float store[VERB_NCOMB];   /* the combs' damper state */
++    int ci[VERB_NCOMB];        /* the combs' positions */
++    int ai[VERB_NAP];          /* the all-passes' positions */
++} verb_ch_t;
++
++static PLAT_POOL verb_ch_t verb_ch[2];
++
++static void verb_reset(void)
++{
++    memset(verb_ch, 0, sizeof verb_ch);
++}
++
++/* one sample through one channel; ch 1's lengths carry the spread */
++static float verb_ch_run(verb_ch_t *v, int ch, float in)
++{
++    float acc = 0.0f;
++    int k;
++    for (k = 0; k < VERB_NCOMB; k++) {
++        int len = verb_comb_len[k] + (ch ? VERB_SPREAD : 0);
++        int i = v->ci[k];
++        float out = v->comb[k][i];
++        v->store[k] = out * (1.0f - VERB_DAMP) + v->store[k] * VERB_DAMP;
++        v->comb[k][i] = in + v->store[k] * VERB_FB;
++        if (++i >= len)
++            i = 0;
++        v->ci[k] = i;
++        acc += out;
++    }
++    for (k = 0; k < VERB_NAP; k++) {
++        int len = verb_ap_len[k] + (ch ? VERB_SPREAD : 0);
++        int i = v->ai[k];
++        float buf = v->ap[k][i];
++        float t = acc + buf * VERB_AP_G;
++        v->ap[k][i] = t;
++        acc = buf - t * VERB_AP_G;
++        if (++i >= len)
++            i = 0;
++        v->ai[k] = i;
++    }
++    return acc;
++}
++
++/* one stereo sample: the dry mix in, the wet return out (the
++ * caller scales by the amount's glide and adds it to the dry) */
++static void verb_sample(float in_l, float in_r, float *wet_l, float *wet_r)
++{
++    /* the two sides share the drive (a plate is excited by the
++     * whole mix) with the 1e-20 denormal whisper folded in */
++    float drive = (in_l + in_r) * 0.5f + 1e-20f;
++    *wet_l = verb_ch_run(&verb_ch[0], 0, drive);
++    *wet_r = verb_ch_run(&verb_ch[1], 1, drive);
++}

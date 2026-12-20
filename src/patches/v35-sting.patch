@@ -1,0 +1,10 @@
+--- a/app/app.c
++++ b/app/app.c
+@@ -726,6 +726,7 @@
+             if (v == ps_warp_amt_now())
+                 return;
+             ps_warp_amt((int)v);
++            if (v == 100) samples_request_sting();   /* v35: WARP at 100 — the sting may fire (sample-bank spec) */
+         } else
+             return;
+     } else if (page == PG_BUILD && k < 2) {   /* the builds' type (K1), their ending (K2): AUTO at the left */

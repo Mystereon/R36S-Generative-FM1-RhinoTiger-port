@@ -1,0 +1,78 @@
+--- a/app/dsp/psy.h
++++ b/app/dsp/psy.h
+@@ -230,16 +230,17 @@
+ int ps_reverb_amt_now(void);
+ /* v30: per-track ENGINE selection — every backing track (KICK, BASS,
+  * PERC, EVENTS, ATMOS, LINE) may swap its own voice (CORE, index 0,
+- * the boot default) for a macro-bank voice by role: the melodic 12
+- * for BASS, LINE, EVENTS and ATMOS; KICK gets BASS DRUM and MODAL;
+- * PERC gets HI-HAT, SNARE and NOISE. Session-only, never saved;
+- * genre picks, DICE re-rolls and AUTO PLAY chapters never touch it —
+- * only the performer does, from the track's own page (K5). A change
+- * crossfades over 2 beats (equal-power cosine) between the core
+- * voice (delayed one block, so the two stay in step) and the bank
+- * voice, which the host renders a block ahead through the glue
+- * below — the same one-block-late path the events part has always
+- * used. With every track on CORE the render is untouched. */
++ * the boot default) for a macro-bank voice. v31: the list is ONE
++ * unified list on every track — CORE plus all 24 bank engines in
++ * bank order (see psy.c's TRK_ENGINES), no role subsets. Session-
++ * only, never saved; genre picks, DICE re-rolls and AUTO PLAY
++ * chapters never touch it — only the performer does, from the
++ * track's own page (K5). A change crossfades over 2 beats
++ * (equal-power cosine) between the core voice (delayed one block,
++ * so the two stay in step) and the bank voice, which the host
++ * renders a block ahead through the glue below — the same
++ * one-block-late path the events part has always used. With every
++ * track on CORE the render is untouched. */
+ void ps_track_engine(int part, int idx);
+ int ps_track_engine_now(int part);     /* the performer's pick (the fade's target) */
+ int ps_track_snd(int part);            /* the engine the bank voice sounds now */
+--- a/app/dsp/psy.c
++++ b/app/dsp/psy.c
+@@ -792,12 +792,23 @@
+ static int8_t trk_tgt[NPART], trk_snd[NPART];
+ static float trk_f[NPART], trk_dl[NPART];
+ static float trk_dly[NPART][3][TRK_N];
+-static const char *const TRK_MELODIC[13] = {"CORE", "VA-VCF", "SIXOP BANK 2", "VIRTUAL ANALOG", "WAVESHAPING",
+-                                            "WAVETABLE", "CHORD", "STRING", "WAVE TERRAIN", "MODAL",
+-                                            "SIXOP BANK 1", "ADDITIVE", "PHASE DIST"};
+-static const char *const TRK_KICK_NAMES[3] = {"CORE", "BASS DRUM", "MODAL"};
+-static const char *const TRK_PERC_NAMES[4] = {"CORE", "HI-HAT", "SNARE", "NOISE"};
+-int ps_track_nengines(int part) { return part == PART_KICK ? 3 : part == PART_PERC ? 4 : 13; }
++/* v31: ONE unified engine list on every backing track — CORE
++ * plus the full macro bank: all 24 DSP engines in bank order,
++ * the twelve the MACRO page never offered included (the MACRO
++ * page keeps its own curated subset; the tracks expose the
++ * bank). The performer's index is the bank's DSP number + 1;
++ * part_track.c loads by raw DSP number and holds the per-engine
++ * aux-mix table. */
++#define TRK_NENGINES 25
++static const char *const TRK_ENGINES[TRK_NENGINES] = {
++    "CORE",
++    "VA-VCF", "PHASE DIST", "SIXOP BANK 0", "SIXOP BANK 1", "SIXOP BANK 2",
++    "WAVE TERRAIN", "STRING MACHINE", "CHIPTUNE", "VIRTUAL ANALOG", "WAVESHAPING",
++    "FM", "GRAIN", "ADDITIVE", "WAVETABLE", "CHORD",
++    "SPEECH", "SWARM", "NOISE", "PARTICLE", "STRING",
++    "MODAL", "BASS DRUM", "SNARE", "HI-HAT",
++};
++int ps_track_nengines(int part) { (void)part; return TRK_NENGINES; }
+ void ps_track_engine(int part, int idx)
+ {
+     if (part < 0 || part >= NPART)
+@@ -808,13 +819,10 @@
+ int ps_track_snd(int part) { return part < 0 || part >= NPART ? 0 : trk_snd[part]; }
+ const char *ps_track_engine_name(int part, int idx)
+ {
++    (void)part;
+     if (idx < 0)
+         idx = 0;
+-    if (part == PART_KICK)
+-        return TRK_KICK_NAMES[idx > 2 ? 2 : idx];
+-    if (part == PART_PERC)
+-        return TRK_PERC_NAMES[idx > 3 ? 3 : idx];
+-    return TRK_MELODIC[idx > 12 ? 12 : idx];
++    return TRK_ENGINES[idx >= TRK_NENGINES ? TRK_NENGINES - 1 : idx];
+ }
+ /* v30: one sample of a banked part: the core (through its gliding
+  * one-block delay) crossfaded equal-power with the bank voice the

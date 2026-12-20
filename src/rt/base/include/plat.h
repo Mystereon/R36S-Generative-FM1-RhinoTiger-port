@@ -48,7 +48,7 @@ static inline __attribute__((always_inline)) void *plat_far_ptr(void *fn)
  * calls the second button SCL, the panel prints SEL) */
 enum { B_FX, B_SEL, B_ENV, B_LFO, B_EDIT, B_GLO, B_HOME, B_SAVE, B_ARP, B_SEQ, B_PLAY, B_REC,
        B_OCTDN, B_OCTUP, NB };
-enum { EN_SELECT, EN_ALGO, EN_PRESET, EN_K1, EN_K2, EN_K3, EN_K4, NE };
+enum { EN_SELECT, EN_ALGO, EN_PRESET, EN_K1, EN_K2, EN_K3, EN_K4, EN_K5, NE };   /* v30: EN_K5 is the track pages' ENGINE knob (host panel only) */
 
 #define NKEYS 27                       /* F3 .. G5 */
 /* key k by colour: the 16 white keys and the 11 black keys, left to right (initialisers for a uint8_t array) */
@@ -476,6 +476,11 @@ int plat_store_head(uint32_t obj, void *dst, uint32_t n);     /* its first n byt
 int plat_store_size(uint32_t obj);                           /* its length in bytes, < 0 = none / bad (an app that
                                                                * wants it whole or not at all checks it first) */
 int plat_store_save(uint32_t obj, const void *src, uint32_t len);   /* 0 = ok; -8: the pool is full (nothing written) */
+int plat_voice_now(int part);                    /* bigtext-save: the part's voice pick for its current engine — CORE: its
+                                                  * type; a selector engine: the stepper's index; anything else: 0 */
+void plat_voice_set(int part, int eng, int voice);   /* bigtext-save: restore a saved voice pick through the stepper's own
+                                                      * state (the knob unmoved); CORE sets the type; an engine with no
+                                                      * selection: nothing */
 /* an app with a pool (app.h APP_STORE_POOL: storage.c): the sectors free for its pooled objects' next copies (a save
  * of n objects that finds n keeps every previous copy); -1 no pool */
 int plat_store_room(void);

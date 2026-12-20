@@ -1,0 +1,61 @@
+# themes-more.patch — v28: four more THEME's on the GLOBAL page's K2
+# (the names approved 2026-12-08): EMBER, VIOLET, FOREST, BLOOD.
+#
+# The four rows are APPENDED to app/app.c's THEME table and NTHEME
+# goes 5 -> 9: the first five themes keep their indices (NEON 0,
+# ACID 1, INFRA 2, ICE 3, MONO 4), so a settings file saved by v27
+# or earlier still selects the same theme — the load check is
+# set.theme < NTHEME, and the table's order is what an index means.
+# Only the existing gfx.c palettes are reused (EMBER -> AMBER,
+# VIOLET -> CYAN, FOREST -> GREEN, BLOOD -> RED); no palette is
+# added, and the palette's first three steps stay neutral grey in
+# every theme, so text stays legible. The default theme is still
+# NEON and the audio path is untouched: the render is bit-identical.
+#
+# Against the dice-reroll-patched v28 sources (the tree's rt/
+# carries it already). build.sh applies it at build time (guarded
+# by a grep for the marker, so re-running the build never
+# re-applies it) and fails the build if the new themes do not take
+# (or if the first five rows move). To restore pristine vendored
+# sources, re-copy rt/ from the repo clone (the upstream repo @
+# 2405ccf) and re-apply the tempo, genre-lock, tempo-hand,
+# glitch-knob, hook-track, idle-timeout, timeout-global, warp-knob,
+# warp-effect, worlds-rename, dice-reroll and this patch.
+#
+--- a/app/app.c
++++ b/app/app.c
+@@ -108,7 +108,9 @@
+ #define SET_MIDI 2u                      /* v1.0's MIDI IN (GLOBAL's K4): MIDI in always on now; a save with it
+                                           * still read */
+ static uint8_t set_dirty;                /* changed since the last save: SAVE is lit */
+-#define NTHEME 5                         /* THEME's (the screen's): NEON, ACID, INFRA, ICE, MONO */
++#define NTHEME 9                         /* THEME's (the screen's): NEON, ACID, INFRA, ICE, MONO, EMBER, VIOLET,
++                                          * FOREST, BLOOD (v28: four more, appended — the first five keep
++                                          * their indices, so a stored theme still selects the same one) */
+ static void theme_apply(void);
+ static const char *theme_name(int t);
+ 
+@@ -1289,7 +1291,11 @@
+  *   ACID   yellow to green, quick: swaying fast and wide, a jolt on each beat
+  *   INFRA  red to magenta, heavy: slow, a drop's jump twice as far
+  *   ICE    cyan to blue, pale and still: slow and shallow, a build hardly turning
+- *   MONO   no hue: white and greys */
++ *   MONO   no hue: white and greys
++ *   EMBER  orange, banked: a slow sway, a coal's glow (v28)
++ *   VIOLET violet, deep: blue to magenta, unhurried, no jolt (v28)
++ *   FOREST green, deep: a slow sway, the breaks near dark (v28)
++ *   BLOOD  red alone: a slow heavy pulse on each beat, the breaks drained (v28) */
+ typedef struct {
+     const char *name;
+     int16_t center;                      /* the hue they gather round */
+@@ -1308,6 +1314,10 @@
+     {"INFRA", 1490, 100, 255, 120, 16, 100, 200, 0, 110, 3},
+     {"ICE", 880, 85, 185, 50, 64, 40, 40, 0, 90, 2},
+     {"MONO", 0, 256, 0, 0, 32, 0, 0, 0, 0, 4},
++    {"EMBER", 100, 120, 255, 110, 48, 70, 110, 20, 120, 1},
++    {"VIOLET", 1173, 110, 255, 90, 24, 80, 130, 0, 105, 2},
++    {"FOREST", 520, 105, 230, 60, 32, 50, 90, 0, 95, 0},
++    {"BLOOD", 8, 70, 255, 35, 16, 30, 170, 85, 70, 3},
+ };
+ static const char *theme_name(int t) { return THEME[clamp(t, 0, NTHEME - 1)].name; }
+ static void theme_apply(void) { palette_set(THEME[set.theme % NTHEME].pal); }

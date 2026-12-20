@@ -1,0 +1,511 @@
+diff -ruN a/app/app.c b/app/app.c
+--- a/app/app.c	2026-12-08 18:34:39.979702598 +0000
++++ b/app/app.c	2026-12-08 18:41:43.251690364 +0000
+@@ -154,6 +154,8 @@
+ static volatile uint32_t shed_at;        /* the render last over its time (plat_ms; 0: not lately) */
+ void app_overload(void)                  /* the render over 90 % of its time: lighter, for 8 seconds after the last */
+ {
++    if (ps_perf_now() == 0)              /* v30: PERFORMANCE FULL: never lighter, whatever the render costs */
++        return;
+     if (!shed_at)
+         shed_n++;
+     ps_shed(1);
+@@ -324,7 +326,7 @@
+     uint8_t au_gone;                     /* its effects on the screen have gone off once (the first time is not held back) */
+     uint8_t au_out;                      /* its parts out, as last seen */
+     uint8_t au_show;                     /* its effects on the screen: the grid's picture, whatever the page */
+-    uint32_t turned_at[4];               /* each knob's last turn (the strip lights it) */
++    uint32_t turned_at[5];               /* each knob's last turn (the strip lights it; v30: [4] is a track page's ENGINE) */
+     uint32_t last_draw;
+     uint32_t seen[NHIT];                 /* the engine's counts as last drawn */
+     uint32_t struck_at[NLANE];           /* each lane's last note (the playhead's step flares) */
+@@ -476,8 +478,7 @@
+ static const char *knob_name(int page, int k)
+ {
+     if (page == PG_GLOBAL)
+-        return k == 0 ? "TIMEOUT" : k == 1 ? "THEME" : k == 2 ? (plat_cpu2_on() ? "2 CORES" : "1 CORE") : "WARP";   /* v28: K1 is the idle timeout now (the LIGHTS knob was dead on the R36S — no per-key LEDs — so it made way); K4 is the WARP amount (was LIGHTER, the shed count, read only); (one
+-                                                         * core: the second given up, or never started) */
++        return k == 0 ? "TIMEOUT" : k == 1 ? "THEME" : k == 2 ? "PERFORMANCE" : "WARP";   /* v28: K1 is the idle timeout now (the LIGHTS knob was dead on the R36S — no per-key LEDs — so it made way); K4 is the WARP amount (was LIGHTER, the shed count, read only). v30: K3 is PERFORMANCE now (FULL / AUTO / ECONOMY steering the shed it used to only display) */
+     if (page == PG_BUILD)
+         return k == 0 ? "TYPE" : k == 1 ? "ENDING" : k == 2 ? "LENGTH" : "REVERB";   /* v29: K4 was the page's spare slot — it is the REVERB send's amount now (the performer's pick, spotted mid-performance on v28) */
+     if (page == PG_AUTO)
+@@ -485,6 +486,8 @@
+     if (page == PG_MIX)
+         return k == 0 ? "TRACK" : k == 1 ? "LEVEL" : k == 2 ? (mix_track == HOOK_TRACK ? "VOICE" : TRACK_SEND[mix_track % NTRACK] < 0 ? "GLITCH" : "SEND")
+              : "MUTE";                   /* (no send: the K3 slot is the GLITCH knob, v25; on HOOK it is the VOICE, v26) */
++    if (k == 4)                          /* v30: a track page's fifth knob is its ENGINE */
++        return page_part(page) >= 0 ? "ENGINE" : "";
+     return page_par(page, k) < 0 ? "" : ps_param(page_par(page, k))->name;
+ }
+ 
+@@ -526,11 +529,15 @@
+             str_put(t, 12, theme_name(set.theme));
+             *pos = set.theme;
+             *span = NTHEME - 1;
+-        } else if (k == 2) {             /* the audio's load, of its budget (the device's), and the render's longest
+-                                          * block in the last 3 seconds (read only) */
++        } else if (k == 2) {             /* v30: PERFORMANCE — the setting, and beside it the audio's load, of
++                                          * its budget (the device's), and the render's longest block in the
++                                          * last 3 seconds (the bar is still the load's) */
++            static const char *const PERF[3] = {"FULL", "AUTO", "ECON"};
+             uint32_t c = plat_cpu_pct(), pk = cpu_peak_shown;
+             uint32_t k = 0;
+-            int_text((int32_t)c, t);
++            k += str_put(t, 5, PERF[ps_perf_now()]);
++            t[k++] = ' ';
++            int_text((int32_t)c, t + k);
+             while (t[k])
+                 k++;
+             t[k++] = '/';
+@@ -611,6 +618,18 @@
+         *span = 100;
+         return;
+     }
++    if (k == 4) {                        /* v30: a track page's ENGINE */
++        int part = page_part(page);
++        if (part < 0) {
++            *t = 0;
++            *pos = *span = 0;
++            return;
++        }
++        str_put(t, 16, ps_track_engine_name(part, ps_track_engine_now(part)));
++        *pos = ps_track_engine_now(part);
++        *span = ps_track_nengines(part) - 1;
++        return;
++    }
+     {
+         int p = page_par(page, k);
+         const ps_param_t *d;
+@@ -688,8 +707,6 @@
+     char t[16];
+     int32_t pos, span;
+     uint32_t since = plat_ms() - ui.turned_at[k];   /* (since its last detent: how fast it turns) */
+-    if (page == PG_GLOBAL && k == 2)    /* (CPU: read only, not lit by a turn; v28: K4 is a live knob now — the WARP amount) */
+-        return;
+     ui.turned_at[k] = plat_ms();
+     ui.redraw = 1;
+     if (page == PG_GLOBAL) {
+@@ -698,6 +715,11 @@
+         else if (k == 1) {
+             set.theme = (uint8_t)clamp(set.theme + d, 0, NTHEME - 1);
+             theme_apply();
++        } else if (k == 2) {             /* v30: PERFORMANCE — FULL / AUTO / ECONOMY, wrapping (session-only) */
++            int v = (ps_perf_now() + (d > 0 ? 1 : -1)) % 3;
++            if (v < 0)
++                v += 3;
++            ps_perf(v);
+         } else if (k == 3) {             /* v28: the WARP amount (0..100, stepped like GLITCH) */
+             int32_t v = clamp(ps_warp_amt_now() + knob_step(since, d, 100) * d, 0, 100);
+             if (v == ps_warp_amt_now())
+@@ -792,6 +814,13 @@
+         if (v == ps_glitch_now())
+             return;
+         ps_glitch((int)v);
++    } else if (k == 4 && page_part(page) >= 0) {   /* v30: a track page's ENGINE — wraps, CORE at 0; a change
++                                                    * crossfades in the render (2 beats), never a cut */
++        int part = page_part(page), n = ps_track_nengines(part);
++        int v = (ps_track_engine_now(part) + (d > 0 ? 1 : -1)) % n;
++        if (v < 0)
++            v += n;
++        ps_track_engine(part, v);
+     } else {
+         int p = page_par(page, k);
+         const ps_param_t *pi = ps_param(p < 0 ? 0 : p);
+@@ -1247,6 +1276,11 @@
+             knob_turn((int)k, e);
+             ui.touched_at = app_ms();
+         }
++    if ((e = plat_enc(EN_K5)) != 0 && page_part(ui.page) >= 0) {   /* v30: the track pages' ENGINE knob (on
++                                                                    * other pages the encoder is drained, unused) */
++        knob_turn(4, e);
++        ui.touched_at = app_ms();
++    }
+     if (keys | btn | ui.keys | ui.btn)
+         ui.touched_at = app_ms();
+     if (keys != ui.keys || btn != ui.btn)
+@@ -1758,20 +1792,34 @@
+     }
+ }
+ 
++int app_knob_window(int page)            /* v30: a track page's strip windows over its five knobs, following
++                                          * the last one turned (the host's selection light uses the same) */
++{
++    int j, last = 0;
++    if (page_part(page) < 0)
++        return 0;
++    for (j = 1; j < 5; j++)
++        if (ui.turned_at[j] > ui.turned_at[last])
++            last = j;
++    return last > 3 ? last - 3 : 0;
++}
++
+ static void draw_knobs(uint32_t now)
+ {
+     char t[16];
+     int32_t i;
+     int page = ui.page;
++    int koff = app_knob_window(page);    /* v30: 0 but on a track page once the ENGINE knob has been turned */
+     cv_begin(240, 60, C_BLACK);
+     draw_rule();
+     for (i = 0; i < 4; i++) {
+         int32_t x = 6 + i * 59, w = 52, pos, span;
+-        int lit = ui.turned_at[i] && now - ui.turned_at[i] < 600u;
+-        const char *name = knob_name(page, (int)i);
++        int ki = (int)i + koff;
++        int lit = ui.turned_at[ki] && now - ui.turned_at[ki] < 600u;
++        const char *name = knob_name(page, ki);
+         if (!name[0])
+             continue;
+-        knob_value(page, (int)i, t, &pos, &span);
++        knob_value(page, ki, t, &pos, &span);
+         cv_text(x, 14, &FONT_XS, name, lit ? C_WHITE : C_GRAY);
+         if (text_w(&FONT_B, t) <= w)         /* (a long name: the narrower; longer still, smaller: ANSWER 1/2) */
+             cv_text(x, 29, &FONT_B, t, lit ? C_WHITE : C_HI);
+@@ -1964,7 +2012,15 @@
+         ui.redraw = 1;
+     }
+     uint32_t shed = shed_at;             /* (the interrupt sets it, maybe after this frame began: ages as signed) */
+-    if (shed && (int32_t)(plat_ms() - shed) > 8000) {   /* lighter no more */
++    if (ps_perf_now() == 2) {            /* v30: PERFORMANCE ECONOMY: the lighter render, held on */
++        if (!ps_shedding())
++            ps_shed(1);
++    } else if (ps_perf_now() == 0) {     /* v30: PERFORMANCE FULL: never lighter (an AUTO shed clears at once) */
++        if (ps_shedding()) {
++            shed_at = 0;
++            ps_shed(0);
++        }
++    } else if (shed && (int32_t)(plat_ms() - shed) > 8000) {   /* lighter no more */
+         if (shed_at == shed) {
+             shed_at = 0;
+             ps_shed(0);
+diff -ruN a/app/dsp/events.c b/app/dsp/events.c
+--- a/app/dsp/events.c	2026-12-08 18:34:39.978953755 +0000
++++ b/app/dsp/events.c	2026-12-08 18:41:43.250595712 +0000
+@@ -263,6 +263,7 @@
+     c->i = (int16_t)i;
+     c->r = *r;
+     c->f = note_hz(r->note + par[P_EV_PITCH]);   /* (PITCH: semitones) */
++    trk_note_in(PART_EVENTS, r->note + par[P_EV_PITCH], level > 1.0f ? 1.0f : level);   /* v30: the bank voice's note */
+     c->bite = bite;
+     c->level = level;
+     ev.fired++;
+diff -ruN a/app/dsp/line.c b/app/dsp/line.c
+--- a/app/dsp/line.c	2026-12-08 18:34:39.979319814 +0000
++++ b/app/dsp/line.c	2026-12-08 18:41:43.250673759 +0000
+@@ -618,6 +618,7 @@
+             fe.hold = (float)(len - 1u);
+         rf_lay(prev, &prev, &len);
+     }
++    trk_note_in(PART_LINE, m.root + s.lift + w->line_oct + ln_note(w, i), ln_acc(i) ? 1.0f : 0.75f);   /* v30 */
+     ln_strike(w, &LNA, s.type[PART_LINE], f, ln_acc(i), !again && ln_slide(w, prev),
+               !again && ln_slide(w, i), mode == LB_OFF ? ((i % 2u) ? 0.15f : -0.15f) : LN_PAN_A, &fe);
+     ps_ui.hits[HIT_LINE]++;
+@@ -790,6 +791,7 @@
+     }
+     fe.bright = bright;
+     LNB.b = 1;
++    trk_note_in(PART_LINE, m.root + s.lift + w->line_oct + note, acc ? 1.0f : 0.75f);   /* v30 */
+     ln_strike(w, &LNB, ty, f, acc, glide_ok, slides, LN_PAN_B, &fe);
+     LNB.dry = shed;                    /* (lighter, two cores: B on, its layer not) */
+ }
+diff -ruN a/app/dsp/psy.c b/app/dsp/psy.c
+--- a/app/dsp/psy.c	2026-12-08 18:34:39.979219463 +0000
++++ b/app/dsp/psy.c	2026-12-08 18:41:43.250807139 +0000
+@@ -782,6 +782,56 @@
+ int ps_warp_amt_now(void) { return fx.warp_amt; }
+ void ps_reverb_amt(int amt) { fx.reverb_amt = (int8_t)(amt < 0 ? 0 : amt > 100 ? 100 : amt); }   /* v29: the BUILD K4 REVERB knob, 0..100, default 35 — a single byte, read per sample in ps_render, so the direct write is safe (the same pattern as ps_warp_amt) */
+ int ps_reverb_amt_now(void) { return fx.reverb_amt; }
++/* v30: per-track ENGINE state (see psy.h). trk_tgt is the performer's
++ * pick; trk_snd the engine the bank voice sounds; trk_f the fade
++ * 0 (core) .. 1 (bank), equal-power over 2 beats; trk_dl how far the
++ * core's one-block delay is engaged (it glides in and out over a
++ * block, so engaging it never jumps); trk_dly the delayed core
++ * (channel 2: the atmos's wash, the line's send). The setters are
++ * direct writes like ps_glitch's — single bytes, one thread. */
++static int8_t trk_tgt[NPART], trk_snd[NPART];
++static float trk_f[NPART], trk_dl[NPART];
++static float trk_dly[NPART][3][TRK_N];
++static const char *const TRK_MELODIC[13] = {"CORE", "VA-VCF", "SIXOP BANK 2", "VIRTUAL ANALOG", "WAVESHAPING",
++                                            "WAVETABLE", "CHORD", "STRING", "WAVE TERRAIN", "MODAL",
++                                            "SIXOP BANK 1", "ADDITIVE", "PHASE DIST"};
++static const char *const TRK_KICK_NAMES[3] = {"CORE", "BASS DRUM", "MODAL"};
++static const char *const TRK_PERC_NAMES[4] = {"CORE", "HI-HAT", "SNARE", "NOISE"};
++int ps_track_nengines(int part) { return part == PART_KICK ? 3 : part == PART_PERC ? 4 : 13; }
++void ps_track_engine(int part, int idx)
++{
++    if (part < 0 || part >= NPART)
++        return;
++    trk_tgt[part] = (int8_t)(idx < 0 ? 0 : idx >= ps_track_nengines(part) ? ps_track_nengines(part) - 1 : idx);
++}
++int ps_track_engine_now(int part) { return part < 0 || part >= NPART ? 0 : trk_tgt[part]; }
++int ps_track_snd(int part) { return part < 0 || part >= NPART ? 0 : trk_snd[part]; }
++const char *ps_track_engine_name(int part, int idx)
++{
++    if (idx < 0)
++        idx = 0;
++    if (part == PART_KICK)
++        return TRK_KICK_NAMES[idx > 2 ? 2 : idx];
++    if (part == PART_PERC)
++        return TRK_PERC_NAMES[idx > 3 ? 3 : idx];
++    return TRK_MELODIC[idx > 12 ? 12 : idx];
++}
++/* v30: one sample of a banked part: the core (through its gliding
++ * one-block delay) crossfaded equal-power with the bank voice the
++ * host rendered for this block (channel 2: the send, from trk_send). */
++static float trk_mix1(int p, int ch, float core, uint32_t i)
++{
++    float d = trk_dly[p][ch][i], f = trk_f[p], bank;
++    trk_dly[p][ch][i] = core;
++    core = core * (1.0f - trk_dl[p]) + d * trk_dl[p];
++    if (f <= 0.0f)
++        return core;
++    bank = ch == 2 ? trk_send[p][i] : trk_buf[p][ch][i];
++    return core * fm_cosf(f * 1.5707963f) + bank * fm_sinf(f * 1.5707963f);
++}
++static int perf_mode = 1;              /* v30: PERFORMANCE — AUTO at boot, as it has always behaved */
++void ps_perf(int mode) { perf_mode = mode < 0 ? 0 : mode > 2 ? 2 : mode; }
++int ps_perf_now(void) { return perf_mode; }
+ int ps_warp_count(int t) { return (t < 0 || t > 2) ? 0 : (int)fx.warp_n[t]; }
+ /* v26: the MIX HOOK track's state (track 7) — level 0..100 (100 = the
+  * v25 mix), mute, voice 0 LUSH + 6 DX7, and the hook bus's
+@@ -1539,6 +1589,7 @@
+             s.b_gate = most;
+     }
+     s.b_inc = note_hz(m.root + s.lift + (turn ? turn : jump)) / PS_SR;
++    trk_note_in(PART_BASS, m.root + s.lift + (turn ? turn : jump), 0.9f);   /* v30: the bank voice's note */
+     ps_ui.hits[HIT_BASS]++;
+ }
+ 
+@@ -2220,6 +2271,20 @@
+     atj.type = s.type[PART_ATMOS];
+     atj.shed = shed;
+     atj.playing = playing;
++    if (playing) {                     /* v30: the atmos's bank voice follows its chord — a new chord strikes
++                                        * it, and every other bar re-strikes it (a pad must not decay away) */
++        static int atm_note = -1;
++        static uint32_t atm_bar = 0xFFFFFFFFu;
++        int note = m.root + s.lift + 24;   /* the chord's root (cf_update's IV[*][0] is 24 either way) */
++        uint32_t bar = tick / TPBAR;
++        if (bar != atm_bar) {
++            atm_bar = bar;
++            if (note != atm_note || bar % 2u == 0u) {
++                atm_note = note;
++                trk_note_in(PART_ATMOS, note, 0.55f);
++            }
++        }
++    }
+ }
+ 
+ /* a block the jobs made, looked over: a value not a number or far out of bounds (the second core misreads on some
+@@ -2472,7 +2537,55 @@
+         if (t0 > 0u)
+             c2_go(0u, t0);
+     }
++    /* v30: the track engines' block prep — the fade state machine,
++     * then the bank voices for this block (the host glue renders
++     * them from last block's strikes). All-CORE: none of this runs
++     * and the render below is the v29e render, untouched. A change
++     * of bank engine goes via core (fade out, swap, fade in). */
++    int trk_act[NPART] = {0};
++    float trk_tf[NPART] = {0};
++    int trk_any = 0;
++    {
++        int p;
++        for (p = 0; p < NPART; p++) {
++            if (trk_tgt[p] != trk_snd[p] && trk_f[p] <= 0.0f)
++                trk_snd[p] = trk_tgt[p];
++            trk_tf[p] = trk_tgt[p] == trk_snd[p] ? (trk_snd[p] != 0 ? 1.0f : 0.0f) : 0.0f;
++            trk_act[p] = trk_tgt[p] != 0 || trk_snd[p] != 0 || trk_f[p] > 0.0f || trk_dl[p] > 0.0f;
++            trk_any |= trk_act[p];
++        }
++    }
++    if (trk_any)
++        trk_prep(n);
+     for (i = 0; i < n; i++) {
++        if (trk_any) {                 /* v30: the fades advance (2 beats) and the delay engages, per sample */
++            int p;
++            float df = 1.0f / (48.0f * (s.tick_len > 1.0f ? s.tick_len : 1.0f)), dd = 1.0f / 256.0f;
++            for (p = 0; p < NPART; p++) {
++                if (!trk_act[p])
++                    continue;
++                if (trk_f[p] < trk_tf[p]) {
++                    trk_f[p] += df;
++                    if (trk_f[p] > trk_tf[p])
++                        trk_f[p] = trk_tf[p];
++                } else if (trk_f[p] > trk_tf[p]) {
++                    trk_f[p] -= df;
++                    if (trk_f[p] < trk_tf[p])
++                        trk_f[p] = trk_tf[p];
++                }
++                if (trk_tgt[p] || trk_snd[p] || trk_f[p] > 0.0f) {
++                    if (trk_dl[p] < 1.0f) {
++                        trk_dl[p] += dd;
++                        if (trk_dl[p] > 1.0f)
++                            trk_dl[p] = 1.0f;
++                    }
++                } else if (trk_dl[p] > 0.0f) {
++                    trk_dl[p] -= dd;
++                    if (trk_dl[p] < 0.0f)
++                        trk_dl[p] = 0.0f;
++                }
++            }
++        }
+         {
+             int k;
+             for (k = 0; k < NG; k++)
+@@ -2499,7 +2612,23 @@
+                 if (s.tick % TPBAR == 0u)          /* the kit, as a bar begins */
+                     kit_step();
+                 s.drift = 0.5f - 0.5f * fm_cosf((float)(s.tick % (16u * TPBAR)) / (float)(16u * TPBAR) * 6.2831853f);
+-                step(w);
++                {   /* v30: the drum timers step() just reset are this tick's strikes (the bank voices'
++                     * notes; the percussion's one voice takes the tick's strongest hit) */
++                    float kt = s.k_t, ht = s.h_t, ot = s.o_t, ct = s.c_t, rt2 = s.r_t, xt = s.x_t;
++                    step(w);
++                    if (s.k_t == 0.0f && kt != 0.0f)
++                        trk_note_in(PART_KICK, m.root + par[P_KICK_TUNE], 1.0f);
++                    if (s.x_t == 0.0f && xt != 0.0f)
++                        trk_note_in(PART_PERC, m.root + 48, 1.0f);
++                    else if (s.c_t == 0.0f && ct != 0.0f)
++                        trk_note_in(PART_PERC, m.root + 26, s.c_v);
++                    else if (s.o_t == 0.0f && ot != 0.0f)
++                        trk_note_in(PART_PERC, m.root + 38, s.o_v);
++                    else if (s.r_t == 0.0f && rt2 != 0.0f)
++                        trk_note_in(PART_PERC, m.root + 40, s.r_v);
++                    else if (s.h_t == 0.0f && ht != 0.0f)
++                        trk_note_in(PART_PERC, m.root + 36, s.h_v);
++                }
+                 s.tick++;
+                 ps_ui.tick = s.tick;
+                 s.next += s.tick_len;
+@@ -2519,6 +2648,10 @@
+         }
+         {
+             float s_kick = kick(dt), s_bass = bass(w, dt), c, l = 0.0f, r = 0.0f, el = 0.0f, er = 0.0f, send, xl, xr;
++            if (trk_act[PART_KICK])   /* v30: a banked kick/bass blends here, before the filter, the duck and the meters */
++                s_kick = trk_mix1(PART_KICK, 0, s_kick, i);
++            if (trk_act[PART_BASS])
++                s_bass = trk_mix1(PART_BASS, 0, s_bass, i);
+             float al = 0.0f, ar = 0.0f, ll = 0.0f, lr = 0.0f, n = noise(), *pg = s.part_g, ml, mr;
+             float dt_e = fm_minf(s.tick_len * (float)ECHO_TICKS[par[P_ECHO_TIME] & 3], (float)(ECHO_N - 2u)), ef;
+             uint32_t d;
+@@ -2545,21 +2678,35 @@
+                 s.p_lp[0] = s.p_lp[1] = 0.0f;
+             l *= pg[PART_PERC];
+             r *= pg[PART_PERC];
++            if (trk_act[PART_PERC]) {   /* v30: a banked percussion blends here (its send and meter follow) */
++                l = trk_mix1(PART_PERC, 0, l, i);
++                r = trk_mix1(PART_PERC, 1, r, i);
++            }
+             el = ebl[i];                   /* the events: a block late, from the second core */
+             er = ebr[i];
++            if (trk_act[PART_EVENTS]) {   /* v30: banked events blend here (a block late, like the core) */
++                el = trk_mix1(PART_EVENTS, 0, el, i);
++                er = trk_mix1(PART_EVENTS, 1, er, i);
++            }
+             send = 0.5f * (el + er) * ev_g * send_g * pg[PART_EVENTS] + perc_g * (l + r) * perc_send;
+             el *= pg[PART_EVENTS];
+             er *= pg[PART_EVENTS];
+             {   /* the line: softer in a break, and more of it into the echo */
+                 float lg = line_g * pg[PART_LINE] * (s.sec == SEC_BREAK ? 0.6f : 1.0f);
+-                send += ln_render(w, dt, &ll, &lr) * lg * (s.sec == SEC_MAIN ? 0.5f : 1.2f) * line_send;
++                float lsend = ln_render(w, dt, &ll, &lr);
+                 if (LNB.t >= 0.0f) {   /* B (LINE 2) */
+                     ln_par_t bp;
+                     bp.wet = cf.lb_wet, bp.k = cf.lb_k, bp.g = cf.lb_g;
+                     bp.dep = cf.lb_dep, bp.inc = cf.lb_inc, bp.am = cf.lb_am;
+-                    send += lb_render(&bp, (float)par[P_LB_LEVEL] / 70.0f, dt, &ll, &lr) * lg *
+-                            (s.sec == SEC_MAIN ? 0.5f : 1.2f) * line_send;
++                    lsend += lb_render(&bp, (float)par[P_LB_LEVEL] / 70.0f, dt, &ll, &lr);
+                 }
++                if (trk_act[PART_LINE]) {   /* v30: banked line blends in the raw domain, its send with it */
++                    float bs = trk_mix1(PART_LINE, 2, lsend, i);
++                    ll = trk_mix1(PART_LINE, 0, ll, i);
++                    lr = trk_mix1(PART_LINE, 1, lr, i);
++                    lsend = bs;
++                }
++                send += lsend * lg * (s.sec == SEC_MAIN ? 0.5f : 1.2f) * line_send;
+                 ll *= lg;
+                 lr *= lg;
+             }
+@@ -2570,9 +2717,18 @@
+                 pk[PART_PERC] = fm_maxf(pk[PART_PERC], perc_g * fm_maxf(fm_fabsf(l), fm_fabsf(r)));
+                 pk[PART_EVENTS] = fm_maxf(pk[PART_EVENTS], ev_g * fm_maxf(fm_fabsf(el), fm_fabsf(er)));
+                 pk[PART_LINE] = fm_maxf(pk[PART_LINE], fm_maxf(fm_fabsf(ll), fm_fabsf(lr)));
+-                send += perc_g * riser(n, &l, &r) * 0.5f + abw[i] * a;
+-                al = abl[i] * a;
+-                ar = abr[i] * a;
++                if (trk_act[PART_ATMOS]) {   /* v30: banked atmos blends here, its wash from the voice */
++                    float aw = trk_mix1(PART_ATMOS, 2, abw[i], i);
++                    al = trk_mix1(PART_ATMOS, 0, abl[i], i);
++                    ar = trk_mix1(PART_ATMOS, 1, abr[i], i);
++                    send += perc_g * riser(n, &l, &r) * 0.5f + aw * a;
++                    al *= a;
++                    ar *= a;
++                } else {
++                    send += perc_g * riser(n, &l, &r) * 0.5f + abw[i] * a;
++                    al = abl[i] * a;
++                    ar = abr[i] * a;
++                }
+                 pk[PART_ATMOS] = fm_maxf(pk[PART_ATMOS], fm_maxf(fm_fabsf(al), fm_fabsf(ar)));
+             }
+             if (s.echo_d < 1.0f)
+diff -ruN a/app/dsp/psy.h b/app/dsp/psy.h
+--- a/app/dsp/psy.h	2026-12-08 18:34:39.979356990 +0000
++++ b/app/dsp/psy.h	2026-12-08 18:41:43.250912497 +0000
+@@ -228,6 +228,43 @@
+  * setter, ps_reverb_amt_now its amount now. */
+ void ps_reverb_amt(int amt);
+ int ps_reverb_amt_now(void);
++/* v30: per-track ENGINE selection — every backing track (KICK, BASS,
++ * PERC, EVENTS, ATMOS, LINE) may swap its own voice (CORE, index 0,
++ * the boot default) for a macro-bank voice by role: the melodic 12
++ * for BASS, LINE, EVENTS and ATMOS; KICK gets BASS DRUM and MODAL;
++ * PERC gets HI-HAT, SNARE and NOISE. Session-only, never saved;
++ * genre picks, DICE re-rolls and AUTO PLAY chapters never touch it —
++ * only the performer does, from the track's own page (K5). A change
++ * crossfades over 2 beats (equal-power cosine) between the core
++ * voice (delayed one block, so the two stay in step) and the bank
++ * voice, which the host renders a block ahead through the glue
++ * below — the same one-block-late path the events part has always
++ * used. With every track on CORE the render is untouched. */
++void ps_track_engine(int part, int idx);
++int ps_track_engine_now(int part);     /* the performer's pick (the fade's target) */
++int ps_track_snd(int part);            /* the engine the bank voice sounds now */
++int ps_track_nengines(int part);
++const char *ps_track_engine_name(int part, int idx);
++/* v30: the bank-voice glue, implemented by the host (part_track.c).
++ * ps_render calls trk_prep once a block while any track is banked;
++ * it renders each banked part's voice for the block into trk_buf
++ * (the part's own level/send are applied by ps_render as it blends,
++ * trk_send being the voice's mono mean for the echo send). The
++ * engine's strike sites call trk_note_in as notes strike; the glue
++ * holds the latest strike per part for the next block. */
++#define TRK_N 256                      /* one render block (ATM_N) */
++extern float trk_buf[6][2][TRK_N];     /* [part][l/r][sample] */
++extern float trk_send[6][TRK_N];
++void trk_prep(uint32_t n);
++void trk_note_in(int part, int note, float vel);
++/* v30: GLOBAL K3 PERFORMANCE — 0 FULL (never shed), 1 AUTO (the
++ * shed as it has always been; the boot default), 2 ECONOMY (shed
++ * held on: the lighter render, one core). Session-only, never
++ * saved — the GLOBAL page's saved slots are the settings record's,
++ * and a performance mode is a mood, not a setting. The CPU %/peak
++ * readout stays on the knob's value beside the setting. */
++void ps_perf(int mode);
++int ps_perf_now(void);
+ /* v26: the MIX HOOK track (track 7) — a host track, not a firmware
+  * part: it has no level parameter, send or meter of its own, so the
+  * host supplies them. Its level is a host gain on the summed hook
+diff -ruN a/base/include/plat.h b/base/include/plat.h
+--- a/base/include/plat.h	2026-12-08 18:34:39.979818232 +0000
++++ b/base/include/plat.h	2026-12-08 18:41:43.251922642 +0000
+@@ -48,7 +48,7 @@
+  * calls the second button SCL, the panel prints SEL) */
+ enum { B_FX, B_SEL, B_ENV, B_LFO, B_EDIT, B_GLO, B_HOME, B_SAVE, B_ARP, B_SEQ, B_PLAY, B_REC,
+        B_OCTDN, B_OCTUP, NB };
+-enum { EN_SELECT, EN_ALGO, EN_PRESET, EN_K1, EN_K2, EN_K3, EN_K4, NE };
++enum { EN_SELECT, EN_ALGO, EN_PRESET, EN_K1, EN_K2, EN_K3, EN_K4, EN_K5, NE };   /* v30: EN_K5 is the track pages' ENGINE knob (host panel only) */
+ 
+ #define NKEYS 27                       /* F3 .. G5 */
+ /* key k by colour: the 16 white keys and the 11 black keys, left to right (initialisers for a uint8_t array) */
