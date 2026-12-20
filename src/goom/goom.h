@@ -37,6 +37,14 @@ guint32 *goom_update (PluginInfo *goomInfo, gint16 data[2][512], int forceMode, 
 /* returns 0 if the buffer wasn't accepted */
 int goom_set_screenbuffer(PluginInfo *goomInfo, void *buffer);
 
+/* wf11 (Warp host patch, patches/wf11-goom-inject.patch): a host
+ * inject callback, invoked inside goom_update on the frame the
+ * zoom filter is ABOUT to read (p1), before the zoom runs — so
+ * whatever the host draws there is warped by the field itself.
+ * NULL (the default) changes nothing. */
+void goom_set_inject_cb(PluginInfo *goomInfo,
+    void (*cb)(Pixel *buf, int width, int height, void *data), void *data);
+
 void goom_close (PluginInfo *goomInfo);
 
 #endif

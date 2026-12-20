@@ -123,6 +123,10 @@ struct _PLUGIN_INFO {
 	Pixel *conv;
   Pixel *outputBuf;
 
+	/* wf11 host inject callback (see goom.h) */
+	void (*inject_cb)(Pixel *buf, int width, int height, void *data);
+	void *inject_data;
+
 	/* state of goom */
 	guint32 cycle;
 	GoomState states[STATES_MAX_NB];

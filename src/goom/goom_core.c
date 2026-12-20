@@ -153,6 +153,15 @@ goom_set_screenbuffer (PluginInfo * goomInfo, void *buffer)
   return 1;
 }
 
+/* wf11: register the host inject callback (see goom.h). */
+void
+goom_set_inject_cb (PluginInfo * goomInfo,
+    void (*cb)(Pixel *buf, int width, int height, void *data), void *data)
+{
+  goomInfo->inject_cb = cb;
+  goomInfo->inject_data = data;
+}
+
 /********************************************
 *                  UPDATE                  *
 ********************************************
@@ -649,6 +658,12 @@ goom_update (PluginInfo * goomInfo, gint16 data[2][512], int forceMode,
     printf ("GOOM: pzfd->mode = %d\n", pzfd->mode);
   }
 #endif
+
+  /* wf11: the host inject — drawn into p1 BEFORE the zoom, so
+   * the field itself warps it (see goom_set_inject_cb). */
+  if (goomInfo->inject_cb)
+    goomInfo->inject_cb (goomInfo->p1, goomInfo->screen.width,
+        goomInfo->screen.height, goomInfo->inject_data);
 
   /* Zoom here ! */
   zoomFilterFastRGB (goomInfo, goomInfo->p1, goomInfo->p2, pzfd,

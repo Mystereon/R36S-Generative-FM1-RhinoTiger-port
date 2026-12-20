@@ -5,8 +5,9 @@
  * if START emits something other than BTN_START, the log shows it
  * here instead of a silent nothing.
  *
- * Reach: the page cycle, one SELECT step past HOOKS (GLOBAL -> VIS
- * -> HOOKS -> CALIB); D-pad left from CALIB goes back to HOOKS, and
+ * Reach: the page cycle, one SELECT step past VIS (GLOBAL -> VIS
+ * -> CALIB; max2frames: the HOOKS page that sat between them is
+ * gone); D-pad left from CALIB goes back to VIS, and
  * any firmware page change closes it (calib_poll, after every
  * app_frame — the same host-page pattern as VIS/HOOKS). It never
  * interferes with normal play: the recorders only watch (they log,
@@ -142,7 +143,7 @@ static void calib_open(void)
     calib_active = 1;
     calib_enter_page = r36s_page_now();
     live_dirty = 1;
-    logmsg("calib: CALIB page on (SELECT right past HOOKS)\n");
+    logmsg("calib: CALIB page on (SELECT right past VIS)\n");
 }
 static void calib_close(void)
 {
@@ -164,57 +165,82 @@ static void calib_clear(void)
     live_dirty = 1;
     logmsg("calib: event list cleared\n");
 }
+/* v28: CALIB no longer consumes D-pad U/D — the idle timeout knob
+ * moved to the GLOBAL page, K1 (v27: it lived here). Returns 0
+ * always, so the turn falls through to the firmware PRESET encoder
+ * (the world), as it did before v27. Kept (rather than deleted
+ * from the ev_key chain) as the page's extension point. */
+static int calib_cycle_enc(int d)
+{
+    (void)d;
+    return 0;
+}
 static void render_calib(void)
 {
-    frect(0, 0, 640, 480, 0x0000);
+    frect(0, 0, 640, 480, r36s_vis_part_col(1, 14));   /* v32: the theme's list plate. v38 (F5): the no-plate fallback is the dim part colour, like the other three host pages (it was plain black) */
+    hostpage_frame();   /* v38 (F5): the framed field, as the firmware pages have */
     /* title row: CALIB + the world name in the firmware's rainbow,
-     * beat count at the right (the VIS/HOOKS chrome). */
+     * beat count at the right (the VIS/HOOKS chrome).
+     * max2frames: the HEADER FRAME (4,4,464,54). */
+    frm_push_clip(4, 4, 464, 54);
     ftext(8, 6, 2, C_TEXT, "CALIB");
     {
         int mx = 8 + ftext_w("CALIB", 2) + 8;
+        ftext(mx, 6, 2, C_DIMT, page_pos_text());   /* v29d: the page-cycle position */
+        mx += ftext_w(page_pos_text(), 2) + 8;
         const char *w = ps_world_name(ps_world_now());
         for (int i = 0; w[i]; i++, mx += 8)
             ftext(mx, 6, 2, r36s_vis_world_col(i), (char[]){ w[i], 0 });
     }
+    el_beat_readout(468, 6);   /* max2frames: the shared BEAT element */
+    ftext(8, 44, 2, C_DIMT, "BUTTON / AXIS DIAGNOSTIC - EVENTS LOGGED");   /* v35: size 2 (was 1); max2tess: shortened to end left of the mini-viz strip */
+    frm_pop();
+    /* max2frames: the EVENTS FRAME (4,58,462,224) — the list is
+     * clipped at the preview frame's edge, as every frame is. */
+    frm_push_clip_box(4, 58, 462, 224);   /* v38 (F5): the event list's frame (rows end at 274) */
+    /* the event list. v36: size 2 (was size 1 at pitch 12) — the
+     * window shows the most recent 11 events (the log's tail is
+     * the diagnostic value; HELD owns y 292, so 11 rows at pitch
+     * 20 from 64 end at 284). The store still holds 18. */
     {
-        char beat[24];
-        snprintf(beat, sizeof beat, "BEAT %u", (unsigned)(r36s_beat_tick() / 24u));
-        ftext(640 - 8 - ftext_w(beat, 2), 6, 2, C_DIMT, beat);
-    }
-    ftext(8, 44, 1, C_DIMT, "BUTTON / AXIS DIAGNOSTIC - EVERY EVENT IS LOGGED (fsync)");
-    /* the event list, oldest at the top. */
-    for (int i = 0; i < calib_nev; i++) {
-        char buf[96];
-        struct calib_ev *e = &calib_evs[i];
-        if (!e->is_abs) {
-            /* a key event */
-            const char *n = calib_key_name(e->code);
-            if (n) snprintf(buf, sizeof buf, "%6u  %-10s %s", (unsigned)e->ms, n, e->value ? "PRESS" : "RELEASE");
-            else snprintf(buf, sizeof buf, "%6u  0x%03x      %s", (unsigned)e->ms, e->code, e->value ? "PRESS" : "RELEASE");
-        } else {
-            const char *n = calib_axis_name(e->code);
-            int centre = e->have ? (e->mn + e->mx) / 2 : 0;
-            snprintf(buf, sizeof buf, "%6u  %-3s %5d  (%d..%d c%d) %s", (unsigned)e->ms,
-                     n ? n : "ABS", e->value, e->mn, e->mx, centre,
-                     e->state == 0 ? "REST" : e->state == 1 ? "+" : "-");
+        int first = calib_nev > 11 ? calib_nev - 11 : 0;
+        for (int i = first; i < calib_nev; i++) {
+            char buf[96];
+            struct calib_ev *e = &calib_evs[i];
+            if (!e->is_abs) {
+                /* a key event */
+                const char *n = calib_key_name(e->code);
+                if (n) snprintf(buf, sizeof buf, "%6u  %-10s %s", (unsigned)e->ms, n, e->value ? "PRESS" : "RELEASE");
+                else snprintf(buf, sizeof buf, "%6u  0x%03x      %s", (unsigned)e->ms, e->code, e->value ? "PRESS" : "RELEASE");
+            } else {
+                const char *n = calib_axis_name(e->code);
+                int centre = e->have ? (e->mn + e->mx) / 2 : 0;
+                snprintf(buf, sizeof buf, "%6u  %-3s %5d  (%d..%d c%d) %s", (unsigned)e->ms,
+                         n ? n : "ABS", e->value, e->mn, e->mx, centre,
+                         e->state == 0 ? "REST" : e->state == 1 ? "+" : "-");
+            }
+            ftext(8, 64 + (i - first) * 20, 2, C_TEXT, buf);
         }
-        ftext(8, 64 + i * 12, 1, C_TEXT, buf);
     }
+    frm_pop();
+    /* max2frames: the STATUS FRAME (4,286,632,94) — full width,
+     * below the preview's bottom edge. */
+    frm_push_clip_box(4, 286, 632, 94);   /* v38 (F5): the held/axes/status block's frame (status ends at 378) */
     /* held keys, then the live axis readout (LX/LY/RX/RY; Z/RZ are
      * the fallback when a layout reports the right stick there). */
     {
         char buf[96];
         int x = 8;
-        ftext(8, 292, 1, C_DIMT, "HELD:");
+        ftext(8, 292, 2, C_DIMT, "HELD:");   /* v35: size 2 (was 1) */
         if (!calib_nheld) {
-            ftext(8 + ftext_w("HELD: ", 1), 292, 1, C_TEXT, "(none)");
+            ftext(8 + ftext_w("HELD: ", 2), 292, 2, C_TEXT, "(none)");
         } else {
             for (int i = 0; i < calib_nheld; i++) {
                 const char *n = calib_key_name(calib_held_code[i]);
                 if (n) snprintf(buf, sizeof buf, "%s ", n);
                 else snprintf(buf, sizeof buf, "0x%03x ", calib_held_code[i]);
-                ftext(x + ftext_w("HELD: ", 1), 292, 1, C_TEXT, buf);
-                x += ftext_w(buf, 1);
+                ftext(x + ftext_w("HELD: ", 2), 292, 2, C_TEXT, buf);
+                x += ftext_w(buf, 2);
             }
         }
     }
@@ -233,14 +259,26 @@ static void render_calib(void)
                          calib_ax_state[i] == 0 ? "REST" : calib_ax_state[i] == 1 ? "+" : "-");
             else
                 snprintf(buf, sizeof buf, "%s -----  (no events yet)", ax_name[a]);
-            ftext(8, 308 + a * 12, 1, C_TEXT, buf);
+            ftext(8, 306 + a * 14, 2, C_TEXT, buf);   /* v35: size 2, pitch 14 (was size 1 at 308 + a*12) */
         }
     }
-    /* v20: play/pause state indicator, above the footer. */
-    play_ind_draw(8, 432, 1);
-    ftext(8, 448, 1, C_DIMT, "D-PAD L/R PAGE   A CLEAR   START+SEL 2x QUIT");   /* v20: two-step quit — press twice */
+    /* v20: play/pause state indicator. v29e: the status row moved
+     * up (432 -> 368) — the unified knob strip owns the bottom
+     * band now; the axes end at ~352, so 368 sits clear of both. */
+    play_ind_draw(8, 368, 2);   /* v36: size 2 (was 1) */
+    /* v24: the genre, right of the play indicator. */
+    genre_status_draw(8 + 8 + ftext_w("PLAYING", 2) + 16, 368, 2);   /* v36: size 2 (was 1) */
+    /* v26: the selected hook, after the genre — x 288 is clear of the longest genre ("GENRE INDUSTRIAL TECHNO*" ends ~272 at size 2) and the longest hook ends ~512. */
+    hook_status_draw(288, 368, 2, 0);   /* v36: size 2 (was 1) */
+    frm_pop();
+    frm_push_clip(4, 442, 632, 13);   /* max2frames: the HINT FRAME */
+    ftext(8, 448, 2, C_DIMT, "D-PAD L/R PAGE   A CLEAR   START+SEL 2x QUIT");   /* v35: size 2 (was 1). v20: two-step quit — press twice (v28: the v27 D-PAD U/D TIMEOUT text is gone — the timeout knob moved to GLOBAL K1) */
+    frm_pop();
+    el_knob_strip();   /* v29e: the frame */
     /* v23: credit line — the CALIB page has the room. Deliberate:
-     * do not remove in the name scrub (see RELEASE-v23.md). */
+     * do not remove in the name scrub (see RELEASE-v23.md).
      * (The 3x5 font has no '&', so this reads "and".) */
-    ftext(8, 464, 1, C_HELD, "WARP - built by Ian and Indigo");
+    frm_push_clip(4, 456, 632, 20);   /* max2frames: the CREDIT FRAME */
+    ftext(8, 462, 2, C_HELD, "WARP - built by Ian and Indigo");   /* v35: size 2 at 462 (was size 1 at 464) */
+    frm_pop();
 }

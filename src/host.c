@@ -2,10 +2,11 @@
  * ucontext fields, which glibc guards behind __USE_GNU. */
 #define _GNU_SOURCE
 
-/* warp-host v23 — the NATIVE RhinoTiger port for the R36S (KNULLI).
+/* warp-host v23 — the NATIVE Warp port for the R36S (KNULLI).
  *
- * v10 deletes the WebAssembly layer entirely. RhinoTiger's own C sources
- * (app/app.c + app/dsp/psy.c, verbatim from hacha/rhinotiger @ 2405ccf,
+ * v10 deletes the WebAssembly layer entirely. The upstream firmware's
+ * own C sources
+ * (app/app.c + app/dsp/psy.c, verbatim from the upstream repo @ 2405ccf,
  * fm1-base @ 968d570) are compiled for aarch64 and linked into this host,
  * which provides the ~15 plat_* functions, the cv_* / lcd_* screen path,
  * key/touch shims over evdev and a file-backed settings store. What v9
@@ -15,7 +16,7 @@
  *  - no .rfm1, no wasm3, no module argument: `./warp-host` alone.
  *  - audio is app_render() in 256-frame blocks, 24-bit (APP_BLOCK), not
  *    the wasm 128-frame path; the 24-bit samples are shifted >> 8 to s16.
- *  - there is no app_tick(): RhinoTiger defines no 1 kHz tick (APP_TICK
+ *  - there is no app_tick(): the firmware defines no 1 kHz tick (APP_TICK
  *    is unset) — the engine advances inside app_render, and plat_ms()
  *    is the real wall clock, so the loop is wall-paced with a 500 ms
  *    render-ahead cap; the ALSA buffer is a jitter cushion, not the clock.
@@ -28,8 +29,8 @@
  *  - settings live in plain files (warp.store0) via
  *    plat_store_load/save; a v9 warp.flash (FMB1) beside the
  *    binary is migrated once, object 0 -> store0, then ignored.
- *    A legacy rhinotiger.store0/1 or rhinotiger.flash is migrated
- *    the same way (v23: the install was renamed Warp).
+ *    Settings files under the pre-Warp legacy names are not
+ *    picked up (v23: the install was renamed Warp).
  *  - the live layer reads the app's real state (r36s_page_is_echo(),
  *    ps_playing(), ps_fx_name()) instead of hunting LED bytes through
  *    a keymap; everything else about it is unchanged (ECHO 4x4 grid,
@@ -67,6 +68,7 @@
 #include <sys/stat.h>
 #include <sys/ucontext.h>
 #include <sys/wait.h>
+#include <sys/utsname.h>   /* reapproach: uname(2) for the env fingerprint (part_main.c) */
 #include <execinfo.h>
 #include <linux/fb.h>
 #include <linux/input.h>
@@ -79,6 +81,8 @@
  * libasound also defines with different types, so the kernel
  * copies are renamed at include time (see below). */
 #include <alsa/asoundlib.h>
+#include <pthread.h>    /* darkos510: the audio writer thread (part_main.c) */
+#include <stdatomic.h>  /* darkos510: the ring's single-producer/single-consumer handoff */
 /* Direct kernel ALSA (v6): the UAPI PCM ioctls. Same package as the
  * DRM headers (<drm/drm.h>), linux-libc-dev — no new dependency.
  * There is no hand-rolled fallback: getting these structs wrong is
@@ -180,6 +184,29 @@
 #include "psy.h"
 #include "r36s.h"
 
+/* v32 (theming v2): the host chrome ink (part_theme.c). C_TEXT /
+ * C_DIMT in the spliced mini-font block are these variables, so
+ * every host surface — strip, page text, live panel — takes the
+ * live theme's colours; ch_sel / ch_border feed the strip's
+ * selected cell and the VIS beat border. (max2frames: the plate
+ * entry points that were declared here are retired with the
+ * plates.) */
+extern uint16_t ch_text, ch_dim, ch_sel, ch_border, ch_band;
+extern int ch_style;
+static void host_theme_poll(void);
+
+/* max2ours (the adoption build): the adopted firmware pages
+ * (part_fw.c, spliced late — after every page part). Declared here
+ * because render_frame() (spliced early) hands the firmware pages
+ * to render_fw_page(), and part_main.c's present cadence asks
+ * fw_pages_active(). fw_adopt_enable() is called once from main(),
+ * after app_ui_init(): it sets the host flag and tells the app to
+ * stop drawing into the LCD (r36s_adopt_pages). */
+static void fw_adopt_enable(void);
+static int fw_adopted(void);
+static void render_fw_page(void);
+static int fw_pages_active(void);
+
 static FILE *g_logf;               /* forward: defined with the log section */
 
 /* crash backtrace: on the R36S a segfault would otherwise be silent.
@@ -268,6 +295,24 @@ static void on_crash(int sig, siginfo_t *si, void *uc)
 }
 
 /* ------------------------------------------------------------------ log --- */
+static uint64_t mono_ns(void);   /* max2diag: the harness clock, defined later in this TU */
+/* max2diag: the logger's own cost (hang diagnosis §3.3) — the max
+ * single fflush+fsync in the current 5 s window, read and reset
+ * by the phase line in part_main.c. The fsync-every-line policy
+ * is NOT changed: the suspect is measured, not touched. */
+static uint64_t logsync_max_ns;
+/* darkos510: snd_pcm_prepare, timed on its own (DIAGNOSIS-510-
+ * AUDIO §8). alsa_prepare_max_ns is the window maximum of the
+ * prepare call ALONE, read and reset by the phase line in
+ * part_main.c beside "write" — pre-darkos510 a prepare inside
+ * alsa_write_nb hid inside that call's whole-body "write"
+ * timer, which is why the dArkOS 5.10 stall reported under the
+ * name "write" while writei itself never waited. The helpers
+ * are defined in the ALSA layer below; every prepare in the
+ * binary (libasound and raw-fd alike) routes through them. */
+static uint64_t alsa_prepare_max_ns;
+static int alsa_prepare_timed(snd_pcm_t *p);
+static int alsa_prepare_fd_timed(int fd);
 static void logmsg(const char *fmt, ...)
 {
     va_list ap;
@@ -278,7 +323,7 @@ static void logmsg(const char *fmt, ...)
      * is unknown. Log lines are infrequent (startup, drift windows,
      * heartbeat, live presses), so a per-line fsync is affordable and
      * guarantees each line is on the SD card before we continue. */
-    if (g_logf) { vfprintf(g_logf, fmt, ap); fflush(g_logf); fsync(fileno(g_logf)); }
+    if (g_logf) { vfprintf(g_logf, fmt, ap); uint64_t lt0 = mono_ns(); fflush(g_logf); fsync(fileno(g_logf)); lt0 = mono_ns() - lt0; if (lt0 > logsync_max_ns) logsync_max_ns = lt0; }
     va_end(ap);
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
@@ -316,6 +361,8 @@ static uint32_t buttons_want;         /* v18: the true pressed state (hardware/s
 static uint32_t keys_held;            /* held: bit k = key k (0 = F3) */
 static uint8_t key_vel[NKEYS];        /* velocity of each key's last press */
 static int32_t enc_acc[NE];           /* detents since plat_enc last drained them */
+/* v24: key-follow ROOT-knob yield — defined in part_hooks.c (below). */
+static void hook_follow_root_hold(int k);
 static int32_t panel_master_v = 4096; /* MASTER 0..4096 (v9: 0..1023; v10 full scale) */
 
 static void panel_press_button(int label)
@@ -370,6 +417,10 @@ static void panel_enc(int role, int32_t detents)
 {
     if (role < 0 || role >= NE) return;
     enc_acc[role] += detents;
+    /* v24: a ROOT-knob turn yields to the user for 32 bars (the
+     * follow re-asserts only after the hold expires). Only K1..K4
+     * turns can be the ROOT knob; the setter checks the name. */
+    if (role >= E_K1 && role <= E_K4) hook_follow_root_hold(role - E_K1);
 }
 static void panel_master(int32_t v)
 {
@@ -563,21 +614,14 @@ int plat_store_size(uint32_t obj)
 }
 int plat_store_room(void) { return (int)PLAT_STORE_MAX; }
 
-/* --- v9 flash migration + v23 legacy-store migration: the live
- * store is warp.store0/1 beside the binary. A v9 warp.flash (FMB1:
- * magic "FMB1", count, length, per-object (number, length, bytes),
- * CRC-32 — see base/host/rfm1.c rf_store_in) beside the binary has
- * its object 0 (OBJ_SETTINGS, the same settings_t the native app
- * reads) copied into warp.store0 once. After that the .flash is
- * ignored: the native store is the live one.
- * v23: the install was renamed from RhinoTiger to Warp, so the
- * migration also accepts the old names. If warp.store0 is absent
- * and a legacy rhinotiger.store0 is beside the binary, it is copied
- * to warp.store0 (and rhinotiger.store1 to warp.store1) — a v22
- * install keeps its settings with no user action. Failing that, a
- * legacy rhinotiger.flash is read the same way as warp.flash, and
- * on a successful migration it is copied to warp.flash so the
- * folder is self-consistent afterwards. Runs before app_init. --- */
+/* --- v9 flash migration: the live store is warp.store0/1 beside
+ * the binary. A v9 warp.flash (FMB1: magic "FMB1", count, length,
+ * per-object (number, length, bytes), CRC-32 — see base/host/
+ * rfm1.c rf_store_in) beside the binary has its object 0
+ * (OBJ_SETTINGS, the same settings_t the native app reads) copied
+ * into warp.store0 once. After that the .flash is ignored: the
+ * native store is the live one. Settings files under the pre-Warp
+ * legacy names are not picked up. Runs before app_init. --- */
 static uint32_t store_crc32(const uint8_t *p, uint32_t n)
 {
     uint32_t c = ~0u;
@@ -592,24 +636,6 @@ static uint32_t store_get32(const uint8_t *p)
 {
     return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
-static int copy_file(const char *src, const char *dst)
-{
-    FILE *in = fopen(src, "rb");
-    if (!in) return -1;
-    FILE *out = fopen(dst, "wb");
-    if (!out) { fclose(in); return -1; }
-    uint8_t buf[4096];
-    size_t n;
-    int ok = 0;
-    while ((n = fread(buf, 1, sizeof buf, in)) > 0) {
-        if (fwrite(buf, 1, n, out) != n) { ok = -1; break; }
-    }
-    if (ferror(in)) ok = -1;
-    fclose(in);
-    if (fclose(out) != 0) ok = -1;
-    if (ok != 0) remove(dst);
-    return ok;
-}
 static void migrate_v9_flash(void)
 {
     char spath[600];
@@ -618,33 +644,10 @@ static void migrate_v9_flash(void)
         logmsg("store: settings file present, v9 flash ignored\n");
         return;
     }
-    /* v23: legacy store — a v22 install's rhinotiger.store0/1 carry
-     * over to warp.store0/1, so the settings survive the rename
-     * with no user action. */
-    char legacy[600];
-    snprintf(legacy, sizeof legacy, "%s/rhinotiger.store0", store_dir);
-    if (access(legacy, F_OK) == 0) {
-        if (copy_file(legacy, spath) == 0) {
-            logmsg("store: migrated legacy rhinotiger.store0 -> warp.store0\n");
-            char legacy1[600], spath1[600];
-            snprintf(legacy1, sizeof legacy1, "%s/rhinotiger.store1", store_dir);
-            snprintf(spath1, sizeof spath1, "%s/warp.store1", store_dir);
-            if (access(legacy1, F_OK) == 0 && copy_file(legacy1, spath1) == 0)
-                logmsg("store: migrated legacy rhinotiger.store1 -> warp.store1\n");
-            return;
-        }
-        logmsg("store: could not copy legacy rhinotiger.store0, continuing\n");
-    }
-    /* v9 flash: warp.flash first, then the legacy rhinotiger.flash. */
+    /* v9 flash: warp.flash beside the binary. */
     char fpath[600];
     snprintf(fpath, sizeof fpath, "%s/warp.flash", store_dir);
-    int legacy_flash = 0;
     FILE *f = fopen(fpath, "rb");
-    if (!f) {
-        snprintf(fpath, sizeof fpath, "%s/rhinotiger.flash", store_dir);
-        f = fopen(fpath, "rb");
-        legacy_flash = 1;
-    }
     if (!f) {
         logmsg("store: no v9 flash file, fresh settings\n");
         return;
@@ -679,15 +682,6 @@ static void migrate_v9_flash(void)
         if (obj == OBJ_SETTINGS) {
             if (plat_store_save(OBJ_SETTINGS, buf + pos + 8, l) == 0) {
                 logmsg("store: migrated v9 flash object 0 (%u bytes) — settings carried over\n", l);
-                /* v23: a legacy rhinotiger.flash that migrated is
-                 * copied to warp.flash, so the folder is
-                 * self-consistent afterwards. */
-                if (legacy_flash) {
-                    char wpath[600];
-                    snprintf(wpath, sizeof wpath, "%s/warp.flash", store_dir);
-                    if (copy_file(fpath, wpath) == 0)
-                        logmsg("store: legacy rhinotiger.flash copied to warp.flash\n");
-                }
             }
             free(buf);
             return;
@@ -859,7 +853,7 @@ static void sleep_restore(void)
  * face buttons to punch FX / throw one-shots live, on top of the
  * generative engine.
  *
- * What the app gives us (RhinoTiger app/app.c, app/dsp/fx.c):
+ * What the app gives us (the app's app/app.c, app/dsp/fx.c):
  *  - grid_mode() is true on the ECHO page (FX button): the 16 white keys
  *    (F3..G5) become the FX grid in 4 rows REPEAT / FILTER / SPACE /
  *    MOTION; ps_fx(id,1) on key down, ps_fx(id,0) on key up — held = on.
@@ -892,21 +886,26 @@ static int live_dirty = 1;               /* live panel needs redraw */
 /* v13: knob select. The selected knob is the one the left stick's X
  * axis drives in MACRO mode; its name is drawn in red on the
  * firmware's knob row by render_live() below. Default K1. */
-static int knob_sel;                     /* 0..3 = K1..K4 */
+static int knob_sel;                     /* 0..4 = K1..K5 (K5: a track page's ENGINE) */
 static void knob_select_log(void)
 {
+    if (knob_sel >= r36s_knob_count())   /* a page with fewer knobs than the last */
+        knob_sel = 0;
+    r36s_note_knob_sel(knob_sel);   /* v36: push the selection into the unity layer so the firmware strip's window (app_knob_window) keeps the selected knob on-strip before it is turned */
     const char *name = r36s_knob_name(knob_sel);
     logmsg("knob: selected K%d %s\n", knob_sel + 1, name && name[0] ? name : "(none)");
 }
 static void knob_select_next(void)
 {
-    knob_sel = (knob_sel + 1) % 4;
+    if (knob_sel >= r36s_knob_count()) knob_sel = r36s_knob_count() - 1;
+    knob_sel = (knob_sel + 1) % r36s_knob_count();
     live_dirty = 1;
     knob_select_log();
 }
 static void knob_select_prev(void)
 {
-    knob_sel = (knob_sel + 3) % 4;
+    if (knob_sel >= r36s_knob_count()) knob_sel = 0;
+    knob_sel = (knob_sel + r36s_knob_count() - 1) % r36s_knob_count();
     live_dirty = 1;
     knob_select_log();
 }
@@ -1003,10 +1002,75 @@ static int font_idx(char c)
 
 /* the full 640x480 frame, RGB565: LCD x2 on the left, live panel right */
 static uint16_t frame640[640 * 480];
+static int idle_active;   /* tentative: merges with part_vis.c's definition */
+/* max2frames: the frame stack. frm_ox/oy: the current frame's
+ * absolute origin (origins accumulate down the stack).
+ * frm_lx/ty/rx/by: the current frame's absolute clip — its own
+ * rect cut by every ancestor's, so containment is inherited. */
+#define FRM_DEPTH_MAX 8
+static int frm_depth;
+static int frm_ox[FRM_DEPTH_MAX], frm_oy[FRM_DEPTH_MAX];
+static int frm_lx[FRM_DEPTH_MAX], frm_ty[FRM_DEPTH_MAX];
+static int frm_rx[FRM_DEPTH_MAX], frm_by[FRM_DEPTH_MAX];
 static void fpx(int x, int y, uint16_t c)
 {
+    if (frm_depth > 0) {
+        int d = frm_depth - 1;
+        x += frm_ox[d];
+        y += frm_oy[d];
+        if (x < frm_lx[d] || x >= frm_rx[d] ||
+            y < frm_ty[d] || y >= frm_by[d]) return;
+    }
     if ((unsigned)x < 640u && (unsigned)y < 480u) frame640[y * 640 + x] = c;
 }
+/* open a frame at (x, y, w, h) in the current frame's
+ * coordinates: drawing inside it is LOCAL (0..w, 0..h) and
+ * clipped to the frame's rect, intersected with the parent's
+ * clip. The frame's chrome (a themed border) is drawn by
+ * frm_push_box, not here — a plain push is pure geometry. */
+static void frm_push(int x, int y, int w, int h)
+{
+    if (frm_depth >= FRM_DEPTH_MAX) return;
+    int d = frm_depth;
+    int ax = (d ? frm_ox[d - 1] : 0) + x;
+    int ay = (d ? frm_oy[d - 1] : 0) + y;
+    int pl = d ? frm_lx[d - 1] : 0, pt = d ? frm_ty[d - 1] : 0;
+    int pr = d ? frm_rx[d - 1] : 640, pb = d ? frm_by[d - 1] : 480;
+    frm_ox[d] = ax; frm_oy[d] = ay;
+    frm_lx[d] = ax > pl ? ax : pl;
+    frm_ty[d] = ay > pt ? ay : pt;
+    frm_rx[d] = ax + w < pr ? ax + w : pr;
+    frm_by[d] = ay + h < pb ? ay + h : pb;
+    if (frm_rx[d] < frm_lx[d]) frm_rx[d] = frm_lx[d];
+    if (frm_by[d] < frm_ty[d]) frm_by[d] = frm_ty[d];
+    frm_depth++;
+}
+/* open a CONTAINMENT frame: same clip discipline, but the
+ * origin does not move — the element inside keeps the parent's
+ * coordinates and simply cannot draw outside the rect. The
+ * legacy renderers (the adopted firmware pages, the live
+ * panel) are framed this way: their geometry is unchanged,
+ * their containment is now structural. */
+static void frm_push_clip(int x, int y, int w, int h)
+{
+    if (frm_depth >= FRM_DEPTH_MAX) return;
+    int d = frm_depth;
+    int pox = d ? frm_ox[d - 1] : 0, poy = d ? frm_oy[d - 1] : 0;
+    int pl = d ? frm_lx[d - 1] : 0, pt = d ? frm_ty[d - 1] : 0;
+    int pr = d ? frm_rx[d - 1] : 640, pb = d ? frm_by[d - 1] : 480;
+    frm_ox[d] = pox; frm_oy[d] = poy;
+    frm_lx[d] = x > pl ? x : pl;
+    frm_ty[d] = y > pt ? y : pt;
+    frm_rx[d] = x + w < pr ? x + w : pr;
+    frm_by[d] = y + h < pb ? y + h : pb;
+    if (frm_rx[d] < frm_lx[d]) frm_rx[d] = frm_lx[d];
+    if (frm_by[d] < frm_ty[d]) frm_by[d] = frm_ty[d];
+    frm_depth++;
+}
+static void frm_pop(void) { if (frm_depth > 0) frm_depth--; }
+/* frm_push_box — a frame with its themed chrome border — lives
+ * in part_elem.c with the elements: it needs fborder and the
+ * theme chrome, which are both defined after this splice. */
 static void frect(int x, int y, int w, int h, uint16_t c)
 {
     for (int j = 0; j < h; j++)
@@ -1036,48 +1100,63 @@ static int ftext_w(const char *s, int sc) { return (int)strlen(s) * 4 * sc - sc;
 static uint16_t dim565(uint16_t c) { return (uint16_t)((c >> 1) & 0x7BEF); }
 
 #define C_BG    0x0841u
-#define C_TEXT  0xFFFFu
-#define C_DIMT  0x8410u
+#define C_TEXT  ch_text   /* v32: the live theme's text ink (part_theme.c) */
+#define C_DIMT  ch_dim    /* v32: the live theme's dim ink (part_theme.c) */
 #define C_HELD  0xFDE0u   /* amber: held (momentary) */
 #define C_LATCH 0x07E0u   /* green: latched */
 static const uint16_t ROW_COL[4] = { 0xF800u, 0x07FFu, 0xF81Fu, 0xFFE0u };
-/* v20: play/pause indicator shapes + the two-step quit. The shapes
- * are shared by the live panel (render_live, below) and the VIS /
- * HOOKS / CALIB info blocks (part_vis.c / part_hooks.c /
- * part_calib.c, later in this file), so they live here, next to
- * frect/fborder/ftext. */
-static void ftri(int x, int y, int w, int h, uint16_t c)
+/* v20: the play/pause indicator + the two-step quit. The
+ * indicator is shared by the live panel (render_live, below) and
+ * the VIS / HOOKS / CALIB info blocks (part_vis.c / part_hooks.c /
+ * part_calib.c, later in this file), so it lives here, next to
+ * frect/fborder/ftext.
+ * v32 (Ian): the indicator is HER — the flagship's dancer, tiny,
+ * standing in the old glyph's spot (the green triangle and the
+ * red disc are retired). Her points are dancer_frames.h's own,
+ * included here so this early code can reach them (part_vis.c
+ * no longer includes the header itself). */
+#include "dancer_frames.h"
+static void fseg(int x0, int y0, int x1, int y1, uint16_t c)
 {
-    /* filled right-pointing triangle: vertical left edge, apex at
-     * mid-height on the right (the "play" glyph). */
-    for (int i = 0; i < h; i++) {
-        int d = 2 * i - (h - 1);
-        if (d < 0) d = -d;
-        int ww = 1 + ((w - 1) * ((h - 1) - d)) / (h - 1);
-        frect(x, y + i, ww, 1, c);
-    }
+    /* one segment of the tiny dancer's outline. */
+    int dx = x1 - x0, dy = y1 - y0;
+    int ax = dx < 0 ? -dx : dx, ay = dy < 0 ? -dy : dy;
+    int steps = ax > ay ? ax : ay;
+    if (steps < 1) steps = 1;
+    for (int i = 0; i <= steps; i++)
+        frect(x0 + dx * i / steps, y0 + dy * i / steps, 1, 1, c);
 }
-static void fdisc(int x, int y, int r, uint16_t c)
-{
-    /* filled disc of radius r centred on (x, y) (the "stop" glyph). */
-    for (int dy = -r; dy <= r; dy++) {
-        int hw = (int)sqrtf((float)(r * r - dy * dy));
-        frect(x - hw, y + dy, 2 * hw + 1, 1, c);
-    }
-}
-/* v20: the play/pause state indicator — a green triangle + PLAYING
- * while the engine plays, a red circle + STOPPED while it rests.
- * Drawn in the shared info block on every page (live panel, VIS,
- * HOOKS, CALIB). The state is the engine's own ps_playing(). */
+/* the play indicator: while the engine plays she dances — loop A
+ * morphing beat-locked exactly as in DANCER mode (one loop per
+ * 8 beats, off the same r36s_beat_tick) — in the latch green;
+ * while it rests she freezes on loop A's wide T-step frame in
+ * the stop red. The PLAYING / STOPPED word stays beside her:
+ * colour, motion and text all say the same thing. She stands
+ * 14*sc tall (28 px at the usual scale 2, 14 at scale 1), feet
+ * on the old glyph's baseline, so no call site moves. The state
+ * is the engine's own ps_playing(). */
 static void play_ind_draw(int x, int y, int sc)
 {
-    if (ps_playing()) {
-        ftri(x, y + 1, 5 * sc, 6 * sc, C_LATCH);
-        ftext(x + 8 * sc, y, sc, C_LATCH, "PLAYING");
-    } else {
-        fdisc(x + 3 * sc, y + 3 * sc + 1, 3 * sc, 0xF800u);
-        ftext(x + 8 * sc, y, sc, 0xF800u, "STOPPED");
+    int playing = ps_playing();
+    uint16_t c = playing ? C_LATCH : 0xF800u;
+    const uint8_t *data = dfr_loops[0].data;
+    int nfr = dfr_loops[0].frames;
+    float fpos = playing ? (float)(r36s_beat_tick() % 48u) / 48.0f * (float)nfr : 4.0f;
+    int k0 = (int)fpos, k1 = (k0 + 1) % nfr;
+    float fr = fpos - (float)k0;
+    int H = 14 * sc, base = y + 6 * sc + 1;
+    float S = (float)H / (float)DFR_BOX_H;
+    int px0 = 0, py0 = 0;
+    for (int p = 0; p <= DFR_POINTS; p++) {
+        const uint8_t *a = data + (k0 * DFR_POINTS + (p % DFR_POINTS)) * 2;
+        const uint8_t *b = data + (k1 * DFR_POINTS + (p % DFR_POINTS)) * 2;
+        float bx = (float)a[1] + ((float)b[1] - (float)a[1]) * fr;
+        float by = (float)a[0] + ((float)b[0] - (float)a[0]) * fr;
+        int sx = x + (int)(bx * S), sy = base - H + (int)(by * S);
+        if (p) fseg(px0, py0, sx, sy, c);
+        px0 = sx; py0 = sy;
     }
+    ftext(x + 12 * sc, y, sc, c, playing ? "PLAYING" : "STOPPED");
 }
 /* v20: two-step quit (KNULLI's normal flow). Holding START+SELECT
  * together arms a confirmation instead of quitting at once: the
@@ -1130,30 +1209,57 @@ static void quit_confirm_draw(void)
 }
 /* REPEAT red, FILTER cyan, SPACE magenta, MOTION yellow */
 
+/* v24-p1: the MACRO track's status line in the shared info block (part_macro.c, below). */
+static void macro_status_draw(int x, int y, int sc);
+/* v26: the selected hook's status line in the shared info block (part_hooks.c, below). */
+static void hook_status_draw(int x, int y, int sc, int maxw);
+/* v29d: the page-cycle position (part_hooks.c, below), the GLOBAL
+ * engine label (part_macro.c, below) and the CONTROLS page
+ * (part_controls.c, below) — the same tentative-decl pattern. */
+static const char *page_pos_text(void);
+static void page_pos_draw(int x, int y, int sc);
+static void macro_engine_label_draw(int x, int y, int sc);
+static int controls_active;
+static void render_controls(void);
+static void controls_open(void);
+static void controls_close(void);
+/* v29e: the unified lower knob strip (part_vis.c, below), the
+ * strip's page cells and the DICE SIDES adjust (part_macro.c,
+ * below) and the VIS CYCLE state (part_idle.c, below) — the same
+ * tentative-decl pattern. */
+static void knob_strip_draw(void);
+static void el_fw_field(void);    /* max2frames: the FIELD frame (part_elem.c) */
+static void el_fw_panel(void);    /* max2frames: the PANEL frame (part_elem.c) */
+static int host_strip_cell(int k, const char **nm, char *val, int valn, int *sel);
+static int vis_cycle_on(void);
+static void vis_cycle_toggle(void);
+static int dice_sides_adjust(int d);
 static void render_live(void)
 {
     int active = live_grid_active();
-    frect(480, 0, 160, 480, C_BG);
-    ftext(486, 6, 2, C_TEXT, live_mode == LIVE_GRID ? "LIVE GRID" : "LIVE MACRO");
-    ftext(486, 20, 1, active ? C_LATCH : C_DIMT, "ECHO");
+    /* max2frames: no plate call — el_fw_panel painted the panel's ground */
+    /* max2tess: the panel starts beneath the mini-viz strip */
+    ftext(486, 134, 2, C_TEXT, live_mode == LIVE_GRID ? "LIVE GRID" : "LIVE MACRO");
+    ftext(578, 137, 1, active ? C_LATCH : C_DIMT, "ECHO");
     if (live_playing())
-        ftext(540, 20, 1, C_LATCH, "PLAY");
-    /* the 4x4 FX grid: cells 36x36, pitch 40, x 482..638, y 36..192 */
+        ftext(610, 137, 1, C_LATCH, "PLAY");
+    /* the 4x4 FX grid: cells 27x27, pitch 31 (x pitch stays 40),
+     * x 482..629, y 150..270 — max2tess: squashed under the strip */
     for (int id = 0; id < 16; id++) {
-        int cx = 482 + (id % 4) * 40, cy = 36 + (id / 4) * 40;
+        int cx = 482 + (id % 4) * 40, cy = 150 + (id / 4) * 31;
         uint16_t fill = active ? dim565(ROW_COL[id / 4]) : 0x18C3u;
         if (active && (live_latched[id] || live_held(id)))
             fill = ROW_COL[id / 4];
-        frect(cx, cy, 36, 36, fill);
+        frect(cx, cy, 27, 27, fill);
         if (live_held(id))
             fborder(cx, cy, 36, 36, 2, C_HELD);
         else if (live_latched[id])
             fborder(cx, cy, 36, 36, 2, C_LATCH);
         if (id == live_cursor)
-            fborder(cx - 2, cy - 2, 40, 40, 2, C_TEXT);
+            fborder(cx - 2, cy - 2, 31, 31, 2, C_TEXT);
         char num[3];
         snprintf(num, sizeof num, "%d", id + 1);
-        ftext(cx + (36 - ftext_w(num, 2)) / 2, cy + 13, 2,
+        ftext(cx + (27 - ftext_w(num, 2)) / 2, cy + 8, 2,
               active ? C_TEXT : C_DIMT, num);
     }
     /* readout: cell under the cursor + its state */
@@ -1163,30 +1269,30 @@ static void render_live(void)
                        : live_latched[live_cursor] ? "LATCH" : "";
         snprintf(buf, sizeof buf, "%02d %s %s", live_cursor + 1,
                  ps_fx_name(live_cursor), st);
-        ftext(486, 200, 2, active ? C_TEXT : C_DIMT, buf);
+        ftext(486, 276, 2, active ? C_TEXT : C_DIMT, buf);
     }
     /* one-shot strip: A/B/X/Y, the white keys F3/G3/A3/B3 */
-    ftext(486, 218, 1, C_DIMT, "ONE-SHOT");
+    ftext(486, 290, 1, C_DIMT, "ONE-SHOT");
     static const char *const FACE_L[4] = { "A", "B", "X", "Y" };
     static const char *const KEYNAME[4] = { "F3", "G3", "A3", "B3" };
     for (int s = 0; s < 4; s++) {
         int bx = 482 + s * 40;
         int down = live_src_active[s];
-        frect(bx, 226, 36, 30, down ? C_TEXT : 0x18C3u);
+        frect(bx, 298, 36, 24, down ? C_TEXT : 0x18C3u);
         uint16_t tc = down ? 0x0000u : C_TEXT;
-        ftext(bx + (36 - ftext_w(FACE_L[s], 2)) / 2, 229, 2, tc, FACE_L[s]);
-        ftext(bx + (36 - ftext_w(KEYNAME[s], 1)) / 2, 244, 1, tc, KEYNAME[s]);
+        ftext(bx + (36 - ftext_w(FACE_L[s], 2)) / 2, 301, 2, tc, FACE_L[s]);
+        ftext(bx + (36 - ftext_w(KEYNAME[s], 1)) / 2, 312, 1, tc, KEYNAME[s]);
     }
-    /* hints */
-    int hy = 266;
-    ftext(486, hy, 2, C_DIMT, live_grid_active() ? (live_mode == LIVE_GRID ? "L-STICK GRID" : "L-STICK PUNCH") : r36s_page_is_line_seq() ? "L-STICK STYLE" : "L-STICK PUNCH");   /* v19: the left stick is page-dependent */
-    ftext(486, hy += 12, 2, C_DIMT, "R-STICK KNOB");   /* v19: right stick Y drives the selected knob */
-    ftext(486, hy += 12, 2, C_DIMT, live_mode == LIVE_GRID ? "L3 MACRO" : "L3 GRID");
-    ftext(486, hy += 12, 2, C_DIMT, "R3 ECHO PAGE");
-    ftext(486, hy += 12, 2, C_DIMT, "A PUNCH CELL");
-    ftext(486, hy += 12, 2, C_DIMT, "CLICK LATCH");
-    ftext(486, hy += 12, 2, C_DIMT, "HOLD MOMENT");
-    ftext(486, hy += 12, 2, C_DIMT, "START+SEL 2x QUIT");   /* v20: two-step quit — press twice */
+    /* hints — max2tess: two size-1 columns of four in the room
+     * the squash left above the KNOB line; same eight hints */
+    ftext(486, 330, 1, C_DIMT, live_grid_active() ? "L-STICK GRID" : r36s_page_is_line_seq() ? "L-STICK STYLE" : "L-STICK NAV");   /* v38 (F6): GRID cursor / LINE_SEQ style / navigation elsewhere */
+    ftext(486, 341, 1, C_DIMT, "R-STICK KNOB");   /* v19: right stick Y drives the selected knob */
+    ftext(486, 352, 1, C_DIMT, live_mode == LIVE_GRID ? "L3 MACRO" : "L3 GRID");
+    ftext(486, 363, 1, C_DIMT, "R3 ECHO PAGE");
+    ftext(566, 330, 1, C_DIMT, "A PUNCH CELL");
+    ftext(566, 341, 1, C_DIMT, "CLICK LATCH");
+    ftext(566, 352, 1, C_DIMT, "HOLD MOMENT");
+    ftext(566, 363, 1, C_DIMT, "START+SEL 2x QUIT");   /* v20: two-step quit — press twice */
     /* v13: which knob L2/R2 has chosen (its name in red, matching the
      * knob row above) — also visible when the row overlay cannot draw
      * (logo up, or the knob has no name on this page). */
@@ -1194,15 +1300,33 @@ static void render_live(void)
         char kb[16];
         const char *kname = r36s_knob_name(knob_sel);
         snprintf(kb, sizeof kb, "KNOB K%d ", knob_sel + 1);
-        ftext(486, hy += 12, 2, C_DIMT, kb);
+        ftext(486, 370, 1, C_DIMT, kb);   /* max2tess: size 1, above the TYPE line */
         if (kname && kname[0])
-            ftext(486 + ftext_w(kb, 2), hy, 2, 0xF800u, kname);
+            ftext(486 + ftext_w(kb, 1), 370, 1, 0xF800u, kname);
     }
+    /* v35: the current track's TYPE and ENGINE, permanently on
+     * view on the track pages (see the note in
+     * assemble_host.py): the small label rides the size-2 name's
+     * line, so the pair takes two lines, not four. */
+    {
+        static const int pg_part[17] = { -1, -1, -1, -1, -1,
+            0, 1, 2, 4, 5, 3, -1, -1, -1, -1, -1, -1 };   /* KICK BASS PERC EVENTS ATMOS LINE -> PART_* */
+        int pg = r36s_page_now();
+        if (pg >= 0 && pg < 17 && pg_part[pg] >= 0) {
+            int part = pg_part[pg];
+            ftext(486, 379, 1, C_DIMT, "TYPE");
+            ftext(486 + ftext_w("TYPE ", 1), 376, 2, C_TEXT, ps_type_name(part, ps_type_now(part)));
+            ftext(486, 393, 1, C_DIMT, "ENGINE");
+            ftext(486 + ftext_w("ENGINE ", 1), 390, 2, C_TEXT, ps_track_engine_name(part, ps_track_engine_now(part)));
+        }
+    }
+    /* v24-p1: the MACRO track's state, visible from any firmware page. */
+    macro_status_draw(486, 410, 1);   /* v35: 398 -> 410, under the TYPE/ENGINE pair */
     int nlat = 0;
     for (int i = 0; i < 16; i++) nlat += live_latched[i] ? 1 : 0;
     char lb[16];
     snprintf(lb, sizeof lb, "LATCHED %d", nlat);
-    ftext(486, 460, 1, C_DIMT, lb);
+    ftext(486, 460, 2, C_DIMT, lb);   /* v35: size 2 (was 1) */
     /* v18: battery, above the LATCHED count (nothing when there is no
      * battery node — qemu, or a powered device). */
     {
@@ -1232,8 +1356,9 @@ static void render_live(void)
         r36s_expect("held", &held);
         if (!held) {
             const char *kname = r36s_knob_name(knob_sel);
-            if (kname && kname[0]) {
-                int kx = 12 + knob_sel * 118;
+            int kcell = knob_sel - r36s_knob_window();   /* v30: the strip's window on a track page */
+            if (kname && kname[0] && kcell >= 0 && kcell < 4) {
+                int kx = 12 + kcell * 118;
                 int kw = 118;
                 if (kx + kw > 480) kw = 480 - kx;
                 frect(kx, 388, kw, 26, 0x0000u);
@@ -1258,8 +1383,63 @@ static int calib_active;
 static void render_calib(void);
 static void calib_open(void);
 static void calib_close(void);
+/* v24-p1: MACRO + DICE pages (part_macro.c, below) — the same
+ * tentative-decl pattern; GENRE is part 3's page (a weak symbol,
+ * not declared here). */
+static int macro_active;
+static int dice_active;
+static void render_macro(void);
+static void render_dice(void);
+static void macro_open(void);
+static void dice_open(void);
+static int macro_select_enc(int d);
+static int dice_select_enc(int d);
+/* max2: the TESSERACT page (part_tess.c, below) and the page
+ * framework's present-time compose + scaled present
+ * (part_frame.c, below) — the same tentative-decl pattern. */
+static int tess_active;
+static void render_tess(void);
+static void tess_open(void);
+static int scope_active;   /* wf11: the OSCILLOSCOPE page (part_scope.c, below) */
+static void render_scope(void);
+static void scope_open(void);
+static int scope_fn(int press, int release);
+static void scope_poll(void);
+static void tess_set_xy(int x, int y);
+static void tess_set_wz(int w, int z);
+static void tess_note_abs(int code, int value, int mn, int mx, int have);
+static int tess_form_cycle(int d);   /* max2framesfix: FN cycles the form while the TESSERACT page is open */
+static int tess_fn(int press, int release);   /* max2framesfix: ev_key's FN intercept on TESSERACT (part_tess.c) */
+static void frame_compose(void);
+static int frame_present_fb(void);
+/* max2fix: the present-path fix (the fb section, below) — the
+ * scaled present draws into a back surface and flips it in,
+ * synced to the refresh; the RGB565 LUT is the fb section's,
+ * forward-declared so the scaler can use it. */
+static uint8_t *fb_back_surface(void);
+static void fb_flip(void);
+static void disp_emit_fbdev(void);   /* reapproach: the deferred fbdev display line (fb section, below fb_open) */
+static void rgb_lut_init(void);
+static uint32_t rgb565_lut[65536];   /* tentative: merges with the fb section's definition */
+static int dice_arm_enc(int d);
+static void dice_arm_toggle(void);
+/* v24: the GENRE page (part_genre.c, below) — the tentative
+ * `static int genre_active;` merges with the definition there, as
+ * vis_active/hooks_active/calib_active do above. */
+static int genre_active;
+static void render_genre(void);
+static void genre_open(void);
+static void genre_close(void);
+static int genre_cycle_enc(int d);
+static int genre_family_enc(int d);
+static void genre_lock_toggle(void);
+static void genre_status_draw(int x, int y, int sc);
+static void vis_trans_composite(void);   /* max2framesfix: the VIS mode merge (part_vis.c) */
+static void vis_trans_skip(void);        /* max2framesfix: input ends a VIS merge at once */
 static void render_frame(void)
 {
+    frm_depth = 0;   /* max2frames: every render starts frameless */
+    host_theme_poll();   /* v32: chrome follows the app's theme (part_theme.c) */
     /* v15: the WARP splash owns the frame while the logo is up, and
      * the HOOKS page owns it while it is on — same host-page pattern
      * as VIS below. The splash replaces the firmware's kanji logo on
@@ -1269,25 +1449,812 @@ static void render_frame(void)
     if (warp_splash_on()) { render_warp_splash(); }
     /* v14: VIS owns the whole frame while it is on — the firmware LCD
      * and the live panel are not drawn. */
-    else if (vis_active) { render_vis(); }
-    else if (hooks_active) { render_hooks(); }
+    else if (vis_active) { render_vis(); vis_trans_composite(); }   /* max2framesfix: the mode merge (part_vis.c) */
     else if (calib_active) { render_calib(); }   /* v19: CALIB owns the frame while it is on */
+    else if (macro_active) { render_macro(); }   /* v24-p1: MACRO owns the frame while it is on */
+    else if (dice_active) { render_dice(); }   /* v24-p1: DICE owns the frame while it is on */
+    else if (genre_active) { render_genre(); }   /* v24: GENRE owns the frame while it is on */
+    else if (controls_active) { render_controls(); }   /* v29d: CONTROLS owns the frame while it is on */
+    else if (tess_active) { render_tess(); }   /* max2: TESSERACT owns the frame while it is on */
+    else if (scope_active) { render_scope(); }   /* wf11: OSCILLOSCOPE owns the frame while it is on */
     else {
     /* v10: the LCD is r36s_lcd (true RGB565 — lcd_blit already swapped
      * gfx.c's byte-swapped canvas back). Copy it x2 into the left
      * 480x480 of the frame with no further swap: v9 read the wasm
      * LCD buffer raw here, which is why its colours came out R/B
      * swapped. */
-        const uint16_t *lcd = r36s_lcd;
-        for (int y = 0; y < 480; y++) {
-            const uint16_t *src = lcd + (y / 2) * 240;
-            uint16_t *row = frame640 + y * 640;
-            for (int x = 0; x < 480; x++) row[x] = src[x / 2];
-        }
-        render_live();
+        el_fw_field();   /* max2frames: the FIELD frame — the adopted pages (or the LCD copy) */
+        el_fw_panel();   /* max2frames: the PANEL frame — the live panel + the status cluster */
     }
+    frm_depth = 0;   /* max2frames: the quit confirmation owns the raw canvas */
     quit_confirm_draw();   /* v20: two-step quit confirmation, on top of every page */
 }
+/* --------------------------------------------------- v32 theming v2 --- */
+/* Theming v2, host side (THEMING-V2-DESIGN.md): the ten themes stop
+ * being firmware-only. This part owns the host half of a theme:
+ *
+ *   CHROME — the colours the host's own ink takes (the unified knob
+ *   strip, host page text, the VIS beat border, the live panel):
+ *   ch_text / ch_dim / ch_sel / ch_border below replace the hard-coded
+ *   white / grey / red (C_TEXT and C_DIMT are these variables now —
+ *   see assemble_host.py). ch_style selects the strip's per-theme
+ *   treatment inside knob_strip_draw (part_vis.c). The strip's
+ *   presence, geometry and truthfulness never change — styling only.
+ *
+ * max2frames: THE PLATES ARE RETIRED. A plate was a full-page
+ * picture painted UNDER the page's content — a layer, and layers
+ * are what the frames replaced. The four plate families, their
+ * PNG decode (stb_image), the cached buffers and the LCD plate
+ * are all gone; every surface now paints its own ground (the
+ * stock fills the plates always fell back to), and the themes
+ * dress the FRAMES instead: frame borders, section chrome and
+ * the strip all draw in the ch_* ink above. r36s_plate_lcd
+ * stays NULL forever — unity_r36s.c's lcd_blit keeps its stock
+ * behaviour, and the adopted pages' field fill (part_fw.c) is
+ * the plain stock black it always fell back to.
+ *
+ * host_theme_poll() runs at the top of every render_frame (an
+ * assemble_host.py rep) and applies the chrome when the app's
+ * theme index changes — boot load included. */
+
+/* stb_image stays for ONE surviving user: the DANCER mode's
+ * halo gobo (part_vis.c), which loads plates/warp_logo.png as a
+ * stencil. That file is a content asset of a surviving mode,
+ * not a theme plate — the plates' own decode machinery is gone
+ * (see above), this is only the PNG reader it also used. */
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_PNG
+#define STBI_NO_HDR
+#define STBI_NO_LINEAR
+/* the bullseye sysroot's gcc-10 arm_neon.h cannot be compiled by
+ * the newer cross g++ (v31 never pulled NEON in; stb_image does).
+ * The gobo decode is a one-off — scalar is fine. */
+#define STBI_NO_SIMD
+#include "stb_image.h"
+
+#define C565(r, g, b) ((uint16_t)((((r) >> 3) << 11) | (((g) >> 2) << 5) | ((b) >> 3)))
+
+/* the strip treatments (knob_strip_draw switches on these) */
+enum {
+    CH_PLAIN = 0,   /* NEON: as stock — the control case */
+    CH_INVERT,      /* ACID: the selected cell inverts (dark on acid) */
+    CH_DBLRULE,     /* INFRA: a double rule over the strip, values right-aligned */
+    CH_UNDERLINE,   /* ICE: the selected cell is underlined, not recoloured */
+    CH_CELLRULES,   /* MONO: vertical rules between the cells */
+    CH_BAND,        /* EMBER: a filled dark band behind the cells */
+    CH_TICKS,       /* VIOLET: corner ticks on the selected cell */
+    CH_BRACKETS,    /* FOREST: squared brackets round the selected cell */
+    CH_BLOCK,       /* BLOOD: the selected cell is a solid block */
+    CH_GOLDBLOCK    /* SOLAR: a gold block, dark text */
+};
+
+typedef struct {
+    uint16_t text, dim, sel, border, band;
+    uint8_t style;
+} chrome_t;
+
+/* index order is app.c's THEME order — never reorder (stored settings) */
+static const chrome_t THEME_CHROME[10] = {
+    /* REAPPROACH DSv1: THE 10-THEME SYSTEM IS RETIRED (draft \u00a70).
+     * One look, hard-coded: every stored theme index now maps to
+     * the single brutalist palette, so the retired THEME knob is
+     * inert in the presented interface whatever its stored value.
+     * Index order is kept only so stored settings stay valid. */
+    /* ALL    */ { C565(215, 222, 230), C565(107, 118, 131), C565(255, 176, 0), C565(42, 49, 56), C565(20, 24, 29), CH_PLAIN },
+    { C565(215, 222, 230), C565(107, 118, 131), C565(255, 176, 0), C565(42, 49, 56), C565(20, 24, 29), CH_PLAIN },
+    { C565(215, 222, 230), C565(107, 118, 131), C565(255, 176, 0), C565(42, 49, 56), C565(20, 24, 29), CH_PLAIN },
+    { C565(215, 222, 230), C565(107, 118, 131), C565(255, 176, 0), C565(42, 49, 56), C565(20, 24, 29), CH_PLAIN },
+    { C565(215, 222, 230), C565(107, 118, 131), C565(255, 176, 0), C565(42, 49, 56), C565(20, 24, 29), CH_PLAIN },
+    { C565(215, 222, 230), C565(107, 118, 131), C565(255, 176, 0), C565(42, 49, 56), C565(20, 24, 29), CH_PLAIN },
+    { C565(215, 222, 230), C565(107, 118, 131), C565(255, 176, 0), C565(42, 49, 56), C565(20, 24, 29), CH_PLAIN },
+    { C565(215, 222, 230), C565(107, 118, 131), C565(255, 176, 0), C565(42, 49, 56), C565(20, 24, 29), CH_PLAIN },
+    { C565(215, 222, 230), C565(107, 118, 131), C565(255, 176, 0), C565(42, 49, 56), C565(20, 24, 29), CH_PLAIN },
+    { C565(215, 222, 230), C565(107, 118, 131), C565(255, 176, 0), C565(42, 49, 56), C565(20, 24, 29), CH_PLAIN },
+};
+
+/* the live chrome ink (NEON values until the first poll applies) */
+uint16_t ch_text = 0xD6FCu, ch_dim = 0x6BB0u, ch_sel = 0xFD80u, ch_border = 0x2987u, ch_band = 0x10A5u;   /* DSv1 single palette defaults */
+int ch_style = CH_PLAIN;
+
+/* --- v38 (audit F5): the framed host-page chrome. The audit's
+ * page-format finding: the original pages live in the firmware's
+ * framed LCD world (a title block, thin rules between sections,
+ * labelled rows, the knob row closing the field), while HOOKS /
+ * GENRE / CALIB / CONTROLS were flat full-bleed text over the
+ * shared list plate. These two helpers give the four host pages
+ * the LCD pages' furniture language in the host renderer: an
+ * outer frame in the theme's border ink around the whole field,
+ * a title rule under the title block, and a framed section
+ * around each content group. Every text size and position from
+ * v36 is unchanged — the frames sit in the gaps the layout
+ * already had. max2frames: the backdrop is no longer the list
+ * plate (retired with all the plates) — each page paints its
+ * own stock ground, and these borders are the frames' chrome.
+ * The text stays in the host mini-font (the theme font sets
+ * live only inside the firmware's LCD renderer). --- */
+static void hostpage_frame(void)
+{
+    fborder(4, 4, 632, 472, 2, ch_border);   /* the field's outer frame */
+    frect(8, 34, 624, 2, ch_border);         /* the title block's rule */
+}
+/* max2frames: hostpage_section is retired — every section is
+ * a frame now (frm_push_clip_box draws the same themed border
+ * and clips what is inside it). */
+
+/* apply chrome + plates when the app's theme changes (boot included) */
+static int theme_applied = -1;
+static void host_theme_poll(void)
+{
+    int t = r36s_theme();
+    if (t < 0 || t > 9) t = 0;
+    if (t == theme_applied) return;
+    theme_applied = t;
+    const chrome_t *c = &THEME_CHROME[t];
+    ch_text = c->text; ch_dim = c->dim; ch_sel = c->sel;
+    ch_border = c->border; ch_band = c->band; ch_style = c->style;
+    logmsg("theme: %s — host chrome applied (max2frames: the frames wear it; the plates are retired)\n", r36s_theme_name());
+}
+/* ================================================================
+ * max2: THE PRESENT-TIME COMPOSITE (was: THE PAGE FRAMEWORK).
+ *
+ * max2nf (2026-12-13): THE OUTER FRAME IS REMOVED. The designer
+ * tested the framework build + present fix on his Max2 and it
+ * stuttered and lagged awfully — his verdict: "lose the frames,
+ * it's stuttering and obviously lagging awfully, layers are
+ * killing it. keep the vis preview though". The new pages (the
+ * TESSERACT) did not lag; the original pages under the frame
+ * treatment did. So frame_compose() no longer rescales the page
+ * into an inner window and no longer draws the brushed border
+ * field, the title band, the accent rule or the corner screws:
+ * the page presents FULL-BLEED, exactly as the pre-framework
+ * builds presented it, and the only thing this part still draws
+ * over it is the mini-viz. The frame code is kept in the tree
+ * behind FRAME_OUTER (below) — set it to 1 and re-assemble to
+ * bring the framework back (e.g. in a cheaper form); with it 0
+ * the shipped binary neither draws the frame nor spends a cycle
+ * on it beyond the #if.
+ *
+ * History (the max2 framework build): one identical outer frame
+ * on every settings page — a brushed-aluminium border with
+ * corner screws and the page's title at the top, drawn AROUND
+ * the page's existing rendering at present time (fb_present /
+ * the PPM writers — never inside render_frame, so the unit
+ * tests keep seeing the raw page), the finished page scaled
+ * undistorted into the frame's inner window, styling from the
+ * v32 theme chrome (ch_*). The VIS page and the WARP splash
+ * were NOT framed (VIS stays full-screen, unaltered; the idle
+ * screensaver's pure picture stays frameless — the v27 rule),
+ * and neither was the quit confirmation.
+ *
+ * THE MINI-VIZ (kept, as ordered): on every page except VIS
+ * itself, the screensaver and (max2frames) the TESSERACT, the
+ * live VIS engine's current picture rides in a small window at
+ * the top right — the same render_vis() output, downscaled,
+ * not a separate scene. Its size is one named constant,
+ * FRAME_VIZ_DIV: the window is the page width / FRAME_VIZ_DIV
+ * (640/4 = 160 by 120 — the proportion of the approved Max2
+ * concepts, ~1/4 width). It refreshes every second compose
+ * (about 15 Hz at the device's 33 ms present cadence, the Goom
+ * rate) and holds its last picture between refreshes.
+ * max2frames: the window is the PREVIEW FRAME (part_elem.c's
+ * layout: 472,0,168,132) — the compositor draws it into its
+ * frame at present time, and every page's own frames are laid
+ * out around it, so nothing is ever underneath it.
+ *
+ * THE PRESENT SCALER: fb_present's stock paths show the 640x480
+ * composite only on a 640x480 framebuffer; any other size used
+ * to get the LCD alone, centred (the Max2's 1024x768 panel
+ * showed the doubled, cut-up picture photographed on
+ * 2026-12-12). frame_present_fb() below scales the composite
+ * to any framebuffer size, aspect-fit and centred — on the
+ * Max2's 4:3 1024x768 panel it fills exactly. The DRM modeset
+ * now prefers the panel's native mode (assemble reps).
+ * ================================================================ */
+
+#define FRAME_VIZ_DIV 4        /* the mini-viz window: 640/DIV x 480/DIV */
+#define FRAME_VIZ_W (640 / FRAME_VIZ_DIV)
+#define FRAME_VIZ_H (480 / FRAME_VIZ_DIV)
+
+/* max2nf: the outer frame's master switch. 0 = the shipped
+ * no-frame build (frame_compose draws ONLY the mini-viz; the
+ * frame's geometry, helpers and drawing code below are compiled
+ * out entirely). 1 = the max2 framework build's frame. */
+#define FRAME_OUTER 0
+
+#define FRAME_T 10             /* the frame's outer edge inset */
+#define FRAME_TITLE_H 30       /* the title bar's height */
+#define FRAME_IN_X 14          /* the inner window's geometry */
+#define FRAME_IN_Y (FRAME_T + FRAME_TITLE_H)
+#define FRAME_IN_W (640 - 2 * FRAME_IN_X)
+#define FRAME_IN_H (480 - FRAME_IN_Y - FRAME_T)
+
+/* the page flags + friends, defined in their own parts below
+ * (tentative declarations — the vis_active pattern). */
+static int hooks_active, calib_active, macro_active, dice_active;
+static int genre_active, controls_active, tess_active, scope_active, idle_active;
+static void render_vis(void);
+static int page_cycle_index(void);
+static const char *page_pos_text(void);
+static int warp_splash_on(void);
+static void brutal_compose(void);   /* DSv1: the brutalist skeleton + templates (part_brutal.c) */
+/* the framebuffer globals (the v9 fb splice, below) */
+static uint8_t *fb_mem;
+static int fb_w, fb_h, fb_bpp, fb_line;
+
+static uint16_t frame_scratch[640 * 480];
+static uint16_t frame_viz[FRAME_VIZ_W * FRAME_VIZ_H];
+static int frame_viz_have, frame_viz_tick;
+
+/* --- small RGB565 helpers ------------------------------------- */
+static uint16_t frm_mix(uint16_t a, uint16_t b, int t)   /* t: 0..256 */
+{
+    int ar = (a >> 11) & 31, ag = (a >> 5) & 63, ab = a & 31;
+    int br = (b >> 11) & 31, bg = (b >> 5) & 63, bb = b & 31;
+    int r = ar + (br - ar) * t / 256;
+    int g = ag + (bg - ag) * t / 256;
+    int bl = ab + (bb - ab) * t / 256;
+    return (uint16_t)((r << 11) | (g << 5) | bl);
+}
+static uint16_t frm_grey(int v)   /* v: 0..255 */
+{
+    return (uint16_t)(((v >> 3) << 11) | ((v >> 2) << 5) | (v >> 3));
+}
+/* the theme's tint on a neutral metal grey: 3/4 grey, 1/4 ink */
+static uint16_t frm_metal(int v)
+{
+    return frm_mix(frm_grey(v), ch_border, 64);
+}
+#if FRAME_OUTER
+static void frm_disc(int cx, int cy, int r, uint16_t c)
+{
+    for (int y = -r; y <= r; y++)
+        for (int x = -r; x <= r; x++)
+            if (x * x + y * y <= r * r) fpx(cx + x, cy + y, c);
+}
+/* one corner screw: a bright head, a shadow crescent, a slot */
+static void frm_screw(int cx, int cy)
+{
+    frm_disc(cx, cy, 6, frm_metal(96));
+    frm_disc(cx - 1, cy - 1, 5, frm_metal(178));
+    for (int x = -4; x <= 4; x++) fpx(cx + x, cy, frm_metal(70));
+    for (int y = -4; y <= 4; y++) fpx(cx, cy + y, frm_metal(70));
+}
+
+/* the frame's page name: the host pages by flag, the firmware
+ * pages by the app's own name */
+static const char *frame_page_name(void)
+{
+    if (tess_active) return "TESSERACT";
+    if (scope_active) return "OSCILLOSCOPE";
+    if (controls_active) return "CONTROLS";
+    if (genre_active) return "GENRE";
+    if (dice_active) return "DICE";
+    if (macro_active) return "MACRO";
+    if (calib_active) return "CALIB";
+    return r36s_page_name();
+}
+#endif /* FRAME_OUTER */
+
+/* refresh the mini-viz picture: render the VIS engine over a
+ * saved copy of the page, downscale its frame into the cache,
+ * restore the page. Called at most every second compose. */
+static void frame_viz_refresh(void)
+{
+    memcpy(frame_scratch, frame640, sizeof frame640);
+    render_vis();
+    for (int y = 0; y < FRAME_VIZ_H; y++)
+        for (int x = 0; x < FRAME_VIZ_W; x++) {
+            /* a 4x4 box average of the full VIS frame */
+            int r = 0, g = 0, b = 0;
+            for (int dy = 0; dy < FRAME_VIZ_DIV; dy++)
+                for (int dx = 0; dx < FRAME_VIZ_DIV; dx++) {
+                    uint16_t p = frame640[(y * FRAME_VIZ_DIV + dy) * 640
+                                          + x * FRAME_VIZ_DIV + dx];
+                    r += (p >> 11) & 31; g += (p >> 5) & 63; b += p & 31;
+                }
+            int n = FRAME_VIZ_DIV * FRAME_VIZ_DIV;
+            frame_viz[y * FRAME_VIZ_W + x] =
+                (uint16_t)(((r / n) << 11) | ((g / n) << 5) | (b / n));
+        }
+    memcpy(frame640, frame_scratch, sizeof frame640);
+    frame_viz_have = 1;
+}
+
+/* compose over the page currently in frame640: with
+ * FRAME_OUTER 0 (the shipped max2nf build) ONLY the mini-viz —
+ * the page itself is left pixel-for-pixel as its renderer drew
+ * it. With FRAME_OUTER 1, the max2 framework: the page scaled
+ * into the frame's inner window, the frame drawn around it,
+ * the mini-viz inside the frame's field. */
+static void frame_compose(void)
+{
+    /* max2frames: the TESSERACT page gets no preview either —
+     * the page is a visualisation in its own right (the
+     * designer's word, 2026-12-14), so the preview frame stays
+     * empty there and the shape frame has the whole field. */
+    if (vis_active || idle_active || warp_splash_on()) return;   /* DSv1: TESSERACT no longer returns here — it gets the skeleton bands (no viz) from brutal_compose */
+    /* --- the mini-viz picture, refreshed at half rate --- */
+    if (tess_active) { brutal_compose(); return; }   /* DSv1: TESSERACT — skeleton only, NO preview (its own viz) */
+    if (scope_active) { brutal_compose(); return; }   /* wf11: OSCILLOSCOPE — the same treatment (its own viz) */
+    if (++frame_viz_tick >= 2) {
+        frame_viz_tick = 0;
+        frame_viz_refresh();
+    }
+#if FRAME_OUTER
+    /* --- scale the page into the inner window (uniform fit) --- */
+    memcpy(frame_scratch, frame640, sizeof frame640);
+    {
+        float s = (float)FRAME_IN_W / 640.0f;
+        float sh = (float)FRAME_IN_H / 480.0f;
+        if (sh < s) s = sh;
+        int cw = (int)(640.0f * s), chh = (int)(480.0f * s);
+        int cx0 = FRAME_IN_X + (FRAME_IN_W - cw) / 2;
+        int cy0 = FRAME_IN_Y + (FRAME_IN_H - chh) / 2;
+        /* the surround: the frame's inner shadow tone everywhere,
+         * then the scaled page inside the window */
+        frect(0, 0, 640, 480, frm_metal(52));
+        for (int y = 0; y < chh; y++) {
+            int sy = (int)((float)y / s);
+            const uint16_t *src = frame_scratch + sy * 640;
+            uint16_t *dst = frame640 + (cy0 + y) * 640 + cx0;
+            for (int x = 0; x < cw; x++)
+                dst[x] = src[(int)((float)x / s)];
+        }
+    }
+    /* --- the outer frame: brushed aluminium --- */
+    {
+        uint16_t hi = frm_metal(196), mid = frm_metal(150),
+                 lo = frm_metal(104), sh = frm_metal(64);
+        /* the border field, with a brushed grain (a per-row
+         * brightness step, deterministic in y) */
+        for (int y = 0; y < 480; y++) {
+            int grain = ((y * 2654435761u) >> 28) & 3;   /* 0..3 */
+            uint16_t c = frm_metal(140 + grain * 7);
+            if (y < FRAME_T || y >= 480 - FRAME_T) {
+                uint16_t *row = frame640 + y * 640;
+                for (int x = 0; x < 640; x++) row[x] = c;
+            } else {
+                uint16_t *row = frame640 + y * 640;
+                for (int x = 0; x < FRAME_T; x++) row[x] = c;
+                for (int x = 640 - FRAME_T; x < 640; x++) row[x] = c;
+            }
+        }
+        /* machined edges: highlight inside-top/left, shadow
+         * inside-bottom/right, a dark outer rule */
+        fborder(0, 0, 640, 480, 2, frm_metal(40));
+        fborder(2, 2, 636, 476, 1, hi);
+        fborder(FRAME_T - 2, FRAME_T - 2, 640 - 2 * (FRAME_T - 2),
+                480 - 2 * (FRAME_T - 2), 2, lo);
+        fborder(FRAME_IN_X - 3, FRAME_IN_Y - 3, FRAME_IN_W + 6,
+                FRAME_IN_H + 6, 2, sh);
+        fborder(FRAME_IN_X - 1, FRAME_IN_Y - 1, FRAME_IN_W + 2,
+                FRAME_IN_H + 2, 1, hi);
+        (void)mid;
+        /* the title bar: a darker machined band, the page's name
+         * at the left, its cycle position at the right */
+        frect(FRAME_T, FRAME_T, 640 - 2 * FRAME_T, FRAME_TITLE_H - 4,
+              frm_metal(116));
+        frect(FRAME_T, FRAME_T + FRAME_TITLE_H - 4, 640 - 2 * FRAME_T, 2,
+              ch_sel);   /* the theme's accent rule under the title */
+        ftext(FRAME_T + 26, FRAME_T + 7, 2, ch_text, frame_page_name());
+        {
+            const char *pos = page_pos_text();
+            ftext(640 - FRAME_T - 26 - ftext_w(pos, 2),
+                  FRAME_T + 7, 2, ch_dim, pos);
+        }
+        /* corner screws */
+        frm_screw(16, 16);
+        frm_screw(640 - 17, 16);
+        frm_screw(16, 480 - 17);
+        frm_screw(640 - 17, 480 - 17);
+    }
+#endif /* FRAME_OUTER */
+    /* --- the mini-viz window, top right (of the frame's inner
+     * field when framed; of the page itself when not) --- */
+    if (frame_viz_have) {
+#if FRAME_OUTER
+        int vx = FRAME_IN_X + FRAME_IN_W - FRAME_VIZ_W - 2;
+        int vy = FRAME_IN_Y + 2;
+#else
+        int vx = 640 - FRAME_VIZ_W - 4;
+        int vy = 24;   /* DSv1: the viz strip sits under the HEADER frame, in the panel column */
+#endif
+        fborder(vx - 3, vy - 3, FRAME_VIZ_W + 6, FRAME_VIZ_H + 6, 2,
+                frm_metal(64));
+        fborder(vx - 1, vy - 1, FRAME_VIZ_W + 2, FRAME_VIZ_H + 2, 1,
+                frm_metal(196));
+        for (int y = 0; y < FRAME_VIZ_H; y++)
+            memcpy(frame640 + (vy + y) * 640 + vx,
+                   frame_viz + y * FRAME_VIZ_W, FRAME_VIZ_W * 2);
+        ftext(vx + 4, vy + 4, 2, ch_text, "VIS");   /* bigtext: sc2 */
+    }
+    brutal_compose();   /* DSv1: header/field/focus/footer over the composed page */
+}
+
+/* --- the present scaler: the composite onto any
+ * framebuffer, aspect-fit and centred (16 and 32 bpp). Used by
+ * fb_present for every size that is not 640x480, and by the
+ * headless --fbppm proof path in part_main.c. --- */
+/* max2fix: the scaler's cost cut. The v1 scaler divided by the
+ * scale factor PER PIXEL (786k float divisions at 1024x768),
+ * converted RGB565 with shifts per pixel, and memset the WHOLE
+ * surface black before overwriting nearly all of it with the
+ * image — two full passes over 3 MB, into the VISIBLE buffer,
+ * unsynced: the tear the designer filmed on the Max2. Now the
+ * source index maps are computed once per size and cached, the
+ * 32 bpp conversion goes through the fb section's rgb565_lut,
+ * and only the letterbox bars are cleared (when the aspect
+ * matches — 640x480 into 1024x768, both 4:3 — there are no
+ * bars at all). The mapping arithmetic is unchanged, so the
+ * picture is pixel-identical; only its cost is not. */
+static int ps_key_w, ps_key_h, ps_cw, ps_chh, ps_ox, ps_oy;
+static int *ps_xmap, *ps_ymap;
+/* wf12 s5: the 640x480 Max 2 render mode — a GLOBAL/SYS setting,
+ * SESSION-ONLY, booting to native (the PERFORMANCE knob's
+ * discipline: a session choice, never saved). ON: the whole app
+ * already renders into the 640x480 composite; the present then
+ * (a) on the DRM route, asks for a 640x480 panel mode (the mode
+ * pick in the platform layer consults warp_render640_now()), so
+ * the panel itself runs 640x480 and the present is 1:1 — no
+ * 786k-pixel scale pass on the 1024x768 panel; (b) on the fbdev
+ * route, which cannot modeset, presents the composite 1:1,
+ * centred, instead of scaling it. Geometrically clean on the
+ * 4:3 Max 2 panel either way. WF11's own 640x480 internal
+ * render is a separate thing and is untouched. */
+static int frame_render640;
+int warp_render640_now(void) { return frame_render640; }
+void warp_render640_set(int on)
+{
+    on = on ? 1 : 0;
+    if (on == frame_render640) return;
+    frame_render640 = on;
+    ps_key_w = ps_key_h = -1;   /* the present maps rebuild */
+    logmsg("frame: render mode %s (session-only)\n", on ? "640X480" : "NATIVE");
+}
+static int ps_key_r640;
+static void frame_scale_maps(int dw, int dh)
+{
+    if (ps_xmap && dw == ps_key_w && dh == ps_key_h && frame_render640 == ps_key_r640) return;
+    ps_key_r640 = frame_render640;
+    if (frame_render640 && dw >= 640 && dh >= 480) {
+        /* 1:1, centred: the identity map over a 640x480 window */
+        ps_cw = 640; ps_chh = 480;
+        ps_ox = (dw - 640) / 2; ps_oy = (dh - 480) / 2;
+        free(ps_xmap); free(ps_ymap);
+        ps_xmap = malloc((size_t)ps_cw * sizeof *ps_xmap);
+        ps_ymap = malloc((size_t)ps_chh * sizeof *ps_ymap);
+        if (!ps_xmap || !ps_ymap) { free(ps_xmap); free(ps_ymap); ps_xmap = ps_ymap = NULL; return; }
+        for (int x = 0; x < ps_cw; x++) ps_xmap[x] = x;
+        for (int y = 0; y < ps_chh; y++) ps_ymap[y] = y;
+        ps_key_w = dw; ps_key_h = dh;
+        return;
+    }
+    float s = (float)dw / 640.0f;
+    float sh = (float)dh / 480.0f;
+    if (sh < s) s = sh;
+    ps_cw = (int)(640.0f * s); ps_chh = (int)(480.0f * s);
+    ps_ox = (dw - ps_cw) / 2; ps_oy = (dh - ps_chh) / 2;
+    free(ps_xmap); free(ps_ymap);
+    ps_xmap = malloc((size_t)ps_cw * sizeof *ps_xmap);
+    ps_ymap = malloc((size_t)ps_chh * sizeof *ps_ymap);
+    if (!ps_xmap || !ps_ymap) { free(ps_xmap); free(ps_ymap); ps_xmap = ps_ymap = NULL; return; }
+    for (int x = 0; x < ps_cw; x++) ps_xmap[x] = (int)((float)x / s);
+    for (int y = 0; y < ps_chh; y++) ps_ymap[y] = (int)((float)y / s);
+    ps_key_w = dw; ps_key_h = dh;
+}
+static void frame_present_scale(uint8_t *dst, int dw, int dh,
+                                int dbpp, int dline)
+{
+    frame_scale_maps(dw, dh);
+    if (!ps_xmap) {   /* allocation failed: the v1 arithmetic, inline */
+        float s = (float)dw / 640.0f;
+        float sh = (float)dh / 480.0f;
+        if (sh < s) s = sh;
+        int cw = (int)(640.0f * s), chh = (int)(480.0f * s);
+        int ox = (dw - cw) / 2, oy = (dh - chh) / 2;
+        for (int y = 0; y < dh; y++)
+            memset(dst + (size_t)y * dline, 0, (size_t)dline);
+        for (int y = 0; y < chh; y++) {
+            const uint16_t *src = frame640 + (int)((float)y / s) * 640;
+            uint8_t *drow = dst + (size_t)(oy + y) * dline;
+            if (dbpp == 32) {
+                uint32_t *d32 = (uint32_t *)drow;
+                for (int x = 0; x < cw; x++) {
+                    uint16_t p = src[(int)((float)x / s)];
+                    uint32_t r = (p >> 11) & 31, g = (p >> 5) & 63, b = p & 31;
+                    d32[ox + x] = (r << 19) | (g << 10) | (b << 3);
+                }
+            } else {
+                uint16_t *d16 = (uint16_t *)drow;
+                for (int x = 0; x < cw; x++)
+                    d16[ox + x] = src[(int)((float)x / s)];
+            }
+        }
+        return;
+    }
+    rgb_lut_init();
+    int cw = ps_cw, chh = ps_chh, ox = ps_ox, oy = ps_oy;
+    /* the letterbox bars only (see the note above) */
+    for (int y = 0; y < oy; y++)
+        memset(dst + (size_t)y * dline, 0, (size_t)dline);
+    for (int y = oy + chh; y < dh; y++)
+        memset(dst + (size_t)y * dline, 0, (size_t)dline);
+    int lb = ox * (dbpp / 8), rb = (dw - ox - cw) * (dbpp / 8);
+    for (int y = 0; y < chh; y++) {
+        const uint16_t *src = frame640 + ps_ymap[y] * 640;
+        uint8_t *drow = dst + (size_t)(oy + y) * dline;
+        if (lb) memset(drow, 0, (size_t)lb);
+        if (rb) memset(drow + (size_t)(ox + cw) * (dbpp / 8), 0, (size_t)rb);
+        if (dbpp == 32) {
+            uint32_t *d32 = (uint32_t *)drow + ox;
+            for (int x = 0; x < cw; x++)
+                d32[x] = rgb565_lut[src[ps_xmap[x]]];
+        } else {
+            uint16_t *d16 = (uint16_t *)drow + ox;
+            for (int x = 0; x < cw; x++)
+                d16[x] = src[ps_xmap[x]];
+        }
+    }
+}
+/* max2fix: present bench. WARP_PRESENT_BENCH=1 in the
+ * environment makes frame_present_fb time 60 scale passes over
+ * the current frame (into the same surface the real present
+ * uses) and log the average / worst in ms, once. Off by
+ * default: not one timing call is made when the variable is
+ * unset, so the shipped present is unchanged by its presence.
+ * max2nf: the bench also times 60 frame_compose passes first —
+ * the compose is the layer the frame's removal cuts, and the
+ * scale alone cannot show it. Same gating, same zero cost when
+ * the variable is unset. */
+static int frame_bench_on(void)
+{
+    static int v = -1;
+    if (v < 0) v = getenv("WARP_PRESENT_BENCH") ? 1 : 0;
+    return v;
+}
+static void frame_present_bench(uint8_t *surf)
+{
+    enum { N = 60 };
+    {   /* max2ours: the bench also times 60 render_frame() passes
+         * over the current page — the render half of the frame
+         * cost, which is what the adoption changes (the firmware
+         * pages used to arrive via the app's canvas + blit + the
+         * x2 LCD copy; they now draw straight into the frame).
+         * The page on screen when the bench fires is the one the
+         * run's script left current; the log names the family. */
+        uint64_t rbest = UINT64_MAX, rworst = 0, rtotal = 0;
+        for (int i = 0; i < N; i++) {
+            uint64_t t0 = mono_ns();
+            render_frame();
+            uint64_t dt = mono_ns() - t0;
+            rtotal += dt;
+            if (dt < rbest) rbest = dt;
+            if (dt > rworst) rworst = dt;
+        }
+        logmsg("present bench: render (%s): avg %.2f ms, best %.2f ms, worst %.2f ms (%d passes)\n",
+               fw_adopted() ? "adopted page" : "lcd-copy page",
+               (double)rtotal / N / 1e6, (double)rbest / 1e6,
+               (double)rworst / 1e6, N);
+    }
+    {
+        uint64_t cbest = UINT64_MAX, cworst = 0, ctotal = 0;
+        for (int i = 0; i < N; i++) {
+            uint64_t t0 = mono_ns();
+            frame_compose();
+            uint64_t dt = mono_ns() - t0;
+            ctotal += dt;
+            if (dt < cbest) cbest = dt;
+            if (dt > cworst) cworst = dt;
+        }
+        logmsg("present bench: compose: avg %.2f ms, best %.2f ms, worst %.2f ms (%d passes)\n",
+               (double)ctotal / N / 1e6, (double)cbest / 1e6,
+               (double)cworst / 1e6, N);
+    }
+    uint64_t best = UINT64_MAX, worst = 0, total = 0;
+    for (int i = 0; i < N; i++) {
+        uint64_t t0 = mono_ns();
+        frame_present_scale(surf, fb_w, fb_h, fb_bpp, fb_line);
+        uint64_t dt = mono_ns() - t0;
+        total += dt;
+        if (dt < best) best = dt;
+        if (dt > worst) worst = dt;
+    }
+    logmsg("present bench: scale %dx%d %dbpp: avg %.2f ms, best %.2f ms, worst %.2f ms (%d passes)\n",
+           fb_w, fb_h, fb_bpp, (double)total / N / 1e6,
+           (double)best / 1e6, (double)worst / 1e6, N);
+}
+
+static int frame_present_fb(void)
+{
+    if (!fb_mem || fb_w <= 0 || fb_h <= 0) return 0;
+    /* max2fix: scale into the BACK surface (the hidden half of a
+     * double buffer, a second DRM dumb buffer, or a persistent
+     * software buffer — fb_back_surface in the fb section picks)
+     * and flip it in synced to the refresh. The v1 code scaled
+     * straight into the visible framebuffer, unsynced. On the
+     * headless fake-framebuffer route the surface IS fb_mem and
+     * the flip is a no-op, so the proof path is unchanged. */
+    uint8_t *surf = fb_back_surface();
+    if (frame_bench_on()) frame_present_bench(surf);
+    frame_present_scale(surf, fb_w, fb_h, fb_bpp, fb_line);
+    fb_flip();
+    return 1;
+}
+/* ================================================================
+ * max2frames: THE ELEMENTS.
+ *
+ * A page is an arrangement of frames; an element is a piece of
+ * drawing defined ONCE, by its behaviour — what it shows and
+ * what the controls do to it — and reused wherever it appears,
+ * inside whatever frame the page gives it. An element draws
+ * only inside its frame: the frame stack (assemble_host.py's
+ * fpx) applies the frame's origin and clips at its edges, so
+ * an element cannot escape, and two elements on one page
+ * cannot overlap — their frames do not. Draw order decides
+ * nothing.
+ *
+ * THE PAGE LAYOUT (640x480, every paged page):
+ *   the field column  x 0..472    (the page's own content)
+ *   the panel column  x 472..640  (the preview + the live panel
+ *                                  on firmware pages; the
+ *                                  preview + page furniture on
+ *                                  host pages)
+ *   the preview frame (472, 0, 168, 132) — the mini-viz, drawn
+ *                                  by the compositor (part_
+ *                                  frame.c) into its frame at
+ *                                  present time; no page
+ *                                  content frame touches it.
+ *   the strip frame   (0, 382, 640, 58) — the knob strip.
+ *
+ * The elements defined here:
+ *   el_fw_field      the firmware pages' FIELD frame: the
+ *                    adopted pages (part_fw.c), or the stock
+ *                    LCD copy when adoption is off (the test
+ *                    path — a compositor blit, not an element).
+ *   el_fw_panel      the firmware pages' PANEL frame: its
+ *                    background, the live panel (render_live)
+ *                    in the LIVE sub-frame, and the status
+ *                    cluster in the STATUS sub-frame.
+ *   el_status_cluster the panel's status lines (page position,
+ *                    hook, genre, MACRO engine label) — one
+ *                    element, four readouts, fixed slots.
+ *   el_knob_strip    the unified knob strip in its frame.
+ *   el_beat_readout  the "BEAT n" readout, right-aligned to a
+ *                    given edge — the header element GENRE /
+ *                    MACRO / DICE / TESSERACT / CONTROLS share.
+ *   el_col_*         a data column: a titled stack of text rows
+ *                    inside a frame, drawn in local coords
+ *                    (the TESSERACT's two columns are built
+ *                    from it).
+ *   frm_push_box     a frame with its chrome: the themed
+ *                    border the frame system draws round the
+ *                    rect (the themes dress the frames now —
+ *                    the full-page plates are retired).
+ * ================================================================ */
+
+/* forwards: the renderers these elements frame (defined in
+ * their own parts, after this one) */
+static void render_fw_page(void);
+static int fw_adopted(void);
+static void render_live(void);
+
+/* the layout, named once */
+#define FRM_FIELD_X 0
+#define FRM_FIELD_W 472
+#define FRM_PANEL_X 472
+#define FRM_PANEL_W 168
+#define FRM_PREVIEW_H 132
+#define FRM_STRIP_Y 382
+#define FRM_STRIP_H 58
+
+/* a frame with its chrome: the themed border, drawn in the
+ * parent's coordinates before the push, then the push itself.
+ * The border is the theme's ch_border — the same ink the knob
+ * strip's treatments and the host pages' rules already wear. */
+static void frm_push_box(int x, int y, int w, int h)
+{
+    fborder(x, y, w, h, 2, ch_border);
+    frm_push(x, y, w, h);
+}
+/* the containment flavour of the same: the themed border, then
+ * a clip frame — the element inside keeps the page's
+ * coordinates and cannot draw outside the rect. */
+static void frm_push_clip_box(int x, int y, int w, int h)
+{
+    fborder(x, y, w, h, 2, ch_border);
+    frm_push_clip(x, y, w, h);
+}
+
+/* --- the knob strip: one element, every page ------------------ */
+static void el_knob_strip(void)
+{
+    frm_push_clip(0, FRM_STRIP_Y, 640, FRM_STRIP_H);
+    knob_strip_draw();
+    frm_pop();
+}
+
+/* --- the BEAT readout (header element) ------------------------ */
+static void el_beat_readout(int right_edge, int y)
+{
+    char beat[24];
+    snprintf(beat, sizeof beat, "BEAT %u", (unsigned)(r36s_beat_tick() / 24u));
+    ftext(right_edge - ftext_w(beat, 2), y, 2, C_DIMT, beat);
+}
+
+/* --- the status cluster (the panel's foot) -------------------- */
+static void el_status_cluster(void)
+{
+    page_pos_draw(486, 378, 1);            /* the page position ("MAIN 0/24") */
+    hook_status_draw(486, 386, 1, 154);    /* the hook, above the MACRO line */
+    genre_status_draw(486, 408, 1);        /* the genre, above the play indicator */
+    macro_engine_label_draw(486, 470, 1);  /* GLOBAL only: the flippers' engine label */
+}
+
+/* --- the FIELD frame (firmware pages) ------------------------- */
+static void el_fw_field(void)
+{
+    if (fw_adopted()) {
+        frm_push_clip(FRM_FIELD_X, 0, FRM_FIELD_W, 480);
+        render_fw_page();
+        frm_pop();
+    } else {
+        /* the un-adopted fallback (the test suite drives it):
+         * the stock x2 LCD copy, a compositor blit bounded to
+         * the field's 480 px as it has always been — the panel
+         * element below paints its own column over the seam. */
+        if (fw_adopted()) {
+            render_fw_page();   /* max2ours: the adopted pages, drawn by the host (part_fw.c) */
+        } else {
+            const uint16_t *lcd = r36s_lcd;
+            for (int y = 0; y < 480; y++) {
+                const uint16_t *src = lcd + (y / 2) * 240;
+                uint16_t *row = frame640 + y * 640;
+                for (int x = 0; x < 480; x++) row[x] = src[x / 2];
+            }
+        }
+    }
+}
+
+/* --- the PANEL frame (firmware pages) --------------------------
+ * The panel column is a parent frame: the preview sub-frame at
+ * its top (the compositor's — nothing is drawn into it here),
+ * the LIVE sub-frame beneath it. The panel paints its own
+ * background first: with the plates retired, nothing else does. */
+static void el_fw_panel(void)
+{
+    frm_push_clip(FRM_PANEL_X, 0, FRM_PANEL_W, 480);
+    frect(FRM_PANEL_X, 0, FRM_PANEL_W, 480, C_BG);   /* the panel's ground */
+    frm_push_clip(FRM_PANEL_X, FRM_PREVIEW_H, FRM_PANEL_W, 480 - FRM_PREVIEW_H);
+    render_live();
+    el_status_cluster();
+    frm_pop();
+    frm_pop();
+}
+
+/* --- the data column ------------------------------------------
+ * A titled stack of rows inside a frame, in local coordinates:
+ * el_col_begin pushes the frame and draws the title; each
+ * el_col_row prints one line and steps down; el_col_gap leaves
+ * air; el_col_end pops. The column's rows are clipped by the
+ * frame like everything else — a row that runs long is cut at
+ * the frame's edge, never painted over a neighbour. */
+static int el_col_y;
+static void el_col_begin(int x, int y, int w, int h, const char *title)
+{
+    frm_push_box(x, y, w, h);
+    el_col_y = 6;
+    if (title) {
+        ftext(6, el_col_y, 2, 0xFDE0u, title);   /* bigtext: sc2 — the Tesseract rails' titles */
+        el_col_y += 22;
+    }
+}
+static void el_col_row(uint16_t c, const char *s)
+{
+    ftext(6, el_col_y, 2, c, s);   /* bigtext: sc2 */
+    el_col_y += 14;
+}
+static void el_col_gap(void) { el_col_y += 8; }   /* bigtext: air between the sc2 row groups */
+static void el_col_end(void) { frm_pop(); }
 /* ------------------------------------------------------------- VIS page (v14) --- */
 /* The visualisation page — added in v14. A HOST-owned page, like the ECHO live
  * layer: the firmware keeps running underneath (audio, AUTO PLAY,
@@ -1400,10 +2367,26 @@ static void render_frame(void)
  *  39 SUNSET — sunset gradient sky, a big low sun, silhouette
  *     hills, a lone tree, birds; beat extends the sun rays, one
  *     cloud per band, level drives the sun size and the birds.
+ * ONE MORE (vis1 prototype — a branch experiment, not a release):
+ *  40 DANCER — a silhouette dancer in the State of the Art
+ *     (Spaceballs, Amiga 1992) spirit: a segmented figure (head,
+ *     torso, upper/lower arms, upper/lower legs) drawn as filled
+ *     polygons, poses generated procedurally from joint angles —
+ *     no stored animation frames. The beat drives the bounce and
+ *     the alternating step, the hat bands shimmer the elbows,
+ *     phrase boundaries (4 bars) pick a new pose, AUTO PLAY
+ *     chapter changes trigger a spin, and pose changes morph
+ *     (the eased joints travel over a few frames, SOTA-style)
+ *     rather than snap. Energy (the smoothed level) scales how
+ *     frantic the figure is; quiet passages shrink it to a sway.
  * All modes share the beat-pulse frame border and the info block
  * (world name, BPM 136, AUTO PLAY state, selected knob in red —
  * v13's knob-select works on VIS too: the left stick drives the
- * selected knob here whatever the GRID/MACRO mode is).
+ * selected knob here whatever the GRID/MACRO mode is) — except
+ * while the idle screensaver is active (v27): then the title row,
+ * the info block and the beat border are all hidden and the VIS is
+ * the pure picture, full-frame, no text at all. Waking restores
+ * them exactly as they were.
  *
  * What drives what (nothing static, nothing invented):
  *   - spectrum bars: 256-point FFT of the mono mix of the latest
@@ -1426,6 +2409,13 @@ static void render_frame(void)
  */
 static void ppm_write(const char *path);   /* defined in the ppm splice, below */
 
+/* v27: the idle screensaver (part_idle.c, below) — the tentative
+ * `static int idle_active;` merges with the definition there, as
+ * vis_active/hooks_active/calib_active do in the live layer. It is
+ * declared here because part_vis.c is assembled before part_idle.c
+ * and render_vis() must read it (the idle VIS hides the HUD). */
+static int idle_active;
+
 /* v18: the beat-pulse frame border is DARK RED, not the magenta the
  * v14-v17 border used (the KICK part's colour). 0x8000 is RGB565
  * half-brightness red: R=16/31, G=0, B=0 — it reads clearly as dark
@@ -1433,8 +2423,10 @@ static void ppm_write(const char *path);   /* defined in the ppm splice, below *
  * sensibly through dim565() (0x8000 -> 0x4000) for the faintest
  * 1-px step. The mode-name colour, the VECTOR magenta lines, the
  * world rainbow and every other part hue are untouched — border
- * only. */
-#define VIS_BEAT_BORDER_COL 0x8000u
+ * only.
+ * v32: the border takes the live theme's border colour (ch_border,
+ * part_theme.c) — NEON's is 0x8000 itself, so NEON is unchanged. */
+#define VIS_BEAT_BORDER_COL ch_border
 
 /* --- FFT: 256-point radix-2, float, Hann window. No library: the
  * host must not gain a dependency for one small transform. --- */
@@ -1572,6 +2564,154 @@ static float vis_level(void)
     return s / (float)VIS_BARS;
 }
 
+/* v33: vis_hsv is defined with the v22 scenes below; the v19
+ * modes above them (SYNTHWAVE's indicator) use it too now. */
+static uint16_t vis_hsv(int h, int sat, int v);
+
+/* ================================================================
+ * v33: SCENE LIFE — the cast rule and the story rule
+ * (vis-dancer-prep/VIS-LIFE-CAST.md, on top of the idle lives in
+ * VIS-LIFE-DESIGN.md). Every scene has a CAST: each member is tied
+ * to ONE track and moves with that track's level and onsets, on
+ * top of its own idle behaviour loop. Some members play out little
+ * stories, triggered by musical events (a track dropping out or
+ * entering, a chapter change, the HOOK entering).
+ *
+ * The ears: the six parts already hold a live peak meter each —
+ * r36s_expect("meterN") reads ps_ui.meter[N] (0..255, held) for
+ * N = PART_KICK 0, PART_BASS 1, PART_PERC 2, PART_LINE 3,
+ * PART_EVENTS 4, PART_ATMOS 5 (psy.h's order, which is also the
+ * VC_ order below). HOOK's meter is ps_hook_meter_now() (0..1).
+ * MACRO has no part meter — v33 adds one host-side, fed by
+ * macro_mix() (ps_macro_meter_now(), part_macro.c; see r36s.h for
+ * why the accessor was chosen over a vis_level() proxy).
+ *
+ * vis_cast_update() runs once at the top of every scene renderer
+ * (only one scene renders per frame, so the state advances once
+ * per frame; the unit tests drive renderers directly and get the
+ * same one-update-per-call behaviour). It maintains, per track:
+ *   vc_lvl — a smoothed level (fast attack, slow release);
+ *   vc_on  — an onset pulse: 1.0 when the raw meter jumps faster
+ *            than its falloff, decaying ~0.90/frame;
+ *   vc_sil — how many frames the raw meter has sat at ~0 (the
+ *            "track dropped out" story trigger).
+ * Plus two frame-scoped edges: vc_chapter_edge (AUTO PLAY moved
+ * to a new chapter) and vc_hook_edge (the HOOK's meter rose from
+ * silence — the hook entering), and vc_brake (the mean level fell
+ * suddenly — a break, for SYNTHWAVE's brake flare).
+ * A meter read is a few integer loads; the frame gradients still
+ * dominate every scene's cost, as the design's cost rule says.
+ * ================================================================ */
+enum { VC_KICK, VC_BASS, VC_PERC, VC_LINE, VC_EVENTS, VC_ATMOS,
+       VC_HOOK, VC_MACRO, VC_NTRK };
+static float vc_raw[VC_NTRK], vc_prev[VC_NTRK];
+static float vc_lvl[VC_NTRK], vc_on[VC_NTRK];
+static int vc_sil[VC_NTRK];
+static int vc_chapter = -1, vc_chapter_edge, vc_hook_edge;
+static float vc_prev_level, vc_brake;
+static void vis_cast_update(void)
+{
+    int t, got;
+    char what[8];
+    float hook_was = vc_raw[VC_HOOK];   /* last frame's, for the entry edge */
+    for (t = 0; t < 6; t++) {
+        got = 0;
+        snprintf(what, sizeof what, "meter%d", t);
+        r36s_expect(what, &got);
+        vc_raw[t] = (float)got / 255.0f;
+    }
+    vc_raw[VC_HOOK] = ps_hook_meter_now();
+    vc_raw[VC_MACRO] = ps_macro_meter_now();
+    for (t = 0; t < VC_NTRK; t++) {
+        float r = vc_raw[t];
+        if (r - vc_prev[t] > 0.20f) vc_on[t] = 1.0f;
+        else vc_on[t] *= 0.90f;
+        vc_lvl[t] += (r - vc_lvl[t]) * (r > vc_lvl[t] ? 0.35f : 0.06f);
+        vc_sil[t] = (r < 0.03f) ? vc_sil[t] + 1 : 0;
+        vc_prev[t] = r;
+    }
+    got = -1;
+    r36s_expect("chapter", &got);
+    vc_chapter_edge = 0;
+    if (vc_chapter < 0) vc_chapter = got;
+    else if (got != vc_chapter) { vc_chapter = got; vc_chapter_edge = 1; }
+    vc_hook_edge = (hook_was <= 0.05f && vc_raw[VC_HOOK] > 0.05f) ? 1 : 0;
+    {
+        float lv = vis_level();
+        if (vc_prev_level - lv > 0.05f) vc_brake = 1.0f;
+        else vc_brake *= 0.92f;
+        vc_prev_level = lv;
+    }
+}
+/* a cast member's ear: smoothed level / onset pulse, 0..1 */
+static float vc_l(int t) { return vc_lvl[t]; }
+static float vc_o(int t) { return vc_on[t]; }
+/* the cast's own dice (each scene grew its own LCG; the new
+ * members share this one) */
+/* ================================================================
+ * v33: the traced cast's shared stage machinery — declared here,
+ * above the scenes, because the company now lives in CLUB and
+ * SPACE borrows a cameo; the definitions stay with the DANCER
+ * mode below (this block stood there until v32; only the
+ * declarations moved, nothing about the DANCER mode changed).
+ * ================================================================ */
+enum { VDTRT_SOLID, VDTRT_INVERT, VDTRT_MOIRE, VDTRT_OUTLINE, VDTRT_GOOM, VDTRT_N };
+static int vis_dancer_part;          /* rim colour's part, advances per phrase */
+/* the cast: per-figure stage state (primary outline, afterimage) */
+/* the cast: per-figure stage state (primary outline, afterimage).
+ * v34 appends the new blood AFTER the shipped five — the ids of
+ * HER..MOON are a tested contract and do not move. */
+enum { VDF_HER, VDF_HER2, VDF_HIM, VDF_BEAVIS, VDF_MOON,
+       VDF_DUETL, VDF_DUETR, VDF_PAIRM, VDF_PAIRF, VDF_SOLOF,
+       VDF_DJ, VDF_PODIUML, VDF_PODIUMR, VDF_GLIDE, VDF_ROBOT, VDF_BREAK,
+       VDF_SHUFFLE, VDF_CYBERGOTH, VDF_ZOMBIE, VDF_FESTROBOT, VDF_N };
+static int vd_fig_x[VDF_N][DFR_POINTS], vd_fig_y[VDF_N][DFR_POINTS];
+static int vd_fig_tx[VDF_N][DFR_POINTS], vd_fig_ty[VDF_N][DFR_POINTS];
+static int vd_fig_trail[VDF_N];
+static int vd_fig_init[VDF_N];
+static int vd_ens_swaps;   /* glitch swaps inside an ensemble phrase */
+static int vd_smear_fig = -1;   /* the figure the v29e smear tracks */
+/* staged instances (an ensemble/chorus phrase paints several) */
+#define VD_MAX_INST 5
+static int vd_ix[VD_MAX_INST][DFR_POINTS], vd_iy[VD_MAX_INST][DFR_POINTS];
+static int vd_inst_n;   /* instances staged by the last stage call */
+static void vd_fig_loop(int fig, int phrase, const uint8_t **data, int *nfr);
+static void vis_dancer_calc(int inst, const uint8_t *data, int nfr,
+                            uint32_t tick, int playing,
+                            float cx, float S, float bounce, float lift,
+                            uint32_t toff);
+static void vis_dancer_paint(const int *px, const int *py, int trt,
+                             float env, uint16_t rim, int field_cx);
+static void vis_dancer_outline(const int *px, const int *py, int n, uint16_t c);
+
+/* ================================================================
+ * v34: the CLUB stage (the tableau + the conversation routine).
+ * The rendering lives with the DANCER machinery below (it needs
+ * the new cast headers); vis_render_club calls these hooks. The
+ * stage transform is fixed here so the renderer and the test
+ * probes share one set of numbers: the set (stage_geometry.h,
+ * 256x144 box) is drawn at x0=64, top=183, scale 1.8 — deck line
+ * (box y 85) at screen 336, booth line (box y 82) at screen 330,
+ * podium centres at box x 94 / 185, the booth centre at box 142.
+ * ================================================================ */
+#define CLUB_STG_X0 64
+#define CLUB_STG_TOP 183
+#define CLUB_STG_SS 1.8f
+#define CLUB_STG_DECK_Y  (CLUB_STG_TOP + 153)  /* 85 * 1.8 = 153.0 */
+#define CLUB_STG_BOOTH_Y (CLUB_STG_TOP + 147)  /* 82 * 1.8 = 147.6 */
+#define CLUB_STG_PDL_CX  (CLUB_STG_X0 + 169)   /* 94 * 1.8 = 169.2 */
+#define CLUB_STG_DJ_CX   (CLUB_STG_X0 + 256)   /* 142 * 1.8 = 255.6 */
+#define CLUB_STG_PDR_CX  (CLUB_STG_X0 + 333)   /* 185 * 1.8 = 333.0 */
+static void vis_club_set_draw(void);
+static void vis_club_set_draw_at(int x0, int top, float ss);   /* v37: the set at a caller's transform (DANCEFLOOR) */
+static void vis_club_stage_fig(int slot, int fig, int li, float cx, float S,
+                               float lift, float bounce, float env,
+                               uint16_t rim, uint32_t tick, int playing);   /* v36: fwd — the DANCER stage phrase stages through it */
+static void vis_club_v34_tableau(float env, int phrase, uint32_t tick, int playing);
+static int vis_club_v34_conv_update(uint32_t tick, int playing, int phrase);
+static void vis_club_v34_conv_draw(float env, float bounce);
+const uint8_t *vis_club_set_outline(int *n);
+static int vis_desert_conv_on(void);
 /* --- filled polygon (scanline): used by the car body, the mountain
  * ridges and the maze Rex. Points are (px[i], py[i]), n >= 3. --- */
 static void vis_polyfill(const int *px, const int *py, int n, uint16_t c)
@@ -1603,7 +2743,6 @@ static void vis_polyfill(const int *px, const int *py, int n, uint16_t c)
             frect(xs[i], y, xs[i + 1] - xs[i] + 1, 1, c);
     }
 }
-
 /* vis_plasma.h — plasma-ball stamping for the 3D tumbling modes
  * (v19 feed, the 2026-12-03 direction: "use plasma balls
  * so the edges merge").
@@ -1754,100 +2893,9 @@ static void vis_circle(int cx, int cy, int r, uint16_t c);
 #pragma once
 
 /* --- the warp: fixed-point resample with 2x2 average + decay --- */
-static void vis_warp_step(const uint16_t *src, uint16_t *dst, int w, int h,
-                          float zoom, float rot, int decay)
-{
-    int cx = w / 2, cy = h / 2;
-    int icos = (int)(cosf(rot) * 65536.0f);
-    int isin = (int)(sinf(rot) * 65536.0f);
-    int invz = (int)(65536.0f / zoom);   /* 1/zoom, 16.16 fixed */
-    for (int y = 0; y < h; y++) {
-        int dy = y - cy;
-        for (int x = 0; x < w; x++) {
-            int dx = x - cx;
-            /* rotated offset, 16.16 fixed (dx,dy are pixels, icos/isin are 16.16) */
-            int64_t t1 = (int64_t)dx * icos + (int64_t)dy * isin;
-            int64_t t2 = (int64_t)dy * icos - (int64_t)dx * isin;
-            /* divide by the zoom: (t * invz) >> 16 stays 16.16 */
-            int sx16 = (cx << 16) + (int)((t1 * invz) >> 16);
-            int sy16 = (cy << 16) + (int)((t2 * invz) >> 16);
-            int sx = sx16 >> 16, sy = sy16 >> 16;
-            /* 2x2 average, unpacked to 8-bit via shifts (no divides) */
-            int r = 0, g = 0, b = 0;
-            for (int oy = 0; oy < 2; oy++) {
-                int yy = sy + oy;
-                if (yy < 0 || yy >= h) continue;
-                for (int ox = 0; ox < 2; ox++) {
-                    int xx = sx + ox;
-                    if (xx < 0 || xx >= w) continue;
-                    uint16_t p = src[yy * w + xx];
-                    r += (p >> 8) & 0xF8;
-                    g += (p >> 3) & 0xFC;
-                    b += (p << 3) & 0xF8;
-                }
-            }
-            r = ((r >> 2) * decay) >> 8;
-            g = ((g >> 2) * decay) >> 8;
-            b = ((b >> 2) * decay) >> 8;
-            dst[y * w + x] = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
-        }
-    }
-}
-
 /* --- one small additive disc in a low-res buffer --- */
-static void vis_warp_disc(uint16_t *buf, int w, int h, int cx, int cy,
-                          int rad, uint16_t col, int gain)
-{
-    int cr = (col >> 8) & 0xF8, cg = (col >> 3) & 0xFC, cb = (col << 3) & 0xF8;
-    for (int dy = -rad; dy <= rad; dy++)
-        for (int dx = -rad; dx <= rad; dx++) {
-            if (dx * dx + dy * dy > rad * rad) continue;
-            int xx = cx + dx, yy = cy + dy;
-            if (xx < 0 || xx >= w || yy < 0 || yy >= h) continue;
-            uint16_t p = buf[yy * w + xx];
-            int r = ((p >> 8) & 0xF8) + ((cr * gain) >> 8);
-            int g = ((p >> 3) & 0xFC) + ((cg * gain) >> 8);
-            int b = ((p << 3) & 0xF8) + ((cb * gain) >> 8);
-            if (r > 255) r = 255;
-            if (g > 255) g = 255;
-            if (b > 255) b = 255;
-            buf[yy * w + xx] = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
-        }
-}
-
 /* --- inject the spectrum: one disc per band on a rotating ring --- */
-static void vis_warp_inject(uint16_t *buf, int w, int h, float ang, int hue_off)
-{
-    int cx = w / 2, cy = h / 2;
-    for (int b = 0; b < VIS_BARS; b++) {
-        float lv = vis_bar[b];
-        if (lv < 0.08f) continue;
-        float a = ang + (float)b * 2.0f * (float)M_PI / (float)VIS_BARS;
-        float rr = (float)(w / 6) + lv * (float)(w / 4);
-        int x = cx + (int)(rr * cosf(a));
-        int y = cy + (int)(rr * sinf(a) * (float)h / (float)w);
-        uint16_t col = r36s_vis_part_col((b + hue_off) % 6, 200);
-        int rad = 2 + (int)(lv * 3.0f);
-        int gain = 60 + (int)(lv * 195.0f);
-        vis_warp_disc(buf, w, h, x, y, rad, col, gain);
-    }
-}
-
 /* --- upscale a low-res buffer to the full 640x480 frame --- */
-static void vis_warp_upscale(const uint16_t *src, int sw, int sh, int scale)
-{
-    for (int y = 0; y < sh; y++) {
-        const uint16_t *row = &src[y * sw];
-        for (int sy = 0; sy < scale; sy++) {
-            uint16_t *dst = &frame640[(y * scale + sy) * 640];
-            for (int x = 0; x < sw; x++) {
-                uint16_t p = row[x];
-                for (int sx = 0; sx < scale; sx++) dst[x * scale + sx] = p;
-            }
-        }
-    }
-}
-
 /* vis_ring.h — radial waveform ring helper (v19 feed).
  *
  * The classic MilkDrop waveform shape: the audio waveform drawn
@@ -1877,56 +2925,102 @@ static void vis_warp_upscale(const uint16_t *src, int sw, int sh, int scale)
  */
 #pragma once
 
-static void vis_ring_draw(int cx, int cy, int r0, int n, float rot,
-                          int lobes, float env, int hue_rot)
-{
-    int px[160], py[160];
-    if (n > 160) n = 160;
-    for (int i = 0; i < n; i++) {
-        int idx = (vis_wave_wr - 1280 + i * 10) & 2047;
-        float s = (float)vis_wave[idx] / 32768.0f;
-        float th = rot + (float)i * 2.0f * (float)M_PI / (float)n;
-        float r = (float)r0 + s * 55.0f
-                + 16.0f * sinf(th * (float)lobes) * (0.4f + env * 0.6f);
-        px[i] = cx + (int)(r * cosf(th));
-        py[i] = cy + (int)(r * sinf(th));
-    }
-    /* glow: dim discs at each vertex */
-    for (int i = 0; i < n; i++) {
-        uint16_t c = r36s_vis_part_col((i * 6 / n + hue_rot) % 6, 120);
-        vis_disc(px[i], py[i], 2, c);
-    }
-    /* bright core: segments between the vertices */
-    for (int i = 0; i < n; i++) {
-        int j = (i + 1) % n;
-        uint16_t c = r36s_vis_part_col((i * 6 / n + hue_rot) % 6, 255);
-        vis_line(px[i], py[i], px[j], py[j], c);
-    }
-}
-
 /* --- modes: A cycles them while VIS is on (see ev_key); the script
  * "vmode" action does the same for the qemu proof. Persists for the
  * session. --- */
-enum { VIS_SPECTRUM, VIS_SCOPE, VIS_PLASMA, VIS_VECTOR, VIS_PLANETS, VIS_ORGANIC,
-       VIS_TUNNEL, VIS_STARFIELD, VIS_KALEIDOSCOPE, VIS_FIRE, VIS_RADIAL, VIS_WAVE, VIS_GOOM,
-       VIS_SYNTHWAVE, VIS_RADAR, VIS_INVADERS, VIS_MAZE, VIS_VECTCUBE, VIS_HELIX, VIS_VORTEX, VIS_LISSAJOUS,
-       VIS_WARP, VIS_WAVEFORM, VIS_MILKDROP, VIS_MATRIX, VIS_CONWAY,
-       VIS_FOREST, VIS_LAKE, VIS_SKY, VIS_BEACH, VIS_DESERT, VIS_CLUB, VIS_CAMP, VIS_FARM,
-       VIS_CITY, VIS_OCEAN, VIS_MOUNTAINS, VIS_SPACE, VIS_RAIN, VIS_SUNSET, VIS_NMODES };
+/* max2frames: THE ROSTER CUT (the designer's word, 2026-12-14:
+ * "lose all the vis bar tesseract and the dancers"). Four modes
+ * survive — every one of them a dancer visualisation:
+ *   DANCER     the company, solo and together, with treatments
+ *   CLUB       the whole stage actor, the room, the lasers
+ *   GOOMSTAGE  the dancers on the Goom
+ *   DANCEFLOOR the stage actor over a perspective floor, the
+ *              company dancing in front of it
+ * Everything else — SPECTRUM/FFT included — is deleted, code
+ * and all. Mode 0 (DANCER) is the power-on default. */
+enum { VIS_DANCER, VIS_CLUB, VIS_GOOMSTAGE, VIS_DANCEFLOOR, VIS_WAREHOUSE, VIS_CAMPFIRE, VIS_DESERT, VIS_CATHEDRAL, VIS_PIER, VIS_CATS, VIS_WF11, VIS_NMODES };
 static int vis_mode;
 static const char *vis_mode_names[VIS_NMODES] =
-    { "SPECTRUM", "SCOPE", "PLASMA", "VECTOR", "PLANETS", "ORGANIC",
-      "TUNNEL", "STARFIELD", "KALEIDOSCOPE", "FIRE", "RADIAL", "WAVE", "GOOM",
-      "SYNTHWAVE", "RADAR", "INVADERS", "MAZE", "VECTCUBE", "HELIX", "VORTEX", "LISSAJOUS",
-      "WARP", "WAVEFORM", "MILKDROP", "MATRIX", "CONWAY",
-      "FOREST", "LAKE", "SKY", "BEACH", "DESERT", "CLUB", "CAMP", "FARM",
-      "CITY", "OCEAN", "MOUNTAINS", "SPACE", "RAIN", "SUNSET" };
+    { "DANCER", "CLUB", "GOOMSTAGE", "DANCEFLOOR", "WAREHOUSE RAIN", "CAMPFIRE", "DESERT ROADSIDE", "LIGHT CATHEDRAL", "SEAFRONT PIER", "DANCING CATS", "WARP FACTOR 11" };
 static const char *vis_mode_name(void) { return vis_mode_names[vis_mode]; }
 static void vis_mode_cycle(void)
 {
     vis_mode = (vis_mode + 1) % VIS_NMODES;
     live_dirty = 1;
     logmsg("vis: mode %s\n", vis_mode_names[vis_mode]);
+}
+/* ================================================================
+ * max2framesfix: THE MERGE — VIS mode changes blend, they do
+ * not hard-cut (Ian: "the way Goom merges between its
+ * patterns"). One held frame buffer keeps the last presented
+ * VIS picture; when the mode that produced it differs from
+ * the mode now on screen, the outgoing picture scales up
+ * slightly — zooming past the observer — while fading into
+ * the incoming mode's live frames over ~0.5 s. The composite
+ * runs at present level (render_frame's VIS branch calls
+ * vis_trans_composite after render_vis), so every trigger —
+ * the A cycle, the CYCLE advance, the idle screensaver's own
+ * stepping and entry — merges the same way, and every mode
+ * pair in the roster is covered. Any real input ends a merge
+ * at once (vis_trans_skip, called from ev_key / ev_abs). The
+ * audio path and the present tiers are untouched: this only
+ * ever rewrites frame640 after the mode has rendered.
+ * ================================================================ */
+#define VIS_TRANS_MS 500u
+static uint16_t vis_hold[640 * 480];   /* the one held frame */
+static int vis_hold_have;              /* a VIS frame is held */
+static int vis_hold_mode = -1;         /* the mode it shows */
+static uint32_t vis_trans_t0;          /* merge start (now_ms); 0 = no merge */
+
+static void vis_trans_skip(void)
+{
+    vis_trans_t0 = 0;
+}
+
+static void vis_trans_blend(float k)
+{
+    /* the held frame, zooming gently past the observer
+     * (x1.00 -> x1.14 across the merge, centre-anchored,
+     * nearest-sampled) while its weight falls 1 -> 0 */
+    int inv_q = (int)(256.0f / (1.0f + 0.14f * k));
+    int a_q = (int)((1.0f - k) * 256.0f);
+    int b_q = 256 - a_q;
+    for (int y = 0; y < 480; y++) {
+        int sy = 240 + (((y - 240) * inv_q) >> 8);
+        if (sy < 0) sy = 0; else if (sy > 479) sy = 479;
+        const uint16_t *hrow = vis_hold + (size_t)sy * 640;
+        uint16_t *drow = frame640 + (size_t)y * 640;
+        for (int x = 0; x < 640; x++) {
+            int sx = 320 + (((x - 320) * inv_q) >> 8);
+            if (sx < 0) sx = 0; else if (sx > 639) sx = 639;
+            uint16_t hp = hrow[sx], dp = drow[x];
+            int r = (((hp >> 11) & 31) * a_q + ((dp >> 11) & 31) * b_q) >> 8;
+            int g = (((hp >> 5) & 63) * a_q + ((dp >> 5) & 63) * b_q) >> 8;
+            int b = ((hp & 31) * a_q + (dp & 31) * b_q) >> 8;
+            drow[x] = (uint16_t)((r << 11) | (g << 5) | b);
+        }
+    }
+}
+
+static void vis_trans_composite(void)
+{
+    if (vis_hold_have && vis_hold_mode != vis_mode && !vis_trans_t0) {
+        vis_trans_t0 = now_ms;   /* the mode changed under us: merge */
+        logmsg("vis: merge %s -> %s\n", vis_mode_names[vis_hold_mode],
+               vis_mode_names[vis_mode]);
+    }
+    if (vis_trans_t0) {
+        uint32_t el = now_ms - vis_trans_t0;
+        if (el >= VIS_TRANS_MS) vis_trans_t0 = 0;
+        else vis_trans_blend((float)el / (float)VIS_TRANS_MS);
+    }
+    if (!vis_trans_t0) {
+        /* settled: this frame becomes the held one, so the next
+         * change merges from what was truly on screen */
+        memcpy(vis_hold, frame640, sizeof vis_hold);
+        vis_hold_have = 1;
+        vis_hold_mode = vis_mode;
+    }
 }
 /* --- navigation: SELECT right past GLOBAL opens VIS; SELECT left
  * from VIS closes it; anything else that moves the firmware page
@@ -2013,47 +3107,7 @@ static void vis_circle(int cx, int cy, int r, uint16_t c)
 }
 /* --- mode renderers: content area y 26..360, x 0..639. --- */
 /* SPECTRUM (the original design): waveform strip on top, 24 bars. */
-static void vis_render_spectrum(void)
-{
-    uint16_t wc = r36s_vis_part_col(3, 255);   /* LINE's acid */
-    for (int x = 0; x < 640; x++) {
-        int idx = (vis_wave_wr - 1280 + x * 2) & (VIS_WAVE_N - 1);
-        int y = 64 + (int)vis_wave[idx] * 38 / 32768;
-        if (y < 26) y = 26;
-        if (y > 102) y = 102;
-        fpx(x, y - 1, wc);
-        fpx(x, y, wc);
-        fpx(x, y + 1, wc);
-    }
-    {
-        int y0 = 350;   /* baseline */
-        frect(8, y0, 624, 2, C_DIMT);
-        for (int b = 0; b < VIS_BARS; b++) {
-            int h = (int)(vis_bar[b] * 210.0f);
-            int x = 8 + b * 26;
-            uint16_t c = r36s_vis_part_col(b % 6, 255);
-            if (h > 0) {
-                frect(x, y0 - h, 20, h, c);
-                frect(x, y0 - h, 20, 3, C_TEXT);   /* bright cap */
-            }
-        }
-    }
-}
 /* SCOPE: the waveform big, across the whole content area. */
-static void vis_render_scope(void)
-{
-    uint16_t wc = r36s_vis_part_col(3, 255);   /* LINE's acid */
-    frect(0, 193, 640, 1, C_DIMT);   /* centre line */
-    for (int x = 0; x < 640; x++) {
-        int idx = (vis_wave_wr - 1280 + x * 2) & (VIS_WAVE_N - 1);
-        int y = 193 - (int)vis_wave[idx] * 150 / 32768;
-        if (y < 30) y = 30;
-        if (y > 356) y = 356;
-        fpx(x, y - 1, wc);
-        fpx(x, y, wc);
-        fpx(x, y + 1, wc);
-    }
-}
 /* PLASMA: classic sine field at 80x42, upscaled 8x. The palette is
  * the firmware's part hues (via part_col, so the hue sway is in
  * it); brightness ramps with the field and pulses with the beat. */
@@ -2061,143 +3115,28 @@ static void vis_render_scope(void)
 #define VIS_PLASMA_H 42
 #define VIS_PLASMA_Y0 26
 static int16_t vis_sin_tab[256];
-static uint8_t vis_plasma_dist[VIS_PLASMA_H][VIS_PLASMA_W];
-static uint16_t vis_plasma_pal[64];
-static int vis_plasma_ready, vis_plasma_t;
-static void vis_plasma_init(void)
-{
-    if (vis_plasma_ready) return;
-    for (int i = 0; i < 256; i++)
-        vis_sin_tab[i] = (int16_t)(127.0f * sinf(2.0f * (float)M_PI * (float)i / 256.0f));
-    for (int y = 0; y < VIS_PLASMA_H; y++)
-        for (int x = 0; x < VIS_PLASMA_W; x++) {
-            float dx = (float)x - 40.0f, dy = (float)y - 21.0f;
-            vis_plasma_dist[y][x] = (uint8_t)(sqrtf(dx * dx + dy * dy) + 0.5f);
-        }
-    vis_plasma_ready = 1;
-}
-static void vis_render_plasma(float env)
-{
-    vis_plasma_init();
-    vis_plasma_t += 2;
-    /* palette: part hues cycling, brightness ramping, beat lift. */
-    for (int i = 0; i < 64; i++) {
-        int v = 24 + i * 3 + (int)(env * 40.0f);
-        if (v > 255) v = 255;
-        vis_plasma_pal[i] = r36s_vis_part_col(i % 6, v);
-    }
-    int t = vis_plasma_t;
-    int t2 = t * 5 / 4;
-    for (int cy = 0; cy < VIS_PLASMA_H; cy++) {
-        uint16_t *row = frame640 + (VIS_PLASMA_Y0 + cy * 8) * 640;
-        for (int cx = 0; cx < VIS_PLASMA_W; cx++) {
-            int v = vis_sin_tab[(cx * 3 + t) & 255]
-                  + vis_sin_tab[(cy * 3 + t2) & 255]
-                  + vis_sin_tab[((cx + cy) * 2 + t) & 255]
-                  + vis_sin_tab[(vis_plasma_dist[cy][cx] * 3 - t) & 255];
-            int inten = (v + 512) >> 2;   /* 0..255 */
-            inten += (int)(env * 48.0f);
-            if (inten > 255) inten = 255;
-            if (inten < 0) inten = 0;
-            uint16_t col = vis_plasma_pal[inten >> 2];
-            uint16_t *p = row + cx * 8;
-            for (int dy = 0; dy < 8; dy++) {
-                for (int dx = 0; dx < 8; dx++) p[dx] = col;
-                p += 640;
-            }
-        }
-    }
-}
+
+
+
 /* VECTOR: a mid/side vectorscope — horizontal is the mono sum,
  * vertical is the stereo difference. The mix is mostly centred
  * (side RMS ~0.015 vs mid ~0.2), so the sum is zoomed x2 and the
  * difference x10; no channel delay — a delayed right channel turns
  * every kick transient into fake side energy and pins the figure
  * to the rails. Crisp lines, no fill. */
-static void vis_render_vector(void)
-{
-    vis_line(40, 193, 600, 193, C_DIMT);   /* crosshair */
-    vis_line(320, 40, 320, 350, C_DIMT);
-    uint16_t c = r36s_vis_part_col(0, 255);   /* KICK's magenta */
-    int px = -1, py = -1;
-    for (int i = 0; i < 512; i++) {
-        int idx = (vis_wave_wr - VIS_WAVE_N + i * 4) & (VIS_WAVE_N - 1);
-        int mid = ((int)vis_wave_l[idx] + (int)vis_wave_r[idx]) >> 1;
-        int side = ((int)vis_wave_l[idx] - (int)vis_wave_r[idx]) * 10;
-        int x = 320 + mid * 300 / 32768;
-        int y = 193 - side * 150 / 32768;
-        if (x < 40) x = 40; if (x > 600) x = 600;
-        if (y < 40) y = 40; if (y > 350) y = 350;
-        if (px >= 0) vis_line(px, py, x, y, c);
-        px = x; py = y;
-    }
-}
 /* PLANETS: six bodies (one per part hue) orbiting a pulsing sun.
  * Speed follows the beat, size follows the spectrum bars, trails
  * fade behind them. */
-static const int vis_planet_orbit[6] = { 45, 70, 95, 120, 145, 165 };
-static const float vis_planet_speed[6] = { 0.030f, 0.024f, 0.019f, 0.015f, 0.012f, 0.010f };
-static float vis_planet_ang[6] = { 0.0f, 1.05f, 2.10f, 3.15f, 4.20f, 5.25f };
-static int16_t vis_planet_trail[6][10][2];
-static int vis_planet_init;
-static void vis_render_planets(float env)
-{
-    int cx = 320, cy = 193;
-    for (int b = 0; b < 6; b++)
-        vis_circle(cx, cy, vis_planet_orbit[b], dim565(r36s_vis_part_col(b, 120)));
-    vis_disc(cx, cy, 22 + (int)(env * 10.0f), dim565(r36s_vis_part_col(0, 255)));   /* halo */
-    vis_disc(cx, cy, 16 + (int)(env * 10.0f), r36s_vis_part_col(0, 255));   /* the sun */
-    for (int b = 0; b < 6; b++) {
-        vis_planet_ang[b] += vis_planet_speed[b] * (0.6f + env * 1.5f);
-        int px = cx + (int)(vis_planet_orbit[b] * cosf(vis_planet_ang[b]));
-        int py = cy + (int)(vis_planet_orbit[b] * sinf(vis_planet_ang[b]));
-        if (!vis_planet_init)
-            for (int j = 0; j < 10; j++) {
-                vis_planet_trail[b][j][0] = (int16_t)px;
-                vis_planet_trail[b][j][1] = (int16_t)py;
-            }
-        for (int j = 9; j > 0; j--) {
-            vis_planet_trail[b][j][0] = vis_planet_trail[b][j - 1][0];
-            vis_planet_trail[b][j][1] = vis_planet_trail[b][j - 1][1];
-        }
-        vis_planet_trail[b][0][0] = (int16_t)px;
-        vis_planet_trail[b][0][1] = (int16_t)py;
-        int pr = 4 + (int)(vis_bar[b * 4] * 10.0f);
-        for (int j = 9; j >= 1; j--) {
-            int tr = pr * (10 - j) / 10;
-            int v = 40 + (9 - j) * 20;
-            vis_disc(vis_planet_trail[b][j][0], vis_planet_trail[b][j][1], tr, r36s_vis_part_col(b, v));
-        }
-        vis_disc(px, py, pr, r36s_vis_part_col(b, 255));
-    }
-    vis_planet_init = 1;
-}
+
+
+
+
+
 /* ORGANIC: four slowly drifting wobbly blobs (sine-warped discs,
  * fan-filled). Centres wander, radii pulse with the beat and the
  * level, warp follows the level. */
-static float vis_org_t;
-static const float vis_org_phi[4] = { 0.0f, 1.7f, 3.4f, 5.1f };
-static void vis_render_organic(float env)
-{
-    vis_org_t += 1.0f;
-    for (int b = 0; b < 4; b++) {
-        int cx = 320 + (int)(130.0f * sinf(vis_org_t * 0.008f + vis_org_phi[b]));
-        int cy = 193 + (int)(85.0f * sinf(vis_org_t * 0.011f + vis_org_phi[b] * 1.7f));
-        float R = (55.0f + (float)b * 8.0f) * (1.0f + 0.25f * env + 0.2f * vis_bar[b * 6]);
-        float w1 = 0.22f + 0.10f * vis_bar[b * 6];
-        float w2 = 0.14f;
-        float ph1 = vis_org_t * 0.02f + (float)b;
-        float ph2 = -vis_org_t * 0.013f + (float)b * 2.1f;
-        uint16_t col = r36s_vis_part_col(b, 200);
-        for (int s = 0; s < 128; s++) {
-            float th = 2.0f * (float)M_PI * (float)s / 128.0f;
-            float r = R * (1.0f + w1 * sinf(3.0f * th + ph1) + w2 * sinf(5.0f * th + ph2));
-            int bx = cx + (int)(r * cosf(th));
-            int by = cy + (int)(r * sinf(th));
-            vis_line(cx, cy, bx, by, col);
-        }
-    }
-}
+
+
 /* --- v16 modes: six more, same rules —
  * software-rendered, audio-reactive, firmware part hues only,
  * cheap enough to keep drift r > 1. --- */
@@ -2205,80 +3144,14 @@ static void vis_render_organic(float env)
  * 12 points; each ring's depth cycles 1..11 (near rings wrap to the
  * back), the rush speed pulses with the beat, and the rings slowly
  * rotate. Nearer rings are brighter; spokes join consecutive rings. */
-static float vis_tunnel_z;
-static void vis_render_tunnel(float env)
-{
-    vis_tunnel_z += 0.05f + env * 0.20f;
-    const int NR = 10, NP = 12;
-    float rot = vis_tunnel_z * 0.15f;
-    int px[NR][NP], py[NR][NP];
-    for (int r = 0; r < NR; r++) {
-        /* depth 1 (at the viewer) .. 11 (far); wraps as it rushes. */
-        float d = 1.0f + fmodf((float)r + vis_tunnel_z, 10.0f);
-        float rad = 560.0f / d;   /* perspective: near rings fill the screen */
-        for (int i = 0; i < NP; i++) {
-            float a = 2.0f * (float)M_PI * (float)i / (float)NP + rot;
-            px[r][i] = 320 + (int)(rad * cosf(a));
-            py[r][i] = 193 + (int)(rad * sinf(a));
-        }
-    }
-    for (int r = 0; r < NR; r++) {
-        int v = 255 - r * 18;   /* far rings dimmer */
-        uint16_t c = r36s_vis_part_col(r % 6, v);
-        for (int i = 0; i < NP; i++) {
-            int j = (i + 1) % NP;
-            vis_line(px[r][i], py[r][i], px[r][j], py[r][j], c);
-            if (r + 1 < NR)
-                vis_line(px[r][i], py[r][i], px[r + 1][i], py[r + 1][i],
-                         r36s_vis_part_col(r % 6, v > 90 ? v - 90 : 30));
-        }
-    }
-}
+
 /* STARFIELD: stars flying out from the centre. Speed scales with the
  * level and bursts on the beat; a star that passes the viewer
  * respawns at the far end. Positions come from a small LCG so the
  * field is deterministic (the render tests rely on it). */
-#define VIS_STARS 240
-static float vis_star_x[VIS_STARS], vis_star_y[VIS_STARS], vis_star_z[VIS_STARS];
-static uint32_t vis_star_seed = 12345u;
-static int vis_star_init;
-static uint32_t vis_star_rand(void)
-{
-    vis_star_seed = vis_star_seed * 1664525u + 1013904223u;
-    return vis_star_seed >> 8;
-}
-static void vis_render_starfield(float env)
-{
-    float level = 0.0f;
-    for (int b = 0; b < VIS_BARS; b++) level += vis_bar[b];
-    level /= (float)VIS_BARS;
-    float speed = 0.25f + level * 1.5f + env * 1.5f;
-    for (int s = 0; s < VIS_STARS; s++) {
-        if (!vis_star_init) {
-            vis_star_x[s] = (float)(vis_star_rand() % 640) - 320.0f;
-            vis_star_y[s] = (float)(vis_star_rand() % 380) - 190.0f;
-            /* initial depths biased low (u*u), so the first frame is
-             * already spread out instead of a central clump; respawns
-             * (below) start far out and fly in. */
-            float u = (float)(vis_star_rand() % 1000) / 1000.0f;
-            vis_star_z[s] = 0.3f + 5.7f * u * u;
-        }
-        vis_star_z[s] -= speed * 0.15f;
-        if (vis_star_z[s] < 0.2f) {
-            vis_star_x[s] = (float)(vis_star_rand() % 640) - 320.0f;
-            vis_star_y[s] = (float)(vis_star_rand() % 380) - 190.0f;
-            vis_star_z[s] = 5.0f;
-        }
-        int sx = 320 + (int)(vis_star_x[s] / vis_star_z[s]);
-        int sy = 193 + (int)(vis_star_y[s] / vis_star_z[s]);
-        int v = 255 - (int)(vis_star_z[s] * 40.0f);
-        if (v < 40) v = 40;
-        uint16_t c = r36s_vis_part_col(s % 6, v);
-        fpx(sx, sy, c);
-        if (vis_star_z[s] < 1.0f) fpx(sx + 1, sy, c);   /* near stars streak */
-    }
-    vis_star_init = 1;
-}
+
+
+
 /* KALEIDOSCOPE: a low-res sine field (80x42, like PLASMA), mirrored
  * into four quadrants — flip H, flip V, flip both — so the pattern
  * is symmetric about both axes. Hue is fixed by position (a stable
@@ -2286,129 +3159,18 @@ static void vis_render_starfield(float env)
  * the cell + the beat. Palette precomputed per present (6 hues x 16
  * brightness steps), so the per-cell cost is one lookup and four
  * 4x4 block stamps — the same pixel count as PLASMA. */
-#define VIS_KAL_W 80
-#define VIS_KAL_H 42
-static int vis_kal_t;
-static void vis_render_kaleidoscope(float env)
-{
-    vis_kal_t += 2;
-    uint16_t pal[6][16];
-    for (int h = 0; h < 6; h++)
-        for (int i = 0; i < 16; i++) {
-            int v = 40 + i * 14 + (int)(env * 30.0f);
-            if (v > 255) v = 255;
-            pal[h][i] = r36s_vis_part_col(h, v);
-        }
-    int t = vis_kal_t;
-    for (int qy = 0; qy < VIS_KAL_H; qy++) {
-        for (int qx = 0; qx < VIS_KAL_W; qx++) {
-            int v = vis_sin_tab[(qx * 7 + t) & 255]
-                  + vis_sin_tab[(qy * 9 - t) & 255]
-                  + vis_sin_tab[((qx + qy) * 5 + t) & 255];
-            int inten = (v + 384) >> 2;   /* field in [-381,381] -> [0,191] */
-            inten += (int)(vis_bar[qx * VIS_BARS / VIS_KAL_W] * 70.0f);
-            inten += (int)(env * 40.0f);
-            if (inten > 255) inten = 255;
-            if (inten < 0) inten = 0;
-            /* hue is a positional mosaic that slowly flows with time
-             * (one step every 12 presents); brightness follows the
-             * field, so the pattern dances while the colours drift. */
-            int hue = (qx / 10 + qy / 6 + t / 24) % 6;
-            uint16_t col = pal[hue][inten >> 4];
-            /* stamp the 4x4 block into all four quadrants (content
-             * area y 26..362: top half 26..194, bottom half 194..362). */
-            int xs[4] = { qx * 4, 640 - (qx + 1) * 4, qx * 4, 640 - (qx + 1) * 4 };
-            int ys[4] = { 26 + qy * 4, 26 + qy * 4, 194 + (VIS_KAL_H - 1 - qy) * 4, 194 + (VIS_KAL_H - 1 - qy) * 4 };
-            for (int q = 0; q < 4; q++) {
-                uint16_t *p = frame640 + ys[q] * 640 + xs[q];
-                for (int dy = 0; dy < 4; dy++) {
-                    for (int dx = 0; dx < 4; dx++) p[dx] = col;
-                    p += 640;
-                }
-            }
-        }
-    }
-}
+
 /* FIRE: a flame field rising from the bottom. Integer heat grid
  * 160x84 (upscaled 4x into the content area); the bottom rows are
  * seeded with noise scaled by the bass level and the beat, heat
  * rises one row per present and cools as it climbs. Palette maps
  * heat to the part hues (magenta base, bright acid tip). */
-#define VIS_FIRE_W 160
-#define VIS_FIRE_H 84
-static uint8_t vis_fire_heat[VIS_FIRE_H][VIS_FIRE_W];
-static uint32_t vis_fire_seed = 999u;
-static void vis_render_fire(float env)
-{
-    float bass = (vis_bar[0] + vis_bar[1] + vis_bar[2]) / 3.0f;
-    int seed = (int)(140.0f + bass * 115.0f + env * 60.0f);
-    if (seed > 255) seed = 255;
-    for (int x = 0; x < VIS_FIRE_W; x++) {
-        vis_fire_seed = vis_fire_seed * 1664525u + 1013904223u;
-        vis_fire_heat[VIS_FIRE_H - 1][x] = (uint8_t)((vis_fire_seed >> 16) % (seed + 1));
-        vis_fire_heat[VIS_FIRE_H - 2][x] = (uint8_t)((vis_fire_seed >> 16) % (seed * 3 / 4 + 1));
-    }
-    for (int y = VIS_FIRE_H - 3; y >= 0; y--) {
-        /* bottom-up, so heat cascades: a row reads the row below as
-         * just updated this pass, and the flame reaches full height
-         * in a couple of presents (in headless runs a PPM capture is
-         * the only present, so a top-down pass would show a 4-row
-         * strip). */
-        for (int x = 0; x < VIS_FIRE_W; x++) {
-            int xm1 = x > 0 ? x - 1 : 0, xp1 = x < VIS_FIRE_W - 1 ? x + 1 : VIS_FIRE_W - 1;
-            int v = (vis_fire_heat[y + 1][xm1] + vis_fire_heat[y + 1][x]
-                   + vis_fire_heat[y + 1][xp1] + vis_fire_heat[y + 2][x]) >> 2;
-            v -= 3;   /* cooling as it climbs — the flame tapers out */
-            if (v < 0) v = 0;
-            vis_fire_heat[y][x] = (uint8_t)v;
-        }
-    }
-    uint16_t pal[64];
-    uint16_t bg = r36s_vis_part_col(1, 14);   /* the frame background */
-    for (int i = 0; i < 64; i++) {
-        int heat = i * 4;
-        if (heat < 8) { pal[i] = bg; continue; }   /* no haze: cold = background */
-        int hue = heat < 85 ? 0 : heat < 170 ? 4 : 3;
-        int v = 60 + heat;
-        if (v > 255) v = 255;
-        pal[i] = r36s_vis_part_col(hue, v);
-    }
-    for (int cy = 0; cy < VIS_FIRE_H; cy++) {
-        uint16_t *row = frame640 + (26 + cy * 4) * 640;
-        for (int cx = 0; cx < VIS_FIRE_W; cx++) {
-            uint16_t col = pal[vis_fire_heat[cy][cx] >> 2];
-            uint16_t *p = row + cx * 4;
-            for (int dy = 0; dy < 4; dy++) {
-                for (int dx = 0; dx < 4; dx++) p[dx] = col;
-                p += 640;
-            }
-        }
-    }
-}
+
+
 /* RADIAL: the spectrum as 24 circular bars radiating from a pulsing
  * hub — the same 24 bands as SPECTRUM, but polar, so the two modes
  * read completely differently. Bars are 3 lines thick with a bright
  * tip; the hub ring breathes with the beat. */
-static void vis_render_radial(float env)
-{
-    int cx = 320, cy = 193;
-    int hub = 42 + (int)(env * 8.0f);
-    vis_circle(cx, cy, hub, dim565(r36s_vis_part_col(0, 120)));
-    vis_disc(cx, cy, 6, r36s_vis_part_col(0, 255));
-    for (int b = 0; b < VIS_BARS; b++) {
-        float a = 2.0f * (float)M_PI * (float)b / (float)VIS_BARS - (float)M_PI / 2.0f;
-        float ca = cosf(a), sa = sinf(a);
-        int len = hub + (int)(vis_bar[b] * 130.0f);
-        int x0 = cx + (int)(hub * ca), y0 = cy + (int)(hub * sa);
-        int x1 = cx + (int)(len * ca), y1 = cy + (int)(len * sa);
-        uint16_t c = r36s_vis_part_col(b % 6, 255);
-        int px = (int)(sa * 3.0f), py = (int)(-ca * 3.0f);
-        vis_line(x0, y0, x1, y1, c);
-        vis_line(x0 + px, y0 + py, x1 + px, y1 + py, c);
-        vis_line(x0 - px, y0 - py, x1 - px, y1 - py, c);
-        vis_disc(x1, y1, 3, C_TEXT);   /* bright tip */
-    }
-}
 /* WAVE: an undulating 3D wireframe landscape. A 32x16 grid seen from
  * a low viewpoint — far rows (top, near the horizon) are compressed,
  * near rows (bottom) spread wide; height comes from the waveform
@@ -2416,32 +3178,6 @@ static void vis_render_radial(float env)
  * the beat. Rows and columns are drawn as lines in the part hues. */
 #define VIS_WAVE_COLS 32
 #define VIS_WAVE_ROWS 16
-static void vis_render_wave(float env)
-{
-    int px[VIS_WAVE_ROWS][VIS_WAVE_COLS], py[VIS_WAVE_ROWS][VIS_WAVE_COLS];
-    float amp = 1.0f + env * 0.3f;
-    for (int r = 0; r < VIS_WAVE_ROWS; r++) {
-        /* r=0 far (horizon, top) .. r=15 near (bottom). */
-        float depth = 14.5f - (float)r * 0.9f;
-        float scale = 420.0f / depth;
-        int base_y = 60 + (int)(280.0f / depth);
-        for (int c = 0; c < VIS_WAVE_COLS; c++) {
-            int wi = (vis_wave_wr - VIS_WAVE_N + c * 64 + r * 8) & (VIS_WAVE_N - 1);
-            float h = (float)vis_wave[wi] / 32768.0f;
-            h += vis_bar[(c * VIS_BARS) / VIS_WAVE_COLS] * 0.6f - 0.3f;
-            px[r][c] = 320 + (int)(((float)c - 16.0f) * scale * 0.09f);
-            py[r][c] = base_y - (int)(h * 90.0f * amp / depth);
-        }
-    }
-    for (int r = 0; r < VIS_WAVE_ROWS; r++)
-        for (int c = 0; c < VIS_WAVE_COLS - 1; c++)
-            vis_line(px[r][c], py[r][c], px[r][c + 1], py[r][c + 1],
-                     r36s_vis_part_col(r % 6, 220));
-    for (int c = 0; c < VIS_WAVE_COLS; c++)
-        for (int r = 0; r < VIS_WAVE_ROWS - 1; r++)
-            vis_line(px[r][c], py[r][c], px[r + 1][c], py[r + 1][c],
-                     r36s_vis_part_col(c % 6, 160));
-}
 /* --- v17 GOOM: the real Goom 2k4 visualiser (vendored GStreamer
  * core, src/goom/, LGPL-2.0+ — see goom-prep/README.md). Lifecycle:
  * goom_init(160, 120) once, lazily, on the first GOOM present (so
@@ -2481,7 +3217,12 @@ static int vis_goom_skip;         /* drop-frame: skip one update after an overru
 static uint32_t vis_goom_us;      /* last goom_update cost, us */
 static uint32_t vis_goom_overruns;   /* overruns this session */
 static int vis_goom_half;         /* v22: half-rate toggle — update every other VIS frame (15 fps) */
-static void vis_render_goom(void)
+/* v33: the Goom engine step, factored out of vis_render_goom —
+ * the DANCER mode's GOOM FILL treatment steps the same engine
+ * (one instance, one buffer) while it is on stage. Same contract
+ * as always: init once, half-rate updates (15 fps), an update
+ * over 20 ms skips the next one. */
+static void vis_goom_step(void)
 {
     if (!vis_goom_ready) {
         vis_goom = goom_init(VIS_GOOM_W, VIS_GOOM_H);
@@ -2489,10 +3230,7 @@ static void vis_render_goom(void)
         vis_goom_ready = 1;
         logmsg("vis: GOOM init %s (160x120, 15 fps, auto mode)\n", vis_goom ? "ok" : "FAILED");
     }
-    /* v22: half rate — update on alternate VIS frames only. The
-     * toggle flips every call, so the update runs at 15 fps. The
-     * frame still upscales every VIS frame (the last Goom frame
-     * is simply shown again on the off frames). */
+    /* v22: half rate — update on alternate calls only. */
     vis_goom_half = !vis_goom_half;
     if (vis_goom && !vis_goom_skip && vis_goom_half) {
         gint16 data[2][512];
@@ -2511,32 +3249,38 @@ static void vis_render_goom(void)
     } else if (vis_goom_skip) {
         vis_goom_skip = 0;
     }
-    if (!vis_goom) return;   /* init failed: leave the background */
-    /* BGRA (little-endian) -> RGB565, upscaled 4x into the frame
-     * (v22: 160x120 -> 640x480, each source pixel becomes a 4x4
-     * block). */
+}
+/* v35: the Goom field as a stage backdrop (GOOMSTAGE/GOOMCUBE).
+ * The GOOM mode's own blit, dressed for company: the title strip
+ * stays solid (the chrome draws its text on it), but there is NO
+ * bottom strip — the cast's floor / the cube live there. Instead
+ * the field is dimmed one half-step under the info band
+ * (y >= 348) so the info text keeps its contrast against the
+ * bright field. While idle: the pure field — no strip, no dim
+ * (the v27 rule). */
+static void vis_goom_field(void)
+{
+    vis_goom_step();
+    if (!vis_goom) return;
     for (int y = 0; y < VIS_GOOM_H; y++) {
         const uint32_t *src = vis_goom_buf + (size_t)y * VIS_GOOM_W;
+        int dim = (!idle_active && 4 * y >= 348);
         for (int x = 0; x < VIS_GOOM_W; x++) {
             uint32_t px = src[x];
             uint16_t c = (uint16_t)((((px >> 19) & 0x1Fu) << 11)
                                   | (((px >> 10) & 0x3Fu) << 5)
                                   | ((px >> 3) & 0x1Fu));
+            if (dim) c = dim565(c);
             for (int dy = 0; dy < 4; dy++) {
                 uint16_t *row = frame640 + (4 * y + dy) * 640 + 4 * x;
                 row[0] = c; row[1] = c; row[2] = c; row[3] = c;
             }
         }
     }
-    /* HUD strips: the title row and info block sit on solid
-     * background over the full-frame picture (render_vis draws the
-     * text after the mode picture). */
-    {
-        uint16_t bg = r36s_vis_part_col(1, 14);
-        frect(0, 0, 640, 26, bg);
-        frect(0, 364, 640, 116, bg);
-    }
+    if (!idle_active)
+        frect(0, 0, 640, 26, r36s_vis_part_col(1, 14));
 }
+
 /* --- the frame: 640x480, drawn with the live panel's helpers. --- */
 /* vis_synthwave.c — SYNTHWAVE mode (v19 feed).
  * The classic synthwave meme: a car on a scrolling road.
@@ -2568,106 +3312,15 @@ static void vis_render_goom(void)
  * with the existing helpers; the harness provides it in
  * vis_common.h).
  */
-static float vis_synth_scroll;
-static const int vis_synth_peaks[16] = { 14, 26, 10, 22, 30, 12, 20, 28, 8, 24, 16, 30, 12, 22, 10, 18 };
 
-static void vis_render_synthwave(float env)
-{
-    const int HY = 200;   /* horizon */
-    float level = vis_level();
-    /* --- sun: centre (320,148), R 58. Magenta above the centre,
-     * gold below; stripe gaps below the centre widen downwards. --- */
-    {
-        int scx = 320, scy = 148, R = 58 + (int)(env * 4.0f);
-        for (int y = scy - R; y <= scy + R; y++) {
-            if (y < 26 || y > HY) continue;
-            int dy = y - scy;
-            int hw = (int)sqrtf((float)(R * R - dy * dy));
-            if (hw <= 0) continue;
-            if (dy > 0) {
-                /* stripe gaps: period grows with depth below centre */
-                int per = 8 + dy / 5;
-                if ((dy % per) < 3) continue;
-            }
-            uint16_t c = dy < 0 ? r36s_vis_part_col(0, 255)   /* magenta top */
-                                : r36s_vis_part_col(4, 255);  /* gold bottom */
-            frect(scx - hw, y, 2 * hw + 1, 1, c);
-        }
-    }
-    /* --- mountains: two ridgelines, filled to the horizon. --- */
-    {
-        for (int ridge = 0; ridge < 2; ridge++) {
-            int base_h = ridge == 0 ? 30 : 16;
-            uint16_t c = r36s_vis_part_col(ridge == 0 ? 1 : 5, ridge == 0 ? 110 : 70);
-            int prev_x = 0, prev_y = HY;
-            for (int x = 0; x <= 640; x += 40) {
-                int pk = vis_synth_peaks[(x / 40 + ridge * 5) % 16];
-                int h = base_h * pk / 30;
-                int y = HY - h;
-                /* fill the triangle-ish span between the previous
-                 * peak and this one down to the horizon */
-                int xs[4] = { prev_x, x, x, prev_x };
-                int ys[4] = { prev_y, y, HY, HY };
-                vis_polyfill(xs, ys, 4, c);
-                prev_x = x; prev_y = y;
-            }
-        }
-        frect(0, HY, 640, 1, dim565(r36s_vis_part_col(2, 160)));
-    }
-    /* --- road grid: scroll rushes with the beat + level. --- */
-    vis_synth_scroll += 0.05f + env * 0.22f + level * 0.06f;
-    if (vis_synth_scroll >= 9.0f) vis_synth_scroll -= 9.0f;
-    {
-        /* depth rows: d in [0,9) wraps as it rushes; y accelerates
-         * toward the viewer (perspective). */
-        for (int i = 0; i < 9; i++) {
-            float d = fmodf((float)i + vis_synth_scroll, 9.0f);
-            float f = 1.0f - 1.0f / (d + 1.0f);   /* 0 at horizon .. 0.9 near */
-            int y = HY + (int)((360 - HY) * f);
-            int v = 60 + (int)(d * 20.0f);
-            if (v > 255) v = 255;
-            frect(0, y, 640, 1, r36s_vis_part_col(2, v));
-        }
-        /* vertical lines fanning from the vanishing point */
-        for (int k = -6; k <= 6; k++) {
-            int xb = 320 + k * 110;
-            uint16_t c = (k == -2 || k == 2)
-                ? r36s_vis_part_col(3, 255)   /* road edges, acid */
-                : r36s_vis_part_col(2, 150);  /* grid, cyan */
-            vis_line(320 + k * 6, HY, xb, 360, c);
-        }
-    }
-    /* --- car: rear view, bottom centre, bounces on the beat. --- */
-    {
-        int bounce = (int)(env * 5.0f);
-        int by = 330 - bounce;   /* body top */
-        uint16_t edge = C_TEXT, fill = r36s_vis_part_col(5, 40);
-        /* body */
-        int bx[4] = { 272, 368, 368, 272 };
-        int byy[4] = { by, by, by + 22, by + 22 };
-        vis_polyfill(bx, byy, 4, fill);
-        vis_line(272, by, 368, by, edge);
-        vis_line(272, by + 22, 368, by + 22, edge);
-        vis_line(272, by, 272, by + 22, edge);
-        vis_line(368, by, 368, by + 22, edge);
-        /* cabin */
-        int cx[4] = { 292, 348, 340, 300 };
-        int cy[4] = { by, by, by - 18, by - 18 };
-        vis_polyfill(cx, cy, 4, fill);
-        vis_line(292, by, 300, by - 18, edge);
-        vis_line(348, by, 340, by - 18, edge);
-        vis_line(300, by - 18, 340, by - 18, edge);
-        /* wheels */
-        vis_disc(292, by + 22, 7, r36s_vis_part_col(1, 60));
-        vis_disc(348, by + 22, 7, r36s_vis_part_col(1, 60));
-        vis_circle(292, by + 22, 7, edge);
-        vis_circle(348, by + 22, 7, edge);
-        /* tail lights (red, bright on the beat) */
-        uint16_t tl = r36s_vis_part_col(0, 150 + (int)(env * 105.0f));
-        vis_disc(282, by + 8, 3, tl);
-        vis_disc(358, by + 8, 3, tl);
-    }
-}
+/* v33 cast state: the sun stripes' crawl (EVENTS), the car's
+ * lane drift, wheel angle and indicator (KICK). */
+
+
+/* v36: ARGUMENT WITH THE SUN — the dip, the flare count, the latch. */
+
+
+
 
 /* vis_radar.c — RADAR mode (v19 feed).
  * A WW2 phosphor-green radar scope.
@@ -2702,100 +3355,13 @@ static void vis_render_synthwave(float env)
  * that need it). Slots into the A-cycle after SYNTHWAVE as mode 14,
  * name "RADAR". Uses only names already in part_vis.c.
  */
-static float vis_radar_ang;
-#define VIS_RADAR_MAXBLIPS 12
-static float vis_radar_blip_ang[VIS_RADAR_MAXBLIPS];
-static float vis_radar_blip_r[VIS_RADAR_MAXBLIPS];
-static float vis_radar_blip_b[VIS_RADAR_MAXBLIPS];
-static int vis_radar_nblips;
-static uint32_t vis_radar_seed = 777u;
-static uint32_t vis_radar_rand(void)
-{
-    vis_radar_seed = vis_radar_seed * 1664525u + 1013904223u;
-    return vis_radar_seed >> 8;
-}
+
+
+
+
+
+
 /* P1 phosphor green: green with a touch of yellow. v 0..255. */
-static uint16_t vis_radar_phos(int v)
-{
-    if (v < 0) v = 0;
-    if (v > 255) v = 255;
-    int r = v * 11 / 255, g = v * 63 / 255;
-    return (uint16_t)((r << 11) | (g << 5));
-}
-
-static void vis_render_radar(float env, int beat)
-{
-    const int cx = 320, cy = 193, R = 155;
-    (void)env;
-    /* --- scope furniture: rings, crosshair, bearing ticks. --- */
-    vis_circle(cx, cy, R, vis_radar_phos(200));
-    vis_circle(cx, cy, R / 3, vis_radar_phos(70));
-    vis_circle(cx, cy, 2 * R / 3, vis_radar_phos(70));
-    vis_line(cx - R, cy, cx + R, cy, vis_radar_phos(60));
-    vis_line(cx, cy - R, cx, cy + R, vis_radar_phos(60));
-    for (int i = 0; i < 12; i++) {
-        float a = 2.0f * (float)M_PI * (float)i / 12.0f;
-        int x0 = cx + (int)((R - 8) * cosf(a)), y0 = cy + (int)((R - 8) * sinf(a));
-        int x1 = cx + (int)(R * cosf(a)), y1 = cy + (int)(R * sinf(a));
-        vis_line(x0, y0, x1, y1, vis_radar_phos(140));
-    }
-    /* --- sweep: one rotation per 6 beats (tempo-tied). At 136 BPM
-     * a beat is 13.24 frames at 30 fps, so one rotation is ~79
-     * frames (~2.6 s). --- */
-    vis_radar_ang += 2.0f * (float)M_PI / (6.0f * 30.0f * 60.0f / 136.0f);
-    if (vis_radar_ang > 2.0f * (float)M_PI) vis_radar_ang -= 2.0f * (float)M_PI;
-    /* afterglow wedge: 5 trailing lines, fading */
-    for (int k = 5; k >= 1; k--) {
-        float a = vis_radar_ang - k * 0.07f;
-        int x1 = cx + (int)(R * cosf(a)), y1 = cy + (int)(R * sinf(a));
-        vis_line(cx, cy, x1, y1, vis_radar_phos(30 + (6 - k) * 14));
-    }
-    {
-        int x1 = cx + (int)(R * cosf(vis_radar_ang));
-        int y1 = cy + (int)(R * sinf(vis_radar_ang));
-        vis_line(cx, cy, x1, y1, vis_radar_phos(255));
-    }
-    vis_disc(cx, cy, 4, vis_radar_phos(255));
-    /* --- blips: spawn on the beat, decay with phosphor
-     * persistence; the sweep repaints a blip when it passes it. --- */
-    if (beat) {
-        for (int s = 0; s < 2; s++) {
-            if (vis_radar_nblips < VIS_RADAR_MAXBLIPS) {
-                int i = vis_radar_nblips++;
-                vis_radar_blip_ang[i] = (float)(vis_radar_rand() % 6283) / 1000.0f;
-                vis_radar_blip_r[i] = 20.0f + (float)(vis_radar_rand() % 130);
-                vis_radar_blip_b[i] = 255.0f;
-            }
-        }
-    }
-    for (int i = 0; i < vis_radar_nblips; i++) {
-        /* sweep repaint: angular difference to the sweep line */
-        float d = vis_radar_ang - vis_radar_blip_ang[i];
-        while (d > (float)M_PI) d -= 2.0f * (float)M_PI;
-        while (d < -(float)M_PI) d += 2.0f * (float)M_PI;
-        if (d > 0.0f && d < 0.12f) vis_radar_blip_b[i] = 255.0f;
-        vis_radar_blip_b[i] *= 0.982f;   /* phosphor decay (~2-3 s) */
-        int bx = cx + (int)(vis_radar_blip_r[i] * cosf(vis_radar_blip_ang[i]));
-        int by = cy + (int)(vis_radar_blip_r[i] * sinf(vis_radar_blip_ang[i]));
-        int b = (int)vis_radar_blip_b[i];
-        if (b > 8) {
-            vis_disc(bx, by, 5, vis_radar_phos(b / 4));   /* halo */
-            vis_disc(bx, by, 3, vis_radar_phos(b));
-        }
-    }
-    /* drop dead blips */
-    int w = 0;
-    for (int i = 0; i < vis_radar_nblips; i++) {
-        if (vis_radar_blip_b[i] > 8.0f) {
-            vis_radar_blip_ang[w] = vis_radar_blip_ang[i];
-            vis_radar_blip_r[w] = vis_radar_blip_r[i];
-            vis_radar_blip_b[w] = vis_radar_blip_b[i];
-            w++;
-        }
-    }
-    vis_radar_nblips = w;
-}
-
 /* vis_invaders.c — INVADERS mode (v19 feed).
  * Space Invaders to the beat.
  *
@@ -2828,118 +3394,20 @@ static void vis_render_radar(float env, int beat)
  * of vis_beat_update()). Slots into the A-cycle after RADAR as
  * mode 15, name "INVADERS". Uses only names already in part_vis.c.
  */
-static const char *vis_inv_squid_a[8] = {
-    "...XX...", "..XXXX..", ".XXXXXX.", "XX.XX.XX",
-    "XXXXXXXX", "..X..X..", ".X.XX.X.", "X.X..X.X" };
-static const char *vis_inv_squid_b[8] = {
-    "...XX...", "..XXXX..", ".XXXXXX.", "XX.XX.XX",
-    "XXXXXXXX", "..X..X..", "X.XX.XX.", ".X....X." };
-static const char *vis_inv_crab_a[8] = {
-    "..X.....X..", "...X...X...", "..XXXXXXX..", ".XX.XXX.XX.",
-    "XXXXXXXXXXX", "X.XXXXXXX.X", "X.X.....X.X", "...XX.XX..." };
-static const char *vis_inv_crab_b[8] = {
-    "..X.....X..", "X..X...X..X", "X.XXXXXXX.X", ".XX.XXX.XX.",
-    "XXXXXXXXXXX", ".XXXXXXX.X.", "..X.....X..", ".X.......X." };
-static const char *vis_inv_oct_a[8] = {
-    "....XXXX....", ".XXXXXXXXXX.", "XXXXXXXXXXXX", "XXX..XX..XXX",
-    "XXXXXXXXXXXX", "...X.XX.X...", "..X..XX..X..", ".X...XX...X." };
-static const char *vis_inv_oct_b[8] = {
-    "....XXXX....", ".XXXXXXXXXX.", "XXXXXXXXXXXX", "XXX..XX..XXX",
-    "XXXXXXXXXXXX", "....X..X....", "...X.XX.X...", "..X......X.." };
 
-static int vis_inv_fx = 158;   /* formation left edge */
-static int vis_inv_fy = 60;    /* formation top edge */
-static int vis_inv_dir = 1;
-static int vis_inv_frame;      /* leg animation frame, toggles per beat */
-static int vis_inv_beat_n;
-static int vis_inv_hit_r = -1, vis_inv_hit_c = -1, vis_inv_hit_ttl;
-static int vis_inv_bolt_y = -1;   /* -1 = no bolt in flight */
 
-static void vis_inv_draw_sprite(const char **bmp, int w, int x, int y, uint16_t c)
-{
-    for (int r = 0; r < 8; r++)
-        for (int col = 0; col < w; col++)
-            if (bmp[r][col] == 'X')
-                frect(x + col * 2, y + r * 2, 2, 2, c);
-}
 
-static void vis_render_invaders(float env, int beat)
-{
-    const int PITCH_X = 30, PITCH_Y = 26;
-    const int FORM_W = 10 * PITCH_X + 24;   /* 324 */
-    /* --- march: one step per beat; reverse + descend at the edge. --- */
-    if (beat) {
-        vis_inv_beat_n++;
-        vis_inv_frame ^= 1;
-        int nx = vis_inv_fx + vis_inv_dir * 10;
-        if (nx < 36 || nx + FORM_W > 604) {
-            vis_inv_dir = -vis_inv_dir;
-            vis_inv_fy += 18;
-            if (vis_inv_fy > 260) vis_inv_fy = 60;   /* reached the bottom: reset */
-        } else {
-            vis_inv_fx = nx;
-        }
-        if (vis_inv_beat_n % 4 == 0 && vis_inv_bolt_y < 0)
-            vis_inv_bolt_y = 336;   /* fire the laser from the ship */
-    }
-    int v = 190 + (int)(env * 65.0f);
-    for (int r = 0; r < 5; r++) {
-        const char **bmp;
-        int w;
-        if (r == 0) { bmp = vis_inv_frame ? vis_inv_squid_b : vis_inv_squid_a; w = 8; }
-        else if (r < 3) { bmp = vis_inv_frame ? vis_inv_crab_b : vis_inv_crab_a; w = 11; }
-        else { bmp = vis_inv_frame ? vis_inv_oct_b : vis_inv_oct_a; w = 12; }
-        uint16_t c = r36s_vis_part_col(r, v);
-        for (int col = 0; col < 11; col++) {
-            int x = vis_inv_fx + col * PITCH_X + (24 - w * 2) / 2;
-            int y = vis_inv_fy + r * PITCH_Y;
-            if (r == vis_inv_hit_r && col == vis_inv_hit_c && vis_inv_hit_ttl > 0)
-                vis_inv_draw_sprite(bmp, w, x, y, C_TEXT);   /* hit: flash white */
-            else
-                vis_inv_draw_sprite(bmp, w, x, y, c);
-        }
-    }
-    if (vis_inv_hit_ttl > 0) {
-        vis_inv_hit_ttl--;
-        if (vis_inv_hit_r >= 0 && vis_inv_hit_c >= 0) {
-            int ex = vis_inv_fx + vis_inv_hit_c * PITCH_X + 12;
-            int ey = vis_inv_fy + vis_inv_hit_r * PITCH_Y + 8;
-            vis_disc(ex, ey, 7, r36s_vis_part_col(4, 255));
-            vis_disc(ex, ey, 3, C_TEXT);
-        }
-        if (vis_inv_hit_ttl == 0) { vis_inv_hit_r = -1; vis_inv_hit_c = -1; }
-    }
-    /* --- player ship: sways with the bass. --- */
-    {
-        int sx = 320 + (int)((vis_bar[0] - 0.5f) * 30.0f);
-        int sy = 345;
-        int px[6] = { sx - 18, sx + 18, sx + 18, sx + 8, sx - 8, sx - 18 };
-        int py[6] = { sy, sy, sy - 8, sy - 8, sy - 16, sy - 8 };
-        /* (a simple ship: base bar + cabin) */
-        frect(sx - 18, sy - 8, 36, 8, C_TEXT);
-        vis_line(sx - 8, sy - 8, sx, sy - 16, C_TEXT);
-        vis_line(sx + 8, sy - 8, sx, sy - 16, C_TEXT);
-        vis_line(sx - 8, sy - 16, sx + 8, sy - 16, C_TEXT);
-        (void)px; (void)py;
-    }
-    /* --- laser bolt: flies up, hits the lowest invader in its column. --- */
-    if (vis_inv_bolt_y >= 0) {
-        int bx = 320 + (int)((vis_bar[0] - 0.5f) * 30.0f);
-        vis_inv_bolt_y -= 14;
-        frect(bx - 1, vis_inv_bolt_y, 2, 14, r36s_vis_part_col(3, 255));
-        if (vis_inv_bolt_y <= vis_inv_fy + 4 * PITCH_Y + 16) {
-            int col = (bx - vis_inv_fx) / PITCH_X;
-            if (col >= 0 && col < 11) {
-                int r = (vis_inv_bolt_y - vis_inv_fy) / PITCH_Y;
-                if (r < 0) r = 0;
-                if (r > 4) r = 4;
-                vis_inv_hit_r = r; vis_inv_hit_c = col; vis_inv_hit_ttl = 8;
-            }
-            vis_inv_bolt_y = -1;
-        }
-        if (vis_inv_bolt_y < 26) vis_inv_bolt_y = -1;
-    }
-}
+
+
+
+
+   /* formation left edge */
+    /* formation top edge */
+
+      /* leg animation frame, toggles per beat */
+
+
+   /* -1 = no bolt in flight */
 
 /* vis_maze.c — MAZE mode (v19 feed).
  * 3D Monster Maze (the ZX Spectrum classic), first-person.
@@ -2970,156 +3438,16 @@ static void vis_render_invaders(float env, int beat)
  * vis_polyfill (add it to part_vis.c with the mode, or draw the Rex
  * with the existing helpers).
  */
-#define VIS_MAZE_N 16
-static const char *vis_maze_map[VIS_MAZE_N] = {
-    "1111111111111111",
-    "1000001000000001",
-    "1011101011111101",
-    "1010001000000101",
-    "1010111110100101",
-    "1000100000100001",
-    "1110101110111101",
-    "1000101000000101",
-    "1011101011100101",
-    "1010000010100001",
-    "1010111010111101",
-    "1000100000100001",
-    "1110101110101111",
-    "1000001000000001",
-    "1011111111111101",
-    "1111111111111111",
-};
-static float vis_maze_px = 1.5f, vis_maze_py = 1.5f;   /* player, cell units */
-static float vis_maze_ang;        /* heading, radians */
-static float vis_maze_tang;       /* target heading (turns smoothly) */
-static float vis_maze_rex = 6.0f; /* Rex distance ahead, cells */
-static uint32_t vis_maze_seed = 4242u;
-static uint32_t vis_maze_rand(void)
-{
-    vis_maze_seed = vis_maze_seed * 1664525u + 1013904223u;
-    return vis_maze_seed >> 8;
-}
-static int vis_maze_wall(int cx, int cy)
-{
-    if (cx < 0 || cy < 0 || cx >= VIS_MAZE_N || cy >= VIS_MAZE_N) return 1;
-    return vis_maze_map[cy][cx] == '1';
-}
+
+   /* player, cell units */
+        /* heading, radians */
+       /* target heading (turns smoothly) */
+ /* Rex distance ahead, cells */
+
 /* T-Rex silhouette, facing left, in a 100x100 box. Classic Monster
  * Maze Rex: big head with an open jaw, body, two legs, tail. */
-static const int vis_maze_rex_px[18] = { 4, 14, 26, 34, 30, 44, 58, 74, 96, 82, 66, 60, 54, 50, 38, 30, 16, 8 };
-static const int vis_maze_rex_py[18] = { 22, 10, 8, 16, 26, 30, 18, 12, 4, 22, 34, 52, 96, 96, 96, 78, 60, 40 };
 
-static void vis_render_maze(float env, int beat)
-{
-    /* --- auto-walk: forward, faster on the beat; turn at walls. --- */
-    float speed = 0.030f + env * 0.045f;
-    /* ease the heading toward the target */
-    float da = vis_maze_tang - vis_maze_ang;
-    while (da > (float)M_PI) da -= 2.0f * (float)M_PI;
-    while (da < -(float)M_PI) da += 2.0f * (float)M_PI;
-    vis_maze_ang += da * 0.12f;
-    float nx = vis_maze_px + cosf(vis_maze_ang) * speed;
-    float ny = vis_maze_py + sinf(vis_maze_ang) * speed;
-    if (!vis_maze_wall((int)nx, (int)vis_maze_py)) vis_maze_px = nx;
-    if (!vis_maze_wall((int)vis_maze_px, (int)ny)) vis_maze_py = ny;
-    /* if the cell ahead is a wall, pick a random open direction */
-    {
-        int ax = (int)(vis_maze_px + cosf(vis_maze_ang) * 0.6f);
-        int ay = (int)(vis_maze_py + sinf(vis_maze_ang) * 0.6f);
-        if (vis_maze_wall(ax, ay)) {
-            /* try left, right, back — in a random order */
-            float opts[3] = { vis_maze_ang + (float)M_PI / 2.0f,
-                              vis_maze_ang - (float)M_PI / 2.0f,
-                              vis_maze_ang + (float)M_PI };
-            int start = vis_maze_rand() % 3;
-            for (int k = 0; k < 3; k++) {
-                float a = opts[(start + k) % 3];
-                int tx = (int)(vis_maze_px + cosf(a) * 0.6f);
-                int ty = (int)(vis_maze_py + sinf(a) * 0.6f);
-                if (!vis_maze_wall(tx, ty)) { vis_maze_tang = a; break; }
-            }
-        }
-    }
-    /* --- the Rex stalks closer on every beat. --- */
-    if (beat) vis_maze_rex -= 0.15f;
-    if (vis_maze_rex < 0.8f) vis_maze_rex = 0.8f;
-    /* --- raycast: 160 columns, FOV 60 deg. --- */
-    int rex_screen_x = -1, rex_h = 0;
-    for (int col = 0; col < 160; col++) {
-        float ca = vis_maze_ang + ((float)col / 159.0f - 0.5f) * (float)M_PI / 3.0f;
-        float dx = cosf(ca), dy = sinf(ca);
-        /* DDA */
-        int mapx = (int)vis_maze_px, mapy = (int)vis_maze_py;
-        float ddx = dx == 0.0f ? 1e9f : fabsf(1.0f / dx);
-        float ddy = dy == 0.0f ? 1e9f : fabsf(1.0f / dy);
-        int stepx = dx < 0 ? -1 : 1, stepy = dy < 0 ? -1 : 1;
-        float sdx = dx < 0 ? (vis_maze_px - mapx) * ddx : (mapx + 1.0f - vis_maze_px) * ddx;
-        float sdy = dy < 0 ? (vis_maze_py - mapy) * ddy : (mapy + 1.0f - vis_maze_py) * ddy;
-        int side = 0, hit = 0;
-        float dist = 0.0f;
-        for (int i = 0; i < 32 && !hit; i++) {
-            if (sdx < sdy) { sdx += ddx; mapx += stepx; side = 0; dist = sdx - ddx; }
-            else { sdy += ddy; mapy += stepy; side = 1; dist = sdy - ddy; }
-            if (vis_maze_wall(mapx, mapy)) hit = 1;
-        }
-        if (!hit) dist = 32.0f;
-        dist *= cosf(ca - vis_maze_ang);   /* fish-eye correction */
-        if (dist < 0.05f) dist = 0.05f;
-        int h = (int)(240.0f / dist);
-        if (h > 334) h = 334;
-        int y0 = 193 - h / 2, y1 = 193 + h / 2;
-        if (y0 < 26) y0 = 26;
-        if (y1 > 360) y1 = 360;
-        int v = 255 - (int)(dist * 16.0f);
-        if (v < 40) v = 40;
-        uint16_t c = r36s_vis_part_col((mapx + mapy) % 6, v);
-        if (side) c = dim565(c);   /* E/W walls darker than N/S */
-        frect(col * 4, y0, 4, y1 - y0 + 1, c);
-        /* the centre column is the corridor ahead — the Rex stands there */
-        if (col == 80) {
-            rex_screen_x = col * 4 + 2;
-            rex_h = h;
-            /* the Rex's distance is the centre-ray distance, clamped
-             * by how close it has stalked */
-            if (dist < vis_maze_rex) vis_maze_rex = dist;
-        }
-    }
-    /* --- the Rex: silhouette at the end of the corridor ahead,
-     * scaled by its stalked distance; red + swollen when close. --- */
-    {
-        float d = vis_maze_rex;
-        int h = (int)(170.0f / d);
-        if (h > 300) h = 300;
-        int w = h * 100 / 100;
-        int cx = rex_screen_x >= 0 ? rex_screen_x : 320;
-        int top = 193 + 60 - h;   /* feet near the bottom of the view */
-        if (top < 26) top = 26;
-        int px[18], py[18];
-        for (int i = 0; i < 18; i++) {
-            px[i] = cx - w / 2 + vis_maze_rex_px[i] * w / 100;
-            py[i] = top + vis_maze_rex_py[i] * h / 100;
-        }
-        int close = d < 1.5f;
-        uint16_t rc = close ? r36s_vis_part_col(0, 255)   /* warning red */
-                            : r36s_vis_part_col(1, 90);   /* dim violet silhouette */
-        /* a dark body with a bright rim reads better than a flat fill */
-        vis_polyfill(px, py, 18, r36s_vis_part_col(1, 30));
-        for (int i = 0; i < 18; i++) {
-            int j = (i + 1) % 18;
-            vis_line(px[i], py[i], px[j], py[j], rc);
-        }
-        /* glowing eyes */
-        int ex = cx - w / 2 + (int)(18.0f * w / 100.0f);
-        int ey = top + (int)(16.0f * h / 100.0f);
-        vis_disc(ex, ey, 2, close ? C_TEXT : r36s_vis_part_col(4, 255));
-        if (close) {
-            /* warning flash: a red bar across the top of the picture */
-            frect(0, 26, 640, 3, r36s_vis_part_col(0, 255));
-            frect(0, 357, 640, 3, r36s_vis_part_col(0, 255));
-        }
-        (void)rex_h;
-    }
-}
+
 
 /* vis_vectcube.c — VECTCUBE mode (v19 feed).
  * Cube pattern 01, Red Vector Cube, as a flat plasma projection.
@@ -3153,58 +3481,11 @@ static void vis_render_maze(float env, int beat)
  * vis_pball_stamp().
  */
 
-static float vis_vc_ax, vis_vc_ay, vis_vc_az;
-/* the 8 vertices, half-size 1 */
-static const float vis_vc_v[8][3] = {
-    { -1, -1, -1 }, { 1, -1, -1 }, { 1, 1, -1 }, { -1, 1, -1 },
-    { -1, -1, 1 }, { 1, -1, 1 }, { 1, 1, 1 }, { -1, 1, 1 },
-};
-/* the 12 edges, as vertex pairs */
-static const int vis_vc_e[12][2] = {
-    { 0, 1 }, { 1, 2 }, { 2, 3 }, { 3, 0 },
-    { 4, 5 }, { 5, 6 }, { 6, 7 }, { 7, 4 },
-    { 0, 4 }, { 1, 5 }, { 2, 6 }, { 3, 7 },
-};
 
-static void vis_render_vectcube(float env)
-{
-    vis_vc_ax += 0.011f + env * 0.020f;
-    vis_vc_ay += 0.017f + env * 0.020f;
-    vis_vc_az += 0.006f;
-    float cx = cosf(vis_vc_ax), sx = sinf(vis_vc_ax);
-    float cy = cosf(vis_vc_ay), sy = sinf(vis_vc_ay);
-    float cz = cosf(vis_vc_az), sz = sinf(vis_vc_az);
-    float breath = 1.0f + env * 0.12f;   /* the cube breathes on the beat */
-    /* rotate + project each vertex once, then sample the edges */
-    float pv[8][3];
-    for (int i = 0; i < 8; i++) {
-        float x = vis_vc_v[i][0], y = vis_vc_v[i][1], z = vis_vc_v[i][2];
-        /* rotY, rotX, rotZ (same order as the cube's rotateForward) */
-        float x1 = x * cy - z * sy, z1 = x * sy + z * cy;
-        float y2 = y * cx - z1 * sx, z2 = y * sx + z1 * cx;
-        float x3 = x1 * cz - y2 * sz, y3 = x1 * sz + y2 * cz;
-        pv[i][0] = x3; pv[i][1] = y3; pv[i][2] = z2;
-    }
-    int gain = 170 + (int)(env * 85.0f);
-    for (int e = 0; e < 12; e++) {
-        uint16_t col = r36s_vis_part_col(e % 6, 255);
-        /* 13 samples per edge: the front-face edges are ~260 px, so
-         * samples sit ~22 px apart — the large sprite (radius 20)
-         * overlaps them into a continuous glowing tube. */
-        for (int s = 0; s <= 12; s++) {
-            float t = (float)s / 12.0f;
-            float x = pv[vis_vc_e[e][0]][0] + (pv[vis_vc_e[e][1]][0] - pv[vis_vc_e[e][0]][0]) * t;
-            float y = pv[vis_vc_e[e][0]][1] + (pv[vis_vc_e[e][1]][1] - pv[vis_vc_e[e][0]][1]) * t;
-            float z = pv[vis_vc_e[e][0]][2] + (pv[vis_vc_e[e][1]][2] - pv[vis_vc_e[e][0]][2]) * t;
-            float sc = 380.0f / (4.2f + z) * breath;
-            int sxp = 320 + (int)(x * sc);
-            int syp = 193 + (int)(y * sc);
-            /* near balls are bigger and brighter */
-            int size = (z < 0.0f) ? 2 : 0;
-            vis_pball_stamp(sxp, syp, col, gain, size);
-        }
-    }
-}
+/* the 8 vertices, half-size 1 */
+
+/* the 12 edges, as vertex pairs */
+
 
 /* vis_helix.c — HELIX mode (v19 feed).
  * Cube pattern 15, DNA Helix, as a flat plasma projection.
@@ -3234,40 +3515,8 @@ static void vis_render_vectcube(float env)
  * already in part_vis.c, plus vis_pball_stamp().
  */
 
-static float vis_helix_phase;
-static const float vis_helix_tilt = 0.35f;   /* radians, about the X axis */
 
-static void vis_render_helix(float env)
-{
-    vis_helix_phase += 0.030f + env * 0.060f;
-    float ct = cosf(vis_helix_tilt), st = sinf(vis_helix_tilt);
-    int gain = 170 + (int)(env * 85.0f);
-    /* 50 levels: adjacent strand samples sit ~20 px apart on screen,
-     * so the large sprite (radius 20) merges them into continuous
-     * ribbons instead of separate dots. */
-    for (int z = 0; z < 50; z++) {
-        float a = vis_helix_phase + (float)z * 0.275f;
-        float zz = ((float)z - 24.5f) * 0.175f;   /* height along the axis, -4.3..4.3 */
-        for (int s = 0; s < 2; s++) {
-            float aa = a + (float)s * (float)M_PI;
-            float x = cosf(aa), y = sinf(aa);
-            /* tilt about X so the helix reads in 3D, not side-on */
-            float z1 = y * st + zz * ct;
-            int sxp = 320 + (int)(x * 130.0f);
-            int syp = 193 - (int)(z1 * 30.0f);
-            uint16_t col = s == 0 ? r36s_vis_part_col(2, 255)   /* cyan strand */
-                                 : r36s_vis_part_col(0, 255);  /* magenta strand */
-            vis_pball_stamp(sxp, syp, col, gain, 2);
-        }
-        /* rungs: dim violet balls on the axis, every 2nd level */
-        if ((z & 1) == 0) {
-            float z1 = zz * ct;
-            int sxp = 320;
-            int syp = 193 - (int)(z1 * 30.0f);
-            vis_pball_stamp(sxp, syp, r36s_vis_part_col(1, 140), gain / 2, 1);
-        }
-    }
-}
+   /* radians, about the X axis */
 
 /* vis_vortex.c — VORTEX mode (v19 feed).
  * Cube pattern 49, Black Hole Vortex, as a flat plasma projection.
@@ -3297,49 +3546,9 @@ static void vis_render_helix(float env)
  * already in part_vis.c, plus vis_pball_stamp().
  */
 
-#define VIS_VORTEX_ARMS 3
-#define VIS_VORTEX_PER 24
-static float vis_vortex_r[VIS_VORTEX_ARMS][VIS_VORTEX_PER];
-static float vis_vortex_a0;
-static int vis_vortex_init;
 
-static void vis_render_vortex(float env)
-{
-    if (!vis_vortex_init) {
-        for (int a = 0; a < VIS_VORTEX_ARMS; a++)
-            for (int i = 0; i < VIS_VORTEX_PER; i++)
-                vis_vortex_r[a][i] = 0.2f + 0.8f * (float)i / (float)(VIS_VORTEX_PER - 1);
-        vis_vortex_init = 1;
-    }
-    vis_vortex_a0 += 0.020f + env * 0.050f;
-    float in_speed = 0.0016f + env * 0.004f;   /* inward spiral per frame */
-    /* dark hole at the centre */
-    vis_disc(320, 193, 20, 0x0000u);
-    vis_circle(320, 193, 20, r36s_vis_part_col(0, 150 + (int)(env * 105.0f)));
-    for (int a = 0; a < VIS_VORTEX_ARMS; a++) {
-        for (int i = 0; i < VIS_VORTEX_PER; i++) {
-            float r = vis_vortex_r[a][i];
-            /* spiral: angle winds tighter toward the centre */
-            float ang = vis_vortex_a0 + (float)a * 2.0f * (float)M_PI / (float)VIS_VORTEX_ARMS
-                      + (1.0f - r) * 5.0f;
-            float x = r * cosf(ang), y = r * sinf(ang);
-            int sxp = 320 + (int)(x * 150.0f);
-            int syp = 193 + (int)(y * 150.0f * 0.62f);   /* squashed: a disc seen at an angle */
-            /* colour heats up toward the centre */
-            int part = r > 0.66f ? 4 : r > 0.33f ? 3 : 0;   /* gold -> acid -> magenta */
-            int gain = 150 + (int)(env * 90.0f) + (int)((1.0f - r) * 40.0f);
-            if (gain > 255) gain = 255;
-            /* outer balls are large (their spacing is widest), inner
-             * balls small — the disc merges at every radius */
-            int size = r > 0.66f ? 2 : r < 0.4f ? 1 : 0;
-            vis_pball_stamp(sxp, syp, r36s_vis_part_col(part, 255), gain, size);
-            /* spiral inward; respawn at the rim */
-            r -= in_speed;
-            if (r < 0.18f) r = 1.0f;
-            vis_vortex_r[a][i] = r;
-        }
-    }
-}
+
+
 
 /* vis_lissajous.c — LISSAJOUS mode (v19 feed).
  * Cube pattern 55, Lissajous Ripple, as a flat plasma projection.
@@ -3369,36 +3578,8 @@ static void vis_render_vortex(float env)
  * names already in part_vis.c, plus vis_pball_stamp().
  */
 
-static float vis_lis_t;
-static const float vis_lis_tilt = 0.5f;   /* radians, about the X axis */
 
-static void vis_render_lissajous(float env)
-{
-    vis_lis_t += 0.020f + env * 0.050f;
-    float ct = cosf(vis_lis_tilt), st = sinf(vis_lis_tilt);
-    int gain = 170 + (int)(env * 85.0f);
-    /* 48 samples: the loop is ~900 px, so samples sit ~19 px apart
-     * — the large sprite (radius 20) merges them into a continuous
-     * glowing ring. */
-    for (int i = 0; i < 48; i++) {
-        float a = 2.0f * (float)M_PI * (float)i / 48.0f + vis_lis_t * 0.82f;
-        float x = sinf(3.0f * a);
-        float y = sinf(2.0f * a + 1.05f);
-        /* travelling ripple: lifts the point toward the viewer on crests */
-        float rip = sinf(2.0f * a - vis_lis_t * 3.6f);
-        float z = rip * 0.55f;
-        /* tilt about X for a 3D read */
-        float y1 = y * ct - z * st;
-        int sxp = 320 + (int)(x * 150.0f);
-        int syp = 193 - (int)(y1 * 120.0f);
-        int part = i % 6;
-        /* crests are bigger and brighter */
-        int g = gain + (int)(rip * 50.0f);
-        if (g > 255) g = 255;
-        if (g < 40) g = 40;
-        vis_pball_stamp(sxp, syp, r36s_vis_part_col(part, 255), g, 2);
-    }
-}
+   /* radians, about the X axis */
 
 /* vis_warp.c — WARP mode (v19 feed).
  * The signature MilkDrop feedback warp, hand-built (not projectM —
@@ -3433,38 +3614,12 @@ static void vis_render_lissajous(float env)
  * vis_warp_inject() / vis_warp_upscale() / vis_warp_disc().
  */
 
-#define VIS_WARP_W 160
-#define VIS_WARP_H 120
-static uint16_t vis_warp_a[VIS_WARP_W * VIS_WARP_H];
-static uint16_t vis_warp_b[VIS_WARP_W * VIS_WARP_H];
-static uint16_t *vis_warp_src = vis_warp_a;
-static uint16_t *vis_warp_dst = vis_warp_b;
-static float vis_warp_rot;
-static float vis_warp_inj_ang;
 
-static void vis_render_warp(float env)
-{
-    float level = vis_level();
-    float zoom = 1.012f + level * 0.020f + env * 0.030f;
-    vis_warp_rot += 0.006f + env * 0.018f;
-    vis_warp_inj_ang += 0.010f;
-    /* warp the previous frame into dst, fading it (decay 242) */
-    vis_warp_step(vis_warp_src, vis_warp_dst, VIS_WARP_W, VIS_WARP_H,
-                  zoom, vis_warp_rot, 242);
-    /* spectrum blobs into the warped buffer, so they flow outward */
-    vis_warp_inject(vis_warp_dst, VIS_WARP_W, VIS_WARP_H, vis_warp_inj_ang, 0);
-    /* centre glow, brighter on the beat */
-    vis_warp_disc(vis_warp_dst, VIS_WARP_W, VIS_WARP_H,
-                  VIS_WARP_W / 2, VIS_WARP_H / 2, 3 + (int)(env * 4.0f),
-                  r36s_vis_part_col(0, 255), 100 + (int)(env * 155.0f));
-    /* ping-pong: the frame just rendered becomes next frame's source */
-    {
-        uint16_t *tmp = vis_warp_src;
-        vis_warp_src = vis_warp_dst;
-        vis_warp_dst = tmp;
-    }
-    vis_warp_upscale(vis_warp_src, VIS_WARP_W, VIS_WARP_H, 4);
-}
+
+
+
+
+
 
 /* vis_waveform.c — WAVEFORM mode (v19 feed).
  * The classic MilkDrop waveform shape, hand-built.
@@ -3506,25 +3661,9 @@ static void vis_render_warp(float env)
  * already in part_vis.c, plus vis_ring_draw().
  */
 
-static float vis_waveform_rot;
-static int vis_waveform_lobes = 3;
-static int vis_waveform_hue;
 
-static void vis_render_waveform(float env, int beat)
-{
-    float bass = (vis_bar[0] + vis_bar[1] + vis_bar[2]) / 3.0f;
-    if (beat) {
-        /* the star shape steps on the beat: 3..8 lobes from the bass */
-        vis_waveform_lobes = 3 + (int)(bass * 5.99f);
-        vis_waveform_hue = (vis_waveform_hue + 1) % 6;
-    }
-    vis_waveform_rot += 0.004f + env * 0.012f;
-    /* the heart of the ring, pulsing with the beat */
-    vis_disc(320, 193, 4 + (int)(env * 6.0f),
-             r36s_vis_part_col(vis_waveform_hue, 150));
-    vis_ring_draw(320, 193, 100 + (int)(env * 28.0f), 128,
-                  vis_waveform_rot, vis_waveform_lobes, env, vis_waveform_hue);
-}
+
+
 
 /* vis_milkdrop.c — MILKDROP mode (v19 feed).
  * The full MilkDrop preset feel in one mode, hand-built (not
@@ -3567,62 +3706,16 @@ static void vis_render_waveform(float env, int beat)
  * vis_warp_upscale() / vis_ring_draw().
  */
 
-#define VIS_MILK_W 80
-#define VIS_MILK_H 60
-static uint16_t vis_milk_a[VIS_MILK_W * VIS_MILK_H];
-static uint16_t vis_milk_b[VIS_MILK_W * VIS_MILK_H];
-static uint16_t *vis_milk_src = vis_milk_a;
-static uint16_t *vis_milk_dst = vis_milk_b;
-static float vis_milk_rot;
-static float vis_milk_inj_ang;
-static float vis_milk_ring_rot;
-static float vis_milk_tri;
-static int vis_milk_hue;
-static int vis_milk_frame;
 
-static void vis_render_milkdrop(float env, int beat)
-{
-    float level = vis_level();
-    float zoom = 1.020f + level * 0.030f + env * 0.040f;
-    vis_milk_rot += 0.010f + env * 0.025f;
-    vis_milk_inj_ang += 0.012f;
-    if ((++vis_milk_frame & 3) == 0) vis_milk_hue = (vis_milk_hue + 1) % 6;
-    /* layer 1: the warp background, softer than WARP's (80x60) */
-    vis_warp_step(vis_milk_src, vis_milk_dst, VIS_MILK_W, VIS_MILK_H,
-                  zoom, vis_milk_rot, 238);
-    vis_warp_inject(vis_milk_dst, VIS_MILK_W, VIS_MILK_H,
-                    vis_milk_inj_ang, vis_milk_hue);
-    {
-        uint16_t *tmp = vis_milk_src;
-        vis_milk_src = vis_milk_dst;
-        vis_milk_dst = tmp;
-    }
-    vis_warp_upscale(vis_milk_src, VIS_MILK_W, VIS_MILK_H, 8);
-    /* layer 2: the waveform ring on top */
-    vis_milk_ring_rot += 0.006f + env * 0.014f;
-    vis_ring_draw(320, 193, 72 + (int)(env * 20.0f), 96,
-                  vis_milk_ring_rot, 5, env, vis_milk_hue);
-    /* layer 3: the rotating triangle (+ inner inverted triangle) */
-    vis_milk_tri += 0.020f + env * 0.050f;
-    if (beat) vis_milk_tri += 0.05f;
-    {
-        int px[3], py[3], qx[3], qy[3];
-        for (int k = 0; k < 3; k++) {
-            float a = vis_milk_tri + (float)k * 2.0f * (float)M_PI / 3.0f;
-            px[k] = 320 + (int)(55.0f * cosf(a));
-            py[k] = 193 + (int)(55.0f * sinf(a));
-            float b = a + (float)M_PI;
-            qx[k] = 320 + (int)(30.0f * cosf(b));
-            qy[k] = 193 + (int)(30.0f * sinf(b));
-        }
-        for (int k = 0; k < 3; k++) {
-            int j = (k + 1) % 3;
-            vis_line(px[k], py[k], px[j], py[j], C_TEXT);
-            vis_line(qx[k], qy[k], qx[j], qy[j],
-                     r36s_vis_part_col(vis_milk_hue, 255));
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
 
 /* vis_matrix.c — MATRIX mode (v19 feed).
  * The Matrix digital rain, in 3-D — and audio reactive, and
@@ -3702,137 +3795,13 @@ struct vis_mat_stream {
     int band;           /* spectrum band 0..23 */
     int len;            /* trail length in glyphs, 4..8 */
 };
-static struct vis_mat_stream vis_mat_s[VIS_MAT_STREAMS];
-static int vis_mat_init;
-static float vis_mat_yaw, vis_mat_pitch, vis_mat_roll;
-static uint32_t vis_mat_seed = 31337u;
-static uint32_t vis_mat_rand(void)
-{
-    vis_mat_seed = vis_mat_seed * 1664525u + 1013904223u;
-    return vis_mat_seed >> 8;
-}
 
-static void vis_mat_respawn(int i)
-{
-    vis_mat_s[i].x = (float)(vis_mat_rand() % 3200) / 1000.0f - 1.6f;
-    vis_mat_s[i].z = (float)(vis_mat_rand() % 2400) / 1000.0f - 1.2f;
-    vis_mat_s[i].y = 1.2f;
-    vis_mat_s[i].speed = 0.015f + (float)(vis_mat_rand() % 1000) / 1000.0f * 0.030f;
-    vis_mat_s[i].band = (int)(vis_mat_rand() % VIS_BARS);
-    vis_mat_s[i].len = 4 + (int)(vis_mat_rand() % 5);
-}
+
+
+
 /* Matrix green from a brightness 0..255 (pure green, a touch of
  * blue for depth). */
-static uint16_t vis_mat_green(int v)
-{
-    if (v < 0) v = 0;
-    if (v > 255) v = 255;
-    return (uint16_t)(((v * 63 / 255) << 5) | (v * 8 / 255));
-}
 /* bright head: near-white green, the cube's (140,255,160). */
-static uint16_t vis_mat_head(int v)
-{
-    if (v < 0) v = 0;
-    if (v > 255) v = 255;
-    int r = v * 140 / 255, g = v, b = v * 160 / 255;
-    return (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
-}
-
-static void vis_render_matrix(float env, int beat)
-{
-    int i, k;
-    float level, cy, sy, cp, sp, cr, sr;
-    /* fall direction (0,-1,0) rotated once per frame (shared by
-     * all streams — the trail runs along it, behind the head). */
-    float dxr, dyr, dzr;
-
-    if (!vis_mat_init) {
-        for (i = 0; i < VIS_MAT_STREAMS; i++) {
-            vis_mat_respawn(i);
-            /* spread the heads through the volume at first sight,
-             * so the rain is already falling on frame 0 */
-            vis_mat_s[i].y = 1.2f - (float)(vis_mat_rand() % 2400) / 1000.0f;
-        }
-        vis_mat_init = 1;
-    }
-    level = vis_level();
-    /* --- tumble: slow continuous turn, stepping on the beat.
-     * In 6 s the yaw turns ~1 rad (~60 deg) — clearly visible
-     * in the PPMs — while staying a gentle tumble, not a spin. --- */
-    vis_mat_yaw += 0.0020f + env * 0.005f;
-    vis_mat_pitch += 0.0015f + env * 0.004f;
-    vis_mat_roll += 0.0012f + env * 0.003f;
-    if (beat) {
-        vis_mat_yaw += 0.030f;
-        vis_mat_pitch += 0.020f;
-        vis_mat_roll += 0.015f;
-    }
-    cy = cosf(vis_mat_yaw); sy = sinf(vis_mat_yaw);
-    cp = cosf(vis_mat_pitch); sp = sinf(vis_mat_pitch);
-    cr = cosf(vis_mat_roll); sr = sinf(vis_mat_roll);
-    /* (0,-1,0) through yaw (unchanged), pitch, roll */
-    dxr = cp * sr;
-    dyr = -cp * cr;
-    dzr = -sp;
-
-    /* a burst on the beat: three streams respawn at the top */
-    if (beat)
-        for (i = 0; i < 3; i++)
-            vis_mat_respawn((int)(vis_mat_rand() % VIS_MAT_STREAMS));
-
-    for (i = 0; i < VIS_MAT_STREAMS; i++) {
-        struct vis_mat_stream *s = &vis_mat_s[i];
-        float bl = vis_bar[s->band];
-        float bright, fall_mul;
-        /* the band drives this stream: quiet band -> dormant */
-        if (bl < 0.12f) { bright = 0.25f; fall_mul = 0.3f; }
-        else { bright = 0.35f + bl; fall_mul = 1.0f; }
-        /* fall, faster when loud (x0.45 quiet to x2.3 loud) */
-        s->y -= s->speed * (0.45f + level * 1.6f + env * 0.5f) * fall_mul;
-        if (s->y < -1.2f) vis_mat_respawn(i);
-        /* rotate the head: yaw (Y), then pitch (X), then roll (Z) */
-        {
-            float x1 = s->x * cy + s->z * sy;
-            float z1 = -s->x * sy + s->z * cy;
-            float y2 = s->y * cp - z1 * sp;
-            float z2 = s->y * sp + z1 * cp;
-            float x3 = x1 * cr - y2 * sr;
-            float y3 = x1 * sr + y2 * cr;
-            float z3 = z2;
-            /* trail: head - dir * k * 0.09 (behind the head, up
-             * the fall direction), projected per glyph */
-            for (k = 0; k < s->len; k++) {
-                float gx = x3 - dxr * (float)k * 0.09f;
-                float gy = y3 - dyr * (float)k * 0.09f;
-                float gz = z3 - dzr * (float)k * 0.09f + VIS_MAT_CAM;
-                int sx, sy2, size, v;
-                if (gz < 0.4f) continue;
-                sx = 320 + (int)(gx * VIS_MAT_FOCAL / gz);
-                sy2 = 193 + (int)(gy * VIS_MAT_FOCAL / gz);
-                /* depth drives size and brightness: near is big
-                 * and bright, far is small and dim */
-                size = (int)(42.0f / gz);
-                if (size < 3) size = 3;
-                if (size > 14) size = 14;
-                v = (int)(bright * (2.2f / gz) * 255.0f);
-                if (beat && k == 0) v = v * 3 / 2;   /* head flash */
-                if (v < 8) continue;
-                if (k == 0) {
-                    frect(sx - size / 2, sy2 - size / 2, size, size,
-                          vis_mat_head(v));
-                } else {
-                    /* the cube's trail levels: 150, 72, 26, then faint */
-                    int tv = k == 1 ? v * 150 / 255 : k == 2 ? v * 72 / 255
-                             : k == 3 ? v * 26 / 255 : v * 12 / 255;
-                    if (tv < 6) continue;
-                    frect(sx - size / 2, sy2 - size / 2, size, size,
-                          vis_mat_green(tv));
-                }
-            }
-        }
-    }
-}
-
 /* vis_conway.c — CONWAY mode (v19 feed).
  * Conway's Game of Life, audio reactive (the 2026-12-03 ask
  * 07:33: "maybe a conways?").
@@ -3885,162 +3854,14 @@ static void vis_render_matrix(float env, int beat)
  * "CONWAY". Uses only names already in part_vis.c (vis_bar[],
  * vis_level(), frect, r36s_vis_part_col()).
  */
-#define VIS_CON_W 80
-#define VIS_CON_H 60
-static uint8_t vis_con_a[VIS_CON_W * VIS_CON_H];
-static uint8_t vis_con_b[VIS_CON_W * VIS_CON_H];
-static uint8_t vis_con_age[VIS_CON_W * VIS_CON_H];
-static uint8_t *vis_con_cur = vis_con_a;
-static uint8_t *vis_con_nxt = vis_con_b;
-static float vis_con_acc;
-static int vis_con_gen, vis_con_live, vis_con_prev_live, vis_con_same;
-static int vis_con_init;
-static uint32_t vis_con_seed = 999331u;
-static uint32_t vis_con_rand(void)
-{
-    vis_con_seed = vis_con_seed * 1664525u + 1013904223u;
-    return vis_con_seed >> 8;
-}
 
-static void vis_con_glider(int x, int y, int mirror)
-{
-    /* the classic 5-cell glider, placed (wrapping) at (x,y) */
-    static const int8_t cells[5][2] = { {1,0}, {2,1}, {0,2}, {1,2}, {2,2} };
-    int i;
-    for (i = 0; i < 5; i++) {
-        int cx = x + (mirror ? 2 - cells[i][0] : cells[i][0]);
-        int cy = y + cells[i][1];
-        cx %= VIS_CON_W; if (cx < 0) cx += VIS_CON_W;
-        cy %= VIS_CON_H; if (cy < 0) cy += VIS_CON_H;
-        vis_con_cur[cy * VIS_CON_W + cx] = 1;
-        vis_con_age[cy * VIS_CON_W + cx] = 0;
-    }
-}
 
-static void vis_con_seed_soup(void)
-{
-    int i;
-    for (i = 0; i < VIS_CON_W * VIS_CON_H; i++) {
-        vis_con_cur[i] = (vis_con_rand() % 100) < 28 ? 1 : 0;
-        vis_con_age[i] = 0;
-    }
-    vis_con_glider((int)(vis_con_rand() % 70) + 5, (int)(vis_con_rand() % 50) + 5, 0);
-    vis_con_glider((int)(vis_con_rand() % 70) + 5, (int)(vis_con_rand() % 50) + 5, 1);
-    vis_con_live = 0;
-    for (i = 0; i < VIS_CON_W * VIS_CON_H; i++) vis_con_live += vis_con_cur[i];
-    vis_con_prev_live = vis_con_live;
-    vis_con_same = 0;
-    vis_con_gen = 0;
-}
 
-static void vis_con_generation(void)
-{
-    int x, y, live = 0;
-    for (y = 0; y < VIS_CON_H; y++) {
-        for (x = 0; x < VIS_CON_W; x++) {
-            int n = 0, dx, dy;
-            for (dy = -1; dy <= 1; dy++)
-                for (dx = -1; dx <= 1; dx++) {
-                    if (!dx && !dy) continue;
-                    int xx = x + dx;
-                    int yy = y + dy;
-                    if (xx < 0) xx += VIS_CON_W;
-                    else if (xx >= VIS_CON_W) xx -= VIS_CON_W;
-                    if (yy < 0) yy += VIS_CON_H;
-                    else if (yy >= VIS_CON_H) yy -= VIS_CON_H;
-                    n += vis_con_cur[yy * VIS_CON_W + xx];
-                }
-            {
-                int idx = y * VIS_CON_W + x;
-                int alive = vis_con_cur[idx];
-                int next = alive ? (n == 2 || n == 3) : (n == 3);
-                vis_con_nxt[idx] = (uint8_t)next;
-                if (next) {
-                    live++;
-                    if (alive) {
-                        if (vis_con_age[idx] < 250) vis_con_age[idx]++;
-                    } else {
-                        vis_con_age[idx] = 0;
-                    }
-                }
-            }
-        }
-    }
-    {
-        uint8_t *t = vis_con_cur;
-        vis_con_cur = vis_con_nxt;
-        vis_con_nxt = t;
-    }
-    vis_con_prev_live = vis_con_live;
-    vis_con_live = live;
-    vis_con_gen++;
-    if (live == vis_con_prev_live) vis_con_same++;
-    else vis_con_same = 0;
-}
 
-static void vis_render_conway(float env, int beat)
-{
-    int x, y;
-    float level = vis_level();
 
-    if (!vis_con_init) {
-        vis_con_seed_soup();
-        vis_con_init = 1;
-    }
-    /* --- audio births: a burst on the beat, in the columns
-     * whose spectrum band is loud (band -> x range) --- */
-    if (beat) {
-        int n = 4 + (int)(level * 36.0f), i;
-        for (i = 0; i < n; i++) {
-            int b = (int)(vis_con_rand() % VIS_BARS);
-            /* accept the band only if it is loud, else any band */
-            if ((int)(vis_con_rand() % 256) > (int)(vis_bar[b] * 255.0f))
-                b = (int)(vis_con_rand() % VIS_BARS);
-            int x0 = b * VIS_CON_W / VIS_BARS;
-            int xx = x0 + (int)(vis_con_rand() % (VIS_CON_W / VIS_BARS + 1));
-            int yy = (int)(vis_con_rand() % VIS_CON_H);
-            if (xx < VIS_CON_W) {
-                vis_con_cur[yy * VIS_CON_W + xx] = 1;
-                vis_con_age[yy * VIS_CON_W + xx] = 0;
-            }
-        }
-    }
-    /* a few random births every frame, more when loud */
-    {
-        int drip = (int)(level * 3.0f), i;
-        for (i = 0; i < drip; i++) {
-            int idx = (int)(vis_con_rand() % (VIS_CON_W * VIS_CON_H));
-            vis_con_cur[idx] = 1;
-            vis_con_age[idx] = 0;
-        }
-    }
-    /* --- evolution rate driven by the level: 0.25 generations
-     * per frame quiet, ~1.5 loud --- */
-    vis_con_acc += 0.25f + level * 1.25f;
-    while (vis_con_acc >= 1.0f) {
-        vis_con_generation();
-        vis_con_acc -= 1.0f;
-    }
-    /* --- never dead, never static: reseed if the board dies
-     * out, overcrowds, or sits unchanged for 40 generations --- */
-    if (vis_con_live < 24 || vis_con_live > 4200 || vis_con_same > 40)
-        vis_con_seed_soup();
-    /* --- draw: one 8x8 block per live cell, colour by age and
-     * generation (newborn white, then through the part hues),
-     * brightness following the level --- */
-    for (y = 0; y < VIS_CON_H; y++) {
-        for (x = 0; x < VIS_CON_W; x++) {
-            int idx = y * VIS_CON_W + x;
-            int age, part, v;
-            if (!vis_con_cur[idx]) continue;
-            age = vis_con_age[idx];
-            part = (vis_con_gen / 16 + age / 32) % 6;
-            v = age < 4 ? 255 : age < 16 ? 200 : 150;
-            v = (int)(v * (0.55f + level * 0.45f) * (0.85f + env * 0.15f));
-            frect(x * 8, y * 8, 8, 8, r36s_vis_part_col(part, v));
-        }
-    }
-}
+
+
+
 
 
 /* --- v22: standalone HSV -> RGB565 (from vis22-prep/vis_common.h).
@@ -4105,135 +3926,17 @@ static uint16_t vis_hsv(int h, int sat, int v)
  * index advances. Slots into the A-cycle after the v19 modes.
  * Uses only names already in part_vis.c.
  */
-static uint32_t vis_forest_seed = 4101u;
-static uint32_t vis_forest_rand(void)
-{
-    vis_forest_seed = vis_forest_seed * 1664525u + 1013904223u;
-    return vis_forest_seed >> 8;
-}
-#define VIS_FOREST_FLIES 16
-static float vis_forest_fly_bx[VIS_FOREST_FLIES];
-static float vis_forest_fly_by[VIS_FOREST_FLIES];
-static float vis_forest_fly_ph[VIS_FOREST_FLIES];
-static int vis_forest_init;
-static int vis_forest_frame;
 
-static void vis_forest_tree(int x, int base, int h, int w, uint16_t col)
-{
-    int top = base - h;
-    int px[3], py[3];
-    /* lower tier */
-    px[0] = x;            py[0] = top + h * 45 / 100;
-    px[1] = x - w / 2;    py[1] = base;
-    px[2] = x + w / 2;    py[2] = base;
-    vis_polyfill(px, py, 3, col);
-    /* upper tier */
-    px[0] = x;            py[0] = top;
-    px[1] = x - w * 32 / 200; py[1] = top + h * 55 / 100;
-    px[2] = x + w * 32 / 200; py[2] = top + h * 55 / 100;
-    vis_polyfill(px, py, 3, col);
-    frect(x - 2, base - 10, 4, 10, vis_hsv(30, 160, 26));
-}
 
-static void vis_render_forest(float env, int beat)
-{
-    (void)beat;
-    int b, i, row;
-    float level = vis_level();
-    if (!vis_forest_init) {
-        vis_forest_init = 1;
-        for (i = 0; i < VIS_FOREST_FLIES; i++) {
-            vis_forest_fly_bx[i] = 30.0f + (float)(vis_forest_rand() % 580);
-            vis_forest_fly_by[i] = 330.0f + (float)(vis_forest_rand() % 120);
-            vis_forest_fly_ph[i] = (float)(vis_forest_rand() % 6283) / 1000.0f;
-        }
-    }
-    vis_forest_frame++;
 
-    /* --- sky: dusk green-blue gradient, 0..300 (15 bands). --- */
-    for (b = 0; b < 15; b++) {
-        float t = (float)b / 14.0f;
-        int h = 175 - (int)(80.0f * t);
-        int s = 190 - (int)(70.0f * t);
-        int v = 42 + (int)(52.0f * t);
-        frect(0, b * 20, 640, 20, vis_hsv(h, s, v));
-    }
-    /* stars */
-    for (i = 0; i < 22; i++) {
-        int sx = (i * 173) % 640, sy = (i * 97) % 200;
-        int sv = 90 + (i % 4) * 35;
-        frect(sx, sy, 2, 2, vis_hsv(60, 30, sv));
-    }
-    /* moon + glow (glow follows the level): a single pale halo
-     * hugging the moon, brighter than the sky so it reads as
-     * light, not a solid disc. */
-    vis_disc(505, 78, 34, vis_hsv(55, 35, 105 + (int)(level * 55.0f)));
-    vis_disc(505, 78, 24, vis_hsv(50, 35, 235));
-    vis_disc(498, 72, 5, vis_hsv(50, 30, 190));   /* crater shade */
-    vis_disc(512, 84, 4, vis_hsv(50, 30, 190));
 
-    /* --- forest floor: dark, 300..480 (9 bands). --- */
-    for (b = 0; b < 9; b++) {
-        float t = (float)b / 8.0f;
-        int v = 34 - (int)(12.0f * t);
-        frect(0, 300 + b * 20, 640, 20, vis_hsv(95, 170, v));
-    }
 
-    /* --- trees: one per band, 24 across the width, in three
-     * depth rows (far first so the near rows overlap them).
-     * Height and brightness follow the band. --- */
-    {
-        static const int tbase[3] = { 308, 326, 352 };
-        static const int th[3] = { 60, 95, 140 };
-        static const int tv[3] = { 78, 58, 42 };
-        for (row = 0; row < 3; row++) {
-            for (i = row; i < 24; i += 3) {
-                float band = vis_bar[i];
-                int x = 13 + i * 26 + ((i * 53) % 17) - 8;
-                int h = (int)(th[row] * (0.55f + 0.9f * band));
-                int w = h * 45 / 100;
-                int v = (int)(tv[row] * (0.45f + 0.8f * band));
-                if (v > 255) v = 255;
-                vis_forest_tree(x, tbase[row], h, w, vis_hsv(140, 190, v));
-            }
-        }
-    }
 
-    /* --- mist: short broken strips, brightness follows the level,
-     * so it reads as fog between the trunks, not solid bars. Each
-     * segment sits at a slightly different height so the strip
-     * has no straight edge. --- */
-    {
-        int mv = 13 + (int)(level * 34.0f);
-        int my[3] = { 332, 354, 374 };
-        int mh[3] = { 6, 5, 6 };
-        int s;
-        for (b = 0; b < 3; b++) {
-            for (s = 0; s < 7; s++) {
-                int sx = (s * 97 + b * 53) % 640;
-                int sw = 40 + ((s * 41 + b * 29) % 60);
-                int sy = my[b] + ((s * 37 + b * 17) % 9) - 4;
-                frect(sx, sy, sw, mh[b], vis_hsv(150, 70, mv));
-            }
-        }
-    }
+/* v33 cast state: the chapter-scatter clock, the mist drift and
+ * the falling leaf (LINE's member). */
 
-    /* --- fireflies: flash on the beat (env), each with its own
-     * phase; they wander slowly around a home point. --- */
-    for (i = 0; i < VIS_FOREST_FLIES; i++) {
-        float fx = vis_forest_fly_bx[i]
-                 + 12.0f * sinf(vis_forest_frame * 0.021f + vis_forest_fly_ph[i]);
-        float fy = vis_forest_fly_by[i]
-                 + 8.0f * cosf(vis_forest_frame * 0.017f + vis_forest_fly_ph[i] * 2.0f);
-        float fl = (0.35f + 0.65f * env)
-                 * (0.55f + 0.45f * sinf(vis_forest_frame * 0.09f
-                                        + vis_forest_fly_ph[i] * 3.1f));
-        int fv = 90 + (int)(fl * 165.0f);
-        vis_disc((int)fx, (int)fy, 4, vis_hsv(75, 190, fv / 3));
-        vis_disc((int)fx, (int)fy, 2, vis_hsv(75, 190, fv));
-    }
-}
 
+   /* v36: increments per leaf — the escort binds to one */
 /* vis_lake.c — LAKE mode (v22 feed).
  *
  * A sunset lake: an orange/pink sky gradient with a low sun,
@@ -4262,129 +3965,17 @@ static void vis_render_forest(float env, int beat)
  * index advances. Slots into the A-cycle after the v19 modes.
  * Uses only names already in part_vis.c.
  */
-#define VIS_LAKE_RINGS 4
-static float vis_lake_ring_r[VIS_LAKE_RINGS];
-static float vis_lake_ring_b[VIS_LAKE_RINGS];
-static int vis_lake_nrings;
 
-static void vis_render_lake(float env, int beat)
-{
-    int b, i, k;
-    float level = vis_level();
-    (void)env;
 
-    /* --- sky: sunset gradient, 0..200 (10 bands). The hue runs
-     * 300 -> 380 (purple, magenta, pink, red, orange) so it never
-     * crosses green. --- */
-    for (b = 0; b < 10; b++) {
-        float t = (float)b / 9.0f;
-        int h = 300 + (int)(80.0f * t);
-        int s = 180 + (int)(40.0f * t);
-        int v = 70 + (int)(130.0f * t);
-        frect(0, b * 20, 640, 20, vis_hsv(h, s, v));
-    }
-    /* low sun + glow (glow follows the level) */
-    vis_disc(320, 165, 44, vis_hsv(38, 200, 120 + (int)(level * 90.0f)));
-    vis_disc(320, 165, 28, vis_hsv(40, 200, 255));
 
-    /* --- far shore: two mountain ridgelines. --- */
-    {
-        int px[15], py[15];
-        for (i = 0; i < 13; i++) {
-            px[i] = i * 53;
-            py[i] = 200 - (18 + (i * 41) % 38);
-        }
-        px[13] = 640; py[13] = 200;
-        px[14] = 0;   py[14] = 200;
-        vis_polyfill(px, py, 15, vis_hsv(275, 140, 55));
-        for (i = 0; i < 13; i++) {
-            px[i] = i * 53;
-            py[i] = 200 - (10 + (i * 29) % 22);
-        }
-        vis_polyfill(px, py, 15, vis_hsv(280, 150, 36));
-    }
 
-    /* --- water: gradient, 200..480 (14 bands). The hue runs
-     * 30 -> -60 (orange, red, pink, purple) so it never crosses
-     * green; vis_hsv wraps the negative hues. --- */
-    for (b = 0; b < 14; b++) {
-        float t = (float)b / 13.0f;
-        int h = 30 - (int)(90.0f * t);
-        int s = 180 - (int)(20.0f * t);
-        int v = 120 - (int)(80.0f * t);
-        frect(0, 200 + b * 20, 640, 20, vis_hsv(h, s, v));
-    }
+/* v33 cast state: the boat's crossing, the dragonfly, the fish,
+ * the bird flock. */
 
-    /* --- sun reflection shimmer: short dashes down the column,
-     * brightness follows the level. --- */
-    {
-        int sv = 70 + (int)(level * 185.0f);
-        for (k = 0; k < 24; k++) {
-            int w = 18 + (k * 37) % 30;
-            int x0 = 320 - w / 2 + (k * 29) % 11 - 5;
-            frect(x0, 212 + k * 11, w, 3, vis_hsv(40, 200, sv));
-        }
-    }
 
-    /* --- beat ripple: a ring spawns at the centre on the beat,
-     * expands and fades. --- */
-    if (beat && vis_lake_nrings < VIS_LAKE_RINGS) {
-        vis_lake_ring_r[vis_lake_nrings] = 6.0f;
-        vis_lake_ring_b[vis_lake_nrings] = 230.0f;
-        vis_lake_nrings++;
-    }
-    {
-        int w = 0;
-        for (i = 0; i < vis_lake_nrings; i++) {
-            vis_lake_ring_r[i] += 3.2f;
-            vis_lake_ring_b[i] *= 0.965f;
-            if (vis_lake_ring_b[i] > 10.0f && vis_lake_ring_r[i] < 130.0f) {
-                vis_circle(320, 335, (int)vis_lake_ring_r[i],
-                           vis_hsv(35, 90, (int)vis_lake_ring_b[i]));
-                vis_lake_ring_r[w] = vis_lake_ring_r[i];
-                vis_lake_ring_b[w] = vis_lake_ring_b[i];
-                w++;
-            }
-        }
-        vis_lake_nrings = w;
-    }
 
-    /* --- spectrum ripples: one ring per band across the water;
-     * radius and brightness follow the band. --- */
-    for (i = 0; i < 24; i++) {
-        float band = vis_bar[i];
-        int rx = 22 + i * 26;
-        int ry = 228 + (i * 53) % 210;
-        int rr = 3 + (int)(band * 26.0f);
-        int rv = 40 + (int)(band * 200.0f);
-        vis_circle(rx, ry, rr, vis_hsv(35, 110, rv));
-    }
 
-    /* --- reeds framing the near shore, both edges. --- */
-    for (k = 0; k < 8; k++) {
-        int lean = (k % 3) - 1;
-        int hh = 60 + (k * 31) % 50;
-        int x0 = 10 + k * 5;
-        vis_line(x0, 470, x0 + lean * 4, 470 - hh, vis_hsv(120, 200, 62));
-        vis_disc(x0 + lean * 4, 470 - hh, 3, vis_hsv(60, 150, 110));
-        x0 = 630 - k * 5;
-        vis_line(x0, 470, x0 + lean * 4, 470 - hh, vis_hsv(120, 200, 62));
-        vis_disc(x0 + lean * 4, 470 - hh, 3, vis_hsv(60, 150, 110));
-    }
 
-    /* --- small sailboat on the right. --- */
-    {
-        int px[4] = { 435, 475, 468, 442 };
-        int py[4] = { 305, 305, 318, 318 };
-        vis_polyfill(px, py, 4, vis_hsv(25, 150, 70));
-        vis_line(455, 305, 455, 272, vis_hsv(25, 120, 90));
-        {
-            int sx[3] = { 455, 455, 478 };
-            int sy[3] = { 272, 300, 300 };
-            vis_polyfill(sx, sy, 3, vis_hsv(40, 40, 220));
-        }
-    }
-}
 
 /* vis_sky.c — SKY mode (v22 feed).
  *
@@ -4414,74 +4005,15 @@ static void vis_render_lake(float env, int beat)
  * index advances. Slots into the A-cycle after the v19 modes.
  * Uses only names already in part_vis.c.
  */
-static float vis_sky_drift;
-static int vis_sky_frame;
 
-static void vis_render_sky(float env, int beat)
-{
-    int b, i, k;
-    float level = vis_level();
-    (void)beat;
-    vis_sky_frame++;
-    vis_sky_drift += 0.15f + level * 1.3f;
-    if (vis_sky_drift > 700.0f) vis_sky_drift -= 700.0f;
 
-    /* --- sky: blue gradient to a pale horizon, 0..480 (20 bands). --- */
-    for (b = 0; b < 20; b++) {
-        float t = (float)b / 19.0f;
-        int h = 212 - (int)(12.0f * t);
-        int s = 200 - (int)(140.0f * t);
-        int v = 225 + (int)(25.0f * t);
-        frect(0, b * 24, 640, 24, vis_hsv(h, s, v));
-    }
 
-    /* --- sun with rays: the rays extend on the beat (env). --- */
-    {
-        int raylen = 30 + (int)(env * 26.0f);
-        int rayv = 200 + (int)(env * 55.0f);
-        vis_disc(505, 88, 46, vis_hsv(48, 70, 200));
-        vis_disc(505, 88, 30, vis_hsv(48, 200, 255));
-        for (k = 0; k < 12; k++) {
-            float a = 2.0f * (float)M_PI * (float)k / 12.0f;
-            int x0 = 505 + (int)(36.0f * cosf(a));
-            int y0 = 88 + (int)(36.0f * sinf(a));
-            int x1 = 505 + (int)((36.0f + raylen) * cosf(a));
-            int y1 = 88 + (int)((36.0f + raylen) * sinf(a));
-            vis_line(x0, y0, x1, y1, vis_hsv(48, 160, rayv));
-        }
-    }
+/* v33 cast state: the flock's crossing + startle, the kite. */
 
-    /* --- clouds: one per band; size and brightness follow the
-     * band, drift speed follows the level. --- */
-    for (i = 0; i < 24; i++) {
-        float band = vis_bar[i];
-        int base_x = (i * 167) % 640;
-        int cx = ((int)(base_x + vis_sky_drift)) % 700 - 30;
-        int cy = 60 + (i * 97) % 300;
-        int r = 10 + (int)(band * 14.0f);
-        int cv = 185 + (int)(band * 70.0f);
-        uint16_t col = vis_hsv(210, 25, cv);
-        vis_disc(cx, cy, r, col);
-        vis_disc(cx - r * 65 / 100, cy + r / 4, r * 7 / 10, col);
-        vis_disc(cx + r * 65 / 100, cy + r / 4, r * 7 / 10, col);
-    }
 
-    /* --- birds: more of them fly, faster, when the level is up;
-     * wings flap, faster when loud. --- */
-    for (i = 0; i < 8; i++) {
-        float speed = 0.4f + level * 1.6f;
-        int bx = ((int)(i * 89 + vis_sky_frame * speed)) % 700 - 30;
-        int by = 90 + (i * 53) % 180
-               + (int)(10.0f * sinf(vis_sky_frame * 0.03f + (float)i * 1.7f));
-        float flap = sinf(vis_sky_frame * 0.15f * (0.5f + level) + (float)i);
-        int dy = 3 + (int)(4.0f * flap);
-        uint16_t bc = vis_hsv(220, 80, 70);
-        if (level > 0.12f + (float)i * 0.04f) {
-            vis_line(bx - 11, by - dy, bx, by, bc);
-            vis_line(bx, by, bx + 11, by - dy, bc);
-        }
-    }
-}
+
+/* v36 (SCENE STORIES): the passenger's ride + her cloud. */
+
 
 /* vis_beach.c — BEACH mode (v22 feed).
  *
@@ -4512,156 +4044,22 @@ static void vis_render_sky(float env, int beat)
  * index advances. Slots into the A-cycle after the v19 modes.
  * Uses only names already in part_vis.c.
  */
-static float vis_beach_crest_y;   /* 0 = no crest running */
-static float vis_beach_crest_a;
-static float vis_beach_phase;
-static int vis_beach_frame;
+   /* 0 = no crest running */
 
-static void vis_beach_palm(int bx, int tx, int topy, int scale)
-{
-    int s, k;
-    /* trunk: curved segments from the sand up to the crown */
-    int px0 = bx, py0 = 470;
-    for (s = 1; s <= 5; s++) {
-        float t = (float)s / 5.0f;
-        int px1 = bx + (int)((tx - bx) * t);
-        int py1 = 470 + (int)((topy - 470) * t);
-        vis_line(px0, py0, px1, py1, vis_hsv(30, 180, 95));
-        vis_line(px0 + 2, py0, px1 + 2, py1, vis_hsv(30, 180, 80));
-        px0 = px1; py0 = py1;
-    }
-    /* fronds: radiating lines from the crown, drooping at the ends */
-    for (k = 0; k < 7; k++) {
-        float a = -2.6f + (float)k * 0.62f;   /* fan across the top */
-        int len = (45 + (k * 13) % 18) * scale / 100;
-        int ex = tx + (int)(len * cosf(a));
-        int ey = topy + (int)(len * 0.6f * sinf(a)) + 14 * scale / 100;
-        vis_line(tx, topy, ex, ey, vis_hsv(110, 200, 140));
-        vis_line(tx, topy + 2, ex, ey + 2, vis_hsv(110, 200, 115));
-    }
-}
 
-static void vis_render_beach(float env, int beat)
-{
-    int b, i, x, k;
-    float level = vis_level();
-    (void)env;
-    vis_beach_frame++;
-    vis_beach_phase += 0.06f + level * 0.10f;
 
-    /* --- sky: blue gradient, 0..140 (7 bands). --- */
-    for (b = 0; b < 7; b++) {
-        float t = (float)b / 6.0f;
-        int h = 212 - (int)(10.0f * t);
-        int s = 190 - (int)(90.0f * t);
-        int v = 225 + (int)(20.0f * t);
-        frect(0, b * 20, 640, 20, vis_hsv(h, s, v));
-    }
-    /* sun + glare (glare follows the level): pale glow, not a
-     * solid disc, so it reads as glare against the sky. */
-    vis_disc(95, 62, 40 + (int)(level * 20.0f),
-             vis_hsv(48, 70, 200));
-    vis_disc(95, 62, 26, vis_hsv(48, 180, 255));
+/* v33 cast state: the ball's physics, the crab, the coconut,
+ * the lingering crest flecks, the palms' sway. */
 
-    /* --- sea: gradient, 140..280 (7 bands). --- */
-    for (b = 0; b < 7; b++) {
-        float t = (float)b / 6.0f;
-        int h = 198 - (int)(22.0f * t);
-        int s = 185 - (int)(25.0f * t);
-        int v = 185 - (int)(35.0f * t);
-        frect(0, 140 + b * 20, 640, 20, vis_hsv(h, s, v));
-    }
 
-    /* --- waves: one per band; each wave's height and foam
-     * brightness follow its band. --- */
-    for (i = 0; i < 24; i++) {
-        float band = vis_bar[i];
-        int y0 = 148 + i * 54 / 10;
-        int amp = 1 + (int)(band * 4.5f);
-        int fv = 150 + (int)(band * 105.0f);
-        uint16_t fc = vis_hsv(190, 40, fv);
-        for (x = 0; x < 640; x += 6) {
-            int y = y0 + (int)(amp * sinf(x * 0.045f + (float)i * 1.3f
-                                          + vis_beach_phase));
-            frect(x, y, 6, 2, fc);
-        }
-    }
 
-    /* --- beat crest: a foam line rolls in on the beat, from the
-     * far sea to the shoreline, then fades. --- */
-    if (beat) {
-        vis_beach_crest_y = 150.0f;
-        vis_beach_crest_a = 255.0f;
-    }
-    if (vis_beach_crest_y > 0.0f) {
-        vis_beach_crest_y += 2.2f;
-        vis_beach_crest_a *= 0.97f;
-        if (vis_beach_crest_y > 278.0f || vis_beach_crest_a < 12.0f) {
-            vis_beach_crest_y = 0.0f;
-        } else {
-            int cv = (int)vis_beach_crest_a;
-            for (x = 0; x < 640; x += 8) {
-                int y = (int)vis_beach_crest_y
-                      + (int)(5.0f * sinf(x * 0.03f));
-                frect(x, y, 8, 4, vis_hsv(190, 30, cv));
-            }
-        }
-    }
 
-    /* --- sand: warm yellow gradient, 280..480 (10 bands). --- */
-    for (b = 0; b < 10; b++) {
-        float t = (float)b / 9.0f;
-        int h = 45 - (int)(5.0f * t);
-        int s = 165 - (int)(25.0f * t);
-        int v = 205 - (int)(35.0f * t);
-        frect(0, 280 + b * 20, 640, 20, vis_hsv(h, s, v));
-    }
+   /* 0 hanging, 1 falling, 2 resting */
 
-    /* --- palms. --- */
-    vis_beach_palm(85, 68, 305, 100);
-    vis_beach_palm(560, 578, 315, 85);
 
-    /* --- striped umbrella: pole + half-disc canopy, alternating
-     * wedges; the red stripe brightness follows the level. --- */
-    vis_line(430, 392, 430, 330, vis_hsv(30, 150, 90));
-    {
-        int ax[9], ay[9];
-        int redv = 170 + (int)(level * 85.0f);
-        uint16_t red = vis_hsv(0, 230, redv);
-        uint16_t white = vis_hsv(45, 20, 245);
-        for (k = 0; k <= 8; k++) {
-            float a = (float)M_PI + (float)k * (float)M_PI / 8.0f;
-            ax[k] = 430 + (int)(55.0f * cosf(a));
-            ay[k] = 338 + (int)(55.0f * sinf(a));
-        }
-        /* base canopy in white */
-        vis_polyfill(ax, ay, 9, white);
-        /* red wedges: triangles from the canopy centre */
-        for (k = 0; k < 8; k += 2) {
-            int px[3] = { 430, ax[k], ax[k + 1] };
-            int py[3] = { 338, ay[k], ay[k + 1] };
-            vis_polyfill(px, py, 3, red);
-        }
-    }
 
-    /* --- beach ball: wedges around a white centre. --- */
-    {
-        static const int ballcol[3] = { 0, 220, 45 };
-        int cx = 250, cy = 425, r = 24;
-        vis_disc(cx, cy, r, vis_hsv(45, 15, 245));
-        for (k = 0; k < 6; k++) {
-            float a0 = 2.0f * (float)M_PI * (float)k / 6.0f;
-            float a1 = 2.0f * (float)M_PI * (float)(k + 1) / 6.0f;
-            int px[3] = { cx, cx + (int)(r * cosf(a0)),
-                          cx + (int)(r * cosf(a1)) };
-            int py[3] = { cy, cy + (int)(r * sinf(a0)),
-                          cy + (int)(r * sinf(a1)) };
-            vis_polyfill(px, py, 3, vis_hsv(ballcol[k % 3], 220, 215));
-        }
-        vis_disc(cx, cy, 5, vis_hsv(45, 15, 245));
-        vis_circle(cx, cy, r, vis_hsv(0, 0, 255));
-    }
-}
+
+
 
 /* vis_desert.c — DESERT mode (v22 feed).
  *
@@ -4692,122 +4090,30 @@ static void vis_render_beach(float env, int beat)
  * index advances. Slots into the A-cycle after the v19 modes.
  * Uses only names already in part_vis.c.
  */
-static uint32_t vis_desert_seed = 6103u;
-static uint32_t vis_desert_rand(void)
-{
-    vis_desert_seed = vis_desert_seed * 1664525u + 1013904223u;
-    return vis_desert_seed >> 8;
-}
-#define VIS_DESERT_DUST 28
-static float vis_desert_dust_x[VIS_DESERT_DUST];
-static float vis_desert_dust_y[VIS_DESERT_DUST];
-static int vis_desert_init;
 
-static void vis_desert_ridge(int basey, int npeaks, int hmin, int hstep,
-                             uint16_t col)
-{
-    int px[26], py[26], i;
-    for (i = 0; i < npeaks; i++) {
-        px[i] = i * 640 / (npeaks - 1);
-        py[i] = basey - (hmin + (int)(vis_bar[i % 24] * (float)hstep));
-    }
-    px[npeaks] = 640; py[npeaks] = 480;
-    px[npeaks + 1] = 0; py[npeaks + 1] = 480;
-    vis_polyfill(px, py, npeaks + 2, col);
-}
 
-static void vis_desert_cactus(int x, int base, int h)
-{
-    int w = 10;
-    uint16_t col = vis_hsv(130, 180, 70);
-    frect(x - w / 2, base - h, w, h, col);
-    /* left arm */
-    frect(x - w / 2 - 14, base - h * 55 / 100, 14, 6, col);
-    frect(x - w / 2 - 14, base - h * 75 / 100, 6, h * 20 / 100 + 6, col);
-    /* right arm */
-    frect(x + w / 2, base - h * 40 / 100, 14, 6, col);
-    frect(x + w / 2 + 8, base - h * 62 / 100, 6, h * 22 / 100 + 6, col);
-}
 
-static void vis_render_desert(float env, int beat)
-{
-    int b, i;
-    float level = vis_level();
-    (void)beat;
-    if (!vis_desert_init) {
-        vis_desert_init = 1;
-        for (i = 0; i < VIS_DESERT_DUST; i++) {
-            vis_desert_dust_x[i] = (float)(vis_desert_rand() % 640);
-            vis_desert_dust_y[i] = 240.0f + (float)(vis_desert_rand() % 220);
-        }
-    }
 
-    /* --- sky: orange/pink gradient, 0..220 (11 bands). --- */
-    for (b = 0; b < 11; b++) {
-        float t = (float)b / 10.0f;
-        int h = 15 + (int)(25.0f * t);
-        int s = 200 - (int)(20.0f * t);
-        int v = 180 + (int)(40.0f * t);
-        frect(0, b * 20, 640, 20, vis_hsv(h, s, v));
-    }
 
-    /* --- big sun: halo pulses on the beat, disc brightness
-     * follows the level. The halo floor stays bright so the dim
-     * phase never reads as a muddy disc. --- */
-    vis_disc(320, 105, 66 + (int)(env * 18.0f),
-             vis_hsv(45, 170, 95 + (int)(env * 90.0f)
-                                + (int)(level * 30.0f)));
-    vis_disc(320, 105, 42, vis_hsv(45, 180, 210 + (int)(level * 45.0f)));
+/* v33 cast state: the flower openness (EVENTS), the camel's
+ * crossing (KICK) and the dust devil (BASS). The camel's x and
+ * walking flag are the unit tests' window into the scene. */
 
-    /* --- distant mesas on the horizon. --- */
-    {
-        int px[6] = { 60, 60, 90, 150, 180, 180 };
-        int py[6] = { 220, 196, 196, 192, 192, 220 };
-        vis_polyfill(px, py, 6, vis_hsv(10, 150, 95));
-        {
-            int qx[6] = { 470, 470, 495, 545, 570, 570 };
-            int qy[6] = { 220, 200, 200, 196, 196, 220 };
-            vis_polyfill(qx, qy, 6, vis_hsv(12, 150, 85));
-        }
-    }
 
-    /* --- dunes: three layered ridges, far to near. Each ridge's
-     * 24 peaks follow the spectrum bands. --- */
-    vis_desert_ridge(235, 12, 12, 20, vis_hsv(35, 170, 130));
-    vis_desert_ridge(300, 24, 18, 30, vis_hsv(38, 180, 160));
-    vis_desert_ridge(380, 24, 26, 45, vis_hsv(42, 170, 190));
+/* max2frames: the camel's x / walking flag and the chicken's
+ * state / x stay declared — the v33 test probes below read them
+ * (the unit tests' window); their writers were the DESERT and
+ * FARM renderers, which the roster cut removed. */
 
-    /* --- cacti on the mid dune. --- */
-    vis_desert_cactus(120, 300, 62);
-    vis_desert_cactus(300, 292, 74);
-    vis_desert_cactus(520, 306, 55);
 
-    /* --- camel silhouette crossing the near dune, facing right:
-     * rear, back, hump, neck up to the head, chest, belly. --- */
-    {
-        int px[13] = { 150, 150, 168, 184, 198, 208, 214, 224, 231, 224, 216, 216, 212 };
-        int py[13] = { 414, 388, 384, 372, 380, 382, 362, 356, 362, 370, 384, 400, 414 };
-        vis_polyfill(px, py, 13, vis_hsv(25, 150, 55));
-        /* legs */
-        frect(158, 412, 5, 26, vis_hsv(25, 150, 55));
-        frect(172, 412, 5, 26, vis_hsv(25, 150, 55));
-        frect(192, 412, 5, 26, vis_hsv(25, 150, 55));
-        frect(204, 412, 5, 26, vis_hsv(25, 150, 55));
-        /* tail */
-        vis_line(150, 392, 142, 412, vis_hsv(25, 150, 55));
-    }
 
-    /* --- drifting dust: speed follows the level. --- */
-    {
-        float speed = 0.3f + level * 2.0f;
-        for (i = 0; i < VIS_DESERT_DUST; i++) {
-            vis_desert_dust_x[i] += speed + (float)(i % 3) * 0.2f;
-            if (vis_desert_dust_x[i] > 640.0f) vis_desert_dust_x[i] -= 640.0f;
-            frect((int)vis_desert_dust_x[i], (int)vis_desert_dust_y[i],
-                  3, 2, vis_hsv(40, 120, 200));
-        }
-    }
-}
+
+
+
+
+/* v36 (SCENE STORIES): the meeting + the flower (see the renderer). */
+
+
 
 /* vis_club.c — CLUB mode (v22 feed).
  * A nightclub interior.
@@ -4841,6 +4147,11 @@ static void vis_render_desert(float env, int beat)
 static float vis_club_spin;    /* disco-ball facet rotation */
 static float vis_club_sweep;   /* laser sweep phase */
 static int vis_club_frame;
+/* v33 cast state: the speaker onset ring, the strobe cooldown
+ * (the comfort gate) and the head-turn story's clock + offset. */
+static float club_ring;
+static int club_strobe_cool, club_head_turn, club_head_dx;
+static int vis_club_lead_fig = -1;   /* the traced lead on stage (tests) */
 
 /* one dancing silhouette: dark body, arms raised, on a glow pool */
 static void vis_club_dancer(int x, int base_y, int yoff, int part)
@@ -4849,30 +4160,129 @@ static void vis_club_dancer(int x, int base_y, int yoff, int part)
     uint16_t body = vis_hsv(270, 220, 70);
     uint16_t glow = r36s_vis_part_col(part, 35);
     vis_disc(x, base_y + 6, 18, glow);
-    vis_disc(x, y - 46, 9, body);                       /* head */
+    vis_disc(x + club_head_dx, y - 46, 9, body);        /* head (v33: turns to the stage) */
     {
         int bx[4] = { x - 12, x + 12, x + 8, x - 8 };   /* torso */
         int by[4] = { y - 36, y - 36, y - 8, y - 8 };
         vis_polyfill(bx, by, 4, body);
     }
-    vis_line(x - 10, y - 32, x - 22, y - 54, body);     /* arms up */
-    vis_line(x + 10, y - 32, x + 22, y - 54, body);
+    /* v33: the arms swing now — they were frozen mid-cheer. A
+     * slow swing on the frame clock, phase-shifted per dancer. */
+    {
+        float sw = sinf(vis_club_frame * 0.23f + (float)part * 1.7f);
+        vis_line(x - 10, y - 32, x - 22 + (int)(sw * 6.0f), y - 54 + (int)(sw * 3.0f), body);  /* arms up */
+        vis_line(x + 10, y - 32, x + 22 - (int)(sw * 6.0f), y - 54 - (int)(sw * 3.0f), body);
+    }
     vis_line(x - 5, y - 8, x - 12, y + 2, body);        /* legs */
     vis_line(x + 5, y - 8, x + 12, y + 2, body);
 }
 
-/* one speaker stack: 3 boxes, cone radius rides the bass */
-static void vis_club_stack(int x0)
+/* one speaker stack: 3 boxes. v33 cast: the cones belong to
+ * BASS — their throw follows the BASS part's meter (they used to
+ * ride spectrum bands 0/1), and a BASS onset throws an expanding
+ * ring off the cone (club_ring, driven in vis_render_club). */
+/* v34: the CLUB STAGE set — the traced stage geometry
+ * (stage_geometry.h) drawn as line art under the living cast:
+ * slab, deck, booth plinths, railings, stairs, at the fixed
+ * CLUB_STG_* transform. Dim steel so the figures own the light. */
+static void vis_club_set_draw_at(int x0, int top, float ss)
 {
-    int s;
-    for (s = 0; s < 3; s++) {
-        int y0 = 130 + s * 58;
-        float bass = vis_bar[s & 1];
-        int r = 11 + (int)(bass * 8.0f);
-        frect(x0, y0, 64, 52, vis_hsv(260, 160, 40));
-        fborder(x0, y0, 64, 52, 2, vis_hsv(260, 160, 90));
-        vis_disc(x0 + 32, y0 + 26, r, vis_hsv(0, 0, 60 + (int)(bass * 120)));
-        vis_disc(x0 + 32, y0 + 26, r / 2, vis_hsv(0, 0, 30));
+    int n = 0, i;
+    const uint8_t *o = vis_club_set_outline(&n);
+    uint16_t c = vis_hsv(265, 150, 62);
+    if (!o || n < 3) return;
+    for (i = 0; i < n; i++) {
+        int j = (i + 1) % n;
+        int ax = x0 + (int)(o[i * 2 + 1] * ss);
+        int ay = top + (int)(o[i * 2 + 0] * ss);
+        int bx = x0 + (int)(o[j * 2 + 1] * ss);
+        int by = top + (int)(o[j * 2 + 0] * ss);
+        vis_line(ax, ay, bx, by, c);
+    }
+    /* the deck edge itself, a touch brighter — the line the
+     * podium dancers stand on (box x 22.5..236 at deck height;
+     * 22.5 keeps the CLUB transform's +40 start exact) */
+    vis_line(x0 + (int)(22.5f * ss), top + (int)(85.0f * ss),
+             x0 + (int)(236.0f * ss), top + (int)(85.0f * ss),
+             vis_hsv(265, 150, 95));
+}
+
+static void vis_club_set_draw(void)
+{
+    vis_club_set_draw_at(CLUB_STG_X0, CLUB_STG_TOP, CLUB_STG_SS);
+}
+
+/* ================================================================
+ * max2: THE WHOLE STAGE AS ONE ACTOR (the designer's correction,
+ * 2026-12-12: the club-stage GIF — stage, speakers, DJ, both
+ * podium dancers — is ONE complete animated actor, not separate
+ * pieces). The intact frames were re-traced from the banked
+ * source (rotoscope/frames_stage) into stage_actor_frames.h:
+ * one silhouette per frame, the whole stage in a single
+ * polygon. CLUB and DANCEFLOOR draw it as the backdrop across
+ * the top ~half of the screen; the separately traced company
+ * performs on the floor below, as before. The old separated
+ * pieces (stage_geometry set, vis_club_stage_fig tableau) stay
+ * in the tree — GOOMSTAGE and the scene visits still use them —
+ * but CLUB and DANCEFLOOR no longer compose the stage from
+ * parts.
+ * ================================================================ */
+#include "stage_actor_frames.h"
+
+static int stage_actor_frame;   /* the frame currently shown */
+static int stage_actor_drawn;   /* draws since boot (probe) */
+int vis_stage_frame_now(void) { return stage_actor_frame; }
+int vis_stage_drawn(void) { return stage_actor_drawn; }
+
+/* draw the whole stage at (x0, top), scaled by ss. The frame
+ * advances with the beat while playing (~12 fps at 136 BPM:
+ * the beat tick runs 24 per beat, so a new traced frame every
+ * 4 ticks) and holds while stopped — the cast's own convention. */
+static void vis_stage_actor_draw(int x0, int top, float ss,
+                                 uint32_t tick, int playing)
+{
+    int fi = playing ? (int)((tick / 4u) % (uint32_t)STAGE_NFRAMES)
+                     : stage_actor_frame;
+    stage_actor_frame = fi;
+    stage_actor_drawn++;
+    const uint16_t (*pts)[2] = &stage_points_flat[stage_frame_off[fi]];
+    int n = (int)(stage_frame_off[fi + 1] - stage_frame_off[fi]);
+    if (n > STAGE_POINTS_MAX) n = STAGE_POINTS_MAX;
+    static int px[STAGE_POINTS_MAX], py[STAGE_POINTS_MAX];
+    for (int i = 0; i < n; i++) {
+        px[i] = x0 + (int)((float)pts[i][0] * ss);
+        py[i] = top + (int)((float)pts[i][1] * ss);
+    }
+    /* the mass in a stage-lit purple (the cast's SOLID body
+     * hue, lifted in value so the stage reads as lit from
+     * across the room — at the figures' value 30 the whole
+     * stage went near-black against the room), the set's
+     * steel for the edge */
+    vis_polyfill(px, py, n, vis_hsv(268, 175, 64));
+    for (int i = 0; i < n; i++)
+        vis_line(px[i], py[i], px[(i + 1) % n], py[(i + 1) % n],
+                 vis_hsv(265, 150, 62));
+    /* the deck line, brighter — where the podiums stand */
+    int dy = top + (int)((float)STAGE_DECK_Y * ss);
+    vis_line(x0 + 4, dy, x0 + (int)((float)STAGE_BOX_W * ss) - 4, dy,
+             vis_hsv(265, 150, 110));
+}
+
+/* the spotlight star twinkles the designer asked for: a handful of
+ * hashed star positions over the stage, each lit for a few
+ * frames in a long cycle — at most a couple alight at once,
+ * small four-point stars. Subtle by construction. */
+static void vis_stage_twinkles(int x0, int top, int w, int h, uint32_t frame)
+{
+    for (int i = 0; i < 7; i++) {
+        uint32_t s = (uint32_t)(i + 1) * 2654435761u;
+        int sx = x0 + (int)((s >> 9) % (uint32_t)(w > 8 ? w - 8 : 1)) + 4;
+        int sy = top + (int)((s >> 21) % (uint32_t)(h > 8 ? h - 8 : 1)) + 4;
+        uint32_t ph = (frame + (uint32_t)i * 41u) % 97u;
+        if (ph > 6u) continue;
+        uint16_t c = vis_hsv(45, 50, 210 - (int)ph * 26);
+        frect(sx - 3, sy, 7, 1, c);
+        frect(sx, sy - 3, 1, 7, c);
     }
 }
 
@@ -4881,9 +4291,19 @@ static void vis_render_club(float env, int beat)
     float level = vis_level();
     int i;
     (void)beat;
+    vis_cast_update();   /* v33: the cast's ears */
     vis_club_frame++;
-    vis_club_spin += 0.03f + env * 0.08f;
+    /* v33 cast: the disco ball belongs to EVENTS — its spin has
+     * inertia, fed by the EVENTS level and kicked by its onsets;
+     * the speakers' onset ring and the strobe gate tick here. */
+    vis_club_spin += 0.03f + env * 0.08f + vc_l(VC_EVENTS) * 0.10f
+                   + vc_o(VC_EVENTS) * 0.35f;
     vis_club_sweep += 0.05f + env * 0.12f;
+    if (vc_o(VC_BASS) > 0.75f) club_ring = 1.0f;
+    club_ring *= 0.93f;
+    if (club_strobe_cool > 0) club_strobe_cool--;
+    if (vc_hook_edge) club_head_turn = 64;   /* the story: heads turn */
+    if (club_head_turn > 0) club_head_turn--;
 
     /* --- room: ceiling, back wall, floor --- */
     frect(0, 0, 640, 70, vis_hsv(270, 220, 16));
@@ -4906,66 +4326,132 @@ static void vis_render_club(float env, int beat)
             vis_line(0, rows[i], 640, rows[i], vis_hsv(280, 200, 55 + (int)(level * 60)));
     }
 
-    /* --- speaker stacks --- */
-    vis_club_stack(24);
-    vis_club_stack(552);
-
-    /* --- disco ball: halo flash, silver disc, rotating facets --- */
-    if (env > 0.4f)
-        vis_disc(320, 96, 52, vis_hsv(280, 140, (int)(env * level * 120)));
-    vis_line(320, 0, 320, 58, C_DIMT);
-    vis_disc(320, 96, 38, vis_hsv(0, 0, 90));
+    /* max2: THE WHOLE STAGE goes down as one actor — stage,
+     * speakers, DJ and both podium dancers in a single traced
+     * silhouette across the top half of the room (it replaces
+     * the v34 composition of separated set + stacks + ball +
+     * tableau, which was the error the designer corrected: the GIF is
+     * one actor, not pieces). The room's floor, the company
+     * line and the crowd below are untouched. */
     {
-        float cs = cosf(vis_club_spin), sn = sinf(vis_club_spin);
-        int fr, fc;
-        for (fr = -3; fr <= 3; fr++) {
-            for (fc = -3; fc <= 3; fc++) {
-                int rx = (int)(fc * 10 * cs - fr * 10 * sn);
-                int ry = (int)(fc * 10 * sn + fr * 10 * cs);
-                int hue;
-                if (rx * rx + ry * ry > 34 * 34) continue;
-                hue = (fc * 53 + fr * 31 + (int)(vis_club_spin * 57.0f)) % 360;
-                if (hue < 0) hue += 360;
-                frect(320 + rx - 4, 96 + ry - 4, 8, 8,
-                      vis_hsv(hue, 160, 130 + (int)(env * 125)));
-            }
-        }
+        uint32_t t = r36s_beat_tick();
+        vis_stage_actor_draw(70, 8, 0.488f, t, ps_playing());
+        vis_stage_twinkles(70, 8, 500, 190, vis_club_frame);
     }
 
-    /* --- lasers: one beam per band, fanning down from the ball.
-     * Beam length and brightness follow the band; the whole fan
-     * sweeps, kicking on the beat. --- */
+    /* --- lasers: one beam per band, fanning down from above
+     * the stage. Beam length and brightness follow the band;
+     * the whole fan sweeps, kicking on the beat. (max2: the
+     * fan's origin moved up to the rigging now the ball is
+     * part of the stage actor.) --- */
     {
         float sweep = 0.25f * sinf(vis_club_sweep) + env * 0.15f;
+        float al = vc_l(VC_ATMOS);   /* v33 cast: the lasers belong to ATMOS */
         for (i = 0; i < 24; i++) {
             float band = vis_bar[i];
-            float a = -1.2f + (float)i * (2.4f / 23.0f) + sweep;
-            float len = 140.0f + band * 280.0f;
+            float a = -1.2f + (float)i * (2.4f / 23.0f) + sweep
+                    + sinf(vis_club_frame * 0.05f + (float)i * 0.9f)
+                      * (0.03f + 0.10f * al);   /* per-beam wander, wider as ATMOS breathes */
+            float len = 140.0f + band * 280.0f + al * 50.0f;
             int ex = 320 + (int)(sinf(a) * len);
-            int ey = 118 + (int)(cosf(a) * len);
-            vis_line(320, 118, ex, ey,
+            int ey = 14 + (int)(cosf(a) * len);
+            vis_line(320, 14, ex, ey,
                      r36s_vis_part_col(i % 6, 110 + (int)(band * 145)));
         }
     }
 
-    /* --- strobe bar: fires when the beat and the level are high --- */
-    if (env > 0.7f) {
+    /* --- strobe bar: fires when the beat and the level are high.
+     * v33 comfort gate (the design's strobe rule): at most one
+     * flash per ~2 beats — a 28-frame cooldown after each fire. --- */
+    if (env > 0.7f && club_strobe_cool <= 0) {
         int v = (int)(env * level * 255.0f);
         frect(0, 0, 640, 3, vis_hsv(0, 0, v));
         vis_disc(60, 40, 7, vis_hsv(0, 0, v));
         vis_disc(580, 40, 7, vis_hsv(0, 0, v));
+        club_strobe_cool = 28;
     }
 
-    /* --- dancers: bounce height follows the level (and the beat) --- */
+    /* --- v33: THE COMPANY MOVES IN. The rotoscoped cast takes
+     * up residence on its home stage: the lead rotates HER / HIM
+     * / HER 2 phrase by phrase under a treatment that rotates
+     * slower (a full pass of all five treatments every 15
+     * phrases), and the other two hold the backing line upstage
+     * at a beat's stagger — a chorus line, not a clone chorus
+     * (the calc's toff staggers within the 2-beat loop, so the
+     * delay is a beat, not a phrase — the machinery's grain).
+     * Same instance machinery as the DANCER stage: vd_fig_loop +
+     * vis_dancer_calc into vd_ix/vd_iy, vis_dancer_paint, and
+     * the first instance of each figure becomes its vd_fig_x/y
+     * primary. The primitive dancers move out to the edges as
+     * the crowd (below). --- */
     {
-        static const int dx[4] = { 170, 270, 370, 470 };
+        static const int club_figs[3] = { VDF_HER, VDF_HIM, VDF_HER2 };
+        uint32_t tick = r36s_beat_tick();
+        int phrase = (int)((tick / 24u) / 16u);
+        int lead = club_figs[phrase % 3];
+        int ctrt = (phrase / 3) % VDTRT_N;
+        int playing = ps_playing();
+        float bounce = env * 6.0f;
+        uint16_t rim = r36s_vis_part_col(phrase % 6, 120 + (int)(env * 120.0f));
+        vis_dancer_part = phrase % 6;
+        if (ctrt == VDTRT_GOOM) vis_goom_step();
+        /* max2: no separated tableau here any more — the DJ and
+         * the podium dancers are inside the whole-stage actor
+         * drawn above. (vis_club_v34_tableau itself stays: the
+         * GOOMSTAGE mode still composes from it.) The
+         * conversation's state machine decides whether the pair
+         * has the floor this frame. */
+        {
+            int conv = vis_club_v34_conv_update(tick, playing, phrase);
+            for (i = 0; i < 3; i++) {
+                int fig = (i < 2) ? club_figs[(phrase + 1 + i) % 3] : lead;
+                int trt = (i < 2) ? VDTRT_SOLID : ctrt;
+                float cx = (i == 0) ? 216.0f : (i == 1) ? 424.0f : 320.0f;
+                float S = (i < 2) ? 0.60f : 0.95f;
+                float lift = (i < 2) ? 10.0f : -6.0f;
+                uint32_t toff = (i < 2) ? (uint32_t)(12 * (i + 1)) : 0u;
+                const uint8_t *data; int nfr, p;
+                if (conv && i == 2) break;   /* the pair has the floor */
+                vd_fig_loop(fig, phrase, &data, &nfr);
+                vis_dancer_calc(i, data, nfr, tick, playing, cx, S, bounce, lift, toff);
+                vis_dancer_paint(vd_ix[i], vd_iy[i], trt, env, rim, (int)cx);
+                /* the story's rim flash: the hook just walked in */
+                if (i == 2 && club_head_turn > 56)
+                    vis_dancer_outline(vd_ix[i], vd_iy[i], DFR_POINTS, vis_hsv(0, 0, 255));
+                /* each figure appears once here, so this instance is
+                 * its primary (the probe/afterimage source) */
+                for (p = 0; p < DFR_POINTS; p++) {
+                    vd_fig_x[fig][p] = vd_ix[i][p];
+                    vd_fig_y[fig][p] = vd_iy[i][p];
+                }
+                vd_fig_init[fig] = 1;
+            }
+            /* the pair, downstage centre, in front of the backing
+             * line — and the crowd watches them (conv_draw holds
+             * club_head_turn up for the crowd block below). */
+            if (conv) vis_club_v34_conv_draw(env, bounce);
+            /* probe hook for the unit tests: the lead on stage —
+             * during the conversation, the pair leads */
+            vis_club_lead_fig = conv ? VDF_PAIRM : lead;
+        }
+    }
+
+    /* --- the crowd: the four primitives, out at the edges now,
+     * bounce height follows the level (and the beat); while the
+     * head-turn story runs their heads turn to the stage. --- */
+    {
+        static const int dx[4] = { 100, 152, 488, 540 };
         for (i = 0; i < 4; i++) {
             float ph = 0.5f + 0.5f * sinf(vis_club_frame * 0.22f + (float)i * 1.7f);
             int yoff = -(int)((level * 14.0f + env * 8.0f) * ph);
+            club_head_dx = club_head_turn > 0 ? (dx[i] < 320 ? 3 : -3) : 0;
             vis_club_dancer(dx[i], 440, yoff, i % 6);
         }
+        club_head_dx = 0;
     }
 }
+/* v33 test hook: which traced figure leads in CLUB (-1 = none yet) */
+int vis_club_probe_lead(void) { return vis_club_lead_fig; }
 
 /* vis_camp.c — CAMP mode (v22 feed).
  * A night campsite.
@@ -4995,141 +4481,19 @@ static void vis_render_club(float env, int beat)
  * Uses only names already in part_vis.c.
  */
 static uint32_t vis_camp_seed = 90210u;
-static uint32_t vis_camp_rand(void)
-{
-    vis_camp_seed = vis_camp_seed * 1664525u + 1013904223u;
-    return vis_camp_seed >> 8;
-}
-static int vis_camp_frame;
-static int vis_camp_init;
-static int vis_camp_star_x[60], vis_camp_star_y[60], vis_camp_star_p[60];
-static int vis_camp_fly_x[10], vis_camp_fly_y[10];
 
-static void vis_camp_init_once(void)
-{
-    int i;
-    if (vis_camp_init) return;
-    vis_camp_init = 1;
-    for (i = 0; i < 60; i++) {
-        vis_camp_star_x[i] = (int)(vis_camp_rand() % 640);
-        vis_camp_star_y[i] = (int)(vis_camp_rand() % 250);
-        vis_camp_star_p[i] = (int)(vis_camp_rand() % 628);
-    }
-    for (i = 0; i < 10; i++) {
-        vis_camp_fly_x[i] = 60 + (int)(vis_camp_rand() % 520);
-        vis_camp_fly_y[i] = 300 + (int)(vis_camp_rand() % 140);
-    }
-}
+
+
 
 /* one pine silhouette: trunk + three stacked triangles */
-static void vis_camp_pine(int x, int base_y, int h)
-{
-    int w = h / 3;
-    int px[3], py[3];
-    frect(x - 3, base_y - h / 5, 6, h / 5, vis_hsv(25, 200, 40));
-    px[0] = x - w;     py[0] = base_y - h / 5;
-    px[1] = x + w;     py[1] = base_y - h / 5;
-    px[2] = x;         py[2] = base_y - h;
-    vis_polyfill(px, py, 3, vis_hsv(130, 200, 18));
-    px[0] = x - w * 4 / 5; py[0] = base_y - h * 2 / 5;
-    px[1] = x + w * 4 / 5; py[1] = base_y - h * 2 / 5;
-    px[2] = x;             py[2] = base_y - h * 4 / 5;
-    vis_polyfill(px, py, 3, vis_hsv(130, 200, 22));
-    px[0] = x - w * 3 / 5; py[0] = base_y - h * 3 / 5;
-    px[1] = x + w * 3 / 5; py[1] = base_y - h * 3 / 5;
-    px[2] = x;             py[2] = base_y - h;
-    vis_polyfill(px, py, 3, vis_hsv(130, 200, 26));
-}
+/* v33 cast state: the sparks (PERC), the owl (EVENTS), the
+ * mushroom's kick pulse (KICK), the log-shift flare. */
 
-static void vis_render_camp(float env, int beat)
-{
-    float level = vis_level();
-    int i;
-    (void)beat;
-    vis_camp_frame++;
-    vis_camp_init_once();
 
-    /* --- sky: dark blue, twinkling stars, moon --- */
-    frect(0, 0, 640, 280, vis_hsv(232, 210, 16));
-    for (i = 0; i < 60; i++) {
-        float tw = 0.5f + 0.5f * sinf(vis_camp_frame * 0.05f + vis_camp_star_p[i] * 0.01f);
-        vis_disc(vis_camp_star_x[i], vis_camp_star_y[i], 1,
-                 vis_hsv(0, 0, 90 + (int)(tw * 165)));
-    }
-    vis_disc(525, 68, 27, vis_hsv(50, 35, 225));
-    vis_disc(516, 60, 6, vis_hsv(50, 30, 180));
-    vis_disc(534, 76, 4, vis_hsv(50, 30, 180));
-    vis_disc(528, 56, 3, vis_hsv(50, 30, 180));
 
-    /* --- ground: dark grass --- */
-    frect(0, 280, 640, 200, vis_hsv(115, 190, 26));
-    frect(0, 280, 640, 10, vis_hsv(110, 180, 45));
 
-    /* --- pine silhouettes at the edges --- */
-    vis_camp_pine(52, 330, 190);
-    vis_camp_pine(96, 340, 140);
-    vis_camp_pine(588, 330, 200);
-    vis_camp_pine(540, 340, 130);
-
-    /* --- tent: soft warm glow halo hugging the tent, canvas
-     * triangle, glowing door --- */
-    vis_disc(200, 300, 62 + (int)(level * 20), vis_hsv(30, 255, 26 + (int)(level * 18)));
-    vis_disc(200, 300, 42 + (int)(level * 15), vis_hsv(30, 255, 38 + (int)(level * 30)));
-    {
-        int tx[3] = { 200, 105, 295 };
-        int ty[3] = { 175, 335, 335 };
-        vis_polyfill(tx, ty, 3, vis_hsv(28, 190, 70));
-    }
-    {
-        int dx[3] = { 200, 170, 230 };
-        int dy[3] = { 235, 335, 335 };
-        vis_polyfill(dx, dy, 3, vis_hsv(35, 255, 130 + (int)(level * 125)));
-    }
-    vis_line(200, 175, 90, 340, C_DIMT);   /* guy lines */
-    vis_line(200, 175, 310, 340, C_DIMT);
-
-    /* --- campfire: halo, stone ring, crossed logs, flame tongues --- */
-    vis_disc(430, 360, 40 + (int)(level * 20), vis_hsv(25, 255, 26 + (int)(level * 22)));
-    {
-        static const int sx[5] = { 398, 414, 432, 450, 462 };
-        for (i = 0; i < 5; i++)
-            vis_disc(sx[i], 388, 6, vis_hsv(0, 0, 90));
-    }
-    {
-        int l1x[4] = { 398, 462, 462, 398 };
-        int l1y[4] = { 370, 376, 386, 380 };
-        int l2x[4] = { 462, 398, 398, 462 };
-        int l2y[4] = { 370, 376, 386, 380 };
-        vis_polyfill(l1x, l1y, 4, vis_hsv(25, 200, 80));
-        vis_polyfill(l2x, l2y, 4, vis_hsv(25, 200, 60));
-    }
-    for (i = 0; i < 6; i++) {
-        int x = 408 + i * 9;
-        float band = vis_bar[i];
-        int h = 14 + (int)(band * 50.0f) + (int)(env * 22.0f);
-        int lean = (int)(sinf(vis_camp_frame * 0.25f + (float)i * 1.3f) * 5.0f);
-        int ox[3] = { x - 8, x + 8, x + lean };
-        int oy[3] = { 382, 382, 382 - h };
-        int ix[3] = { x - 4, x + 4, x + lean / 2 };
-        int iy[3] = { 382, 382, 382 - h * 55 / 100 };
-        vis_polyfill(ox, oy, 3, vis_hsv(22, 255, 210));
-        vis_polyfill(ix, iy, 3, vis_hsv(48, 255, 235));
-    }
-
-    /* --- stump in the foreground --- */
-    frect(88, 395, 34, 22, vis_hsv(25, 200, 70));
-    vis_disc(105, 395, 17, vis_hsv(30, 180, 110));
-    vis_disc(105, 395, 9, vis_hsv(30, 180, 80));
-
-    /* --- fireflies: drift and twinkle, brightness follows level --- */
-    for (i = 0; i < 10; i++) {
-        int x = vis_camp_fly_x[i] + (int)(25.0f * sinf(vis_camp_frame * 0.011f + (float)i * 2.1f));
-        int y = vis_camp_fly_y[i] + (int)(14.0f * sinf(vis_camp_frame * 0.017f + (float)i * 1.3f));
-        float tw = 0.5f + 0.5f * sinf(vis_camp_frame * 0.06f + (float)i * 2.7f);
-        int v = (int)((50.0f + level * 200.0f) * tw);
-        if (v > 40) vis_disc(x, y, 2, vis_hsv(75, 220, v));
-    }
-}
+      /* v36: the owl's gaze is on the door / the dancer */
+     /* v36: the watch beat's progress, ticks */
 
 /* vis_farm.c — FARM mode (v22 feed).
  * A daytime farm.
@@ -5158,230 +4522,54 @@ static void vis_render_camp(float env, int beat)
  * index advances. Slots into the A-cycle after the v19 modes.
  * Uses only names already in part_vis.c.
  */
-static float vis_farm_blade;   /* windmill blade angle */
-static int vis_farm_frame;
+   /* windmill blade angle */
 
-/* one sheep: white wool body, dark head, legs */
-static void vis_farm_sheep(int x, int y)
-{
-    vis_disc(x, y, 13, vis_hsv(0, 0, 240));
-    vis_disc(x + 14, y - 4, 6, vis_hsv(0, 0, 40));
-    vis_line(x - 8, y + 10, x - 8, y + 18, vis_hsv(0, 0, 40));
-    vis_line(x + 8, y + 10, x + 8, y + 18, vis_hsv(0, 0, 40));
-}
+/* v33 cast state: the flock's startle clock (BASS), the
+ * windmill's flywheel + creak (LINE), the chickens (PERC) and
+ * the crossing story, the pig (ATMOS), the cow (KICK). The
+ * story chicken's state/x are the unit tests' window in. */
 
-static void vis_render_farm(float env, int beat)
-{
-    float level = vis_level();
-    int i;
-    (void)env;
-    vis_farm_frame++;
-    vis_farm_blade += 0.015f + level * 0.06f;
-    if (beat) vis_farm_blade += 0.30f;
 
-    /* --- sky: blue, sun, drifting clouds --- */
-    frect(0, 0, 640, 250, vis_hsv(205, 150, 232));
-    {
-        int k;
-        int v = 205 + (int)(level * 50.0f);
-        vis_disc(545, 58, 30, vis_hsv(45, 230, v));
-        for (k = 0; k < 8; k++) {
-            float a = vis_farm_frame * 0.002f + (float)k * (float)M_PI / 4.0f;
-            int x0 = 545 + (int)(36.0f * cosf(a)), y0 = 58 + (int)(36.0f * sinf(a));
-            int x1 = 545 + (int)(48.0f * cosf(a)), y1 = 58 + (int)(48.0f * sinf(a));
-            vis_line(x0, y0, x1, y1, vis_hsv(45, 200, v));
-        }
-        for (k = 0; k < 3; k++) {
-            int cx = (120 + (int)(vis_farm_frame * 0.12f) + k * 220) % 720 - 40;
-            int cy = 50 + k * 35;
-            vis_disc(cx, cy, 16, vis_hsv(0, 0, 245));
-            vis_disc(cx + 18, cy + 4, 13, vis_hsv(0, 0, 245));
-            vis_disc(cx - 18, cy + 5, 12, vis_hsv(0, 0, 245));
-        }
-    }
 
-    /* --- fields: patchwork bands, then the dirt road --- */
-    frect(0, 250, 640, 50, vis_hsv(105, 170, 130));
-    frect(0, 300, 640, 50, vis_hsv(95, 180, 105));
-    frect(0, 350, 640, 55, vis_hsv(125, 160, 120));
-    frect(0, 405, 640, 75, vis_hsv(100, 175, 90));
-    {
-        int rx[4] = { 312, 328, 430, 250 };
-        int ry[4] = { 250, 250, 480, 480 };
-        vis_polyfill(rx, ry, 4, vis_hsv(28, 190, 125));
-    }
+enum { FCH_HOME, FCH_CROSS, FCH_DRINK, FCH_RETURN,
+       FCH_STANDOFF, FCH_SCURRY };   /* v35: the Standoff (SCENE STORIES) */
 
-    /* --- barn (right) with white door, and the silo --- */
-    frect(440, 165, 140, 85, vis_hsv(0, 225, 175));
-    {
-        int fx[3] = { 430, 590, 510 };
-        int fy[3] = { 165, 165, 112 };
-        vis_polyfill(fx, fy, 3, vis_hsv(0, 230, 140));
-    }
-    frect(495, 205, 30, 45, vis_hsv(0, 0, 240));
-    vis_line(495, 205, 525, 250, vis_hsv(0, 0, 120));
-    vis_line(525, 205, 495, 250, vis_hsv(0, 0, 120));
-    frect(500, 175, 20, 14, vis_hsv(0, 0, 240));
-    frect(592, 175, 24, 75, vis_hsv(0, 0, 150));
-    vis_disc(604, 175, 12, vis_hsv(0, 0, 170));
 
-    /* --- windmill (left): tower, hub, four blades --- */
-    {
-        int tx[4] = { 92, 128, 120, 100 };
-        int ty[4] = { 250, 250, 140, 140 };
-        int k;
-        vis_polyfill(tx, ty, 4, vis_hsv(30, 120, 120));
-        {
-            int rx[3] = { 96, 124, 110 };
-            int ry[3] = { 140, 140, 122 };
-            vis_polyfill(rx, ry, 3, vis_hsv(0, 200, 160));
-        }
-        frect(104, 220, 12, 30, vis_hsv(30, 120, 80));
-        vis_disc(110, 132, 6, vis_hsv(0, 0, 60));
-        for (k = 0; k < 4; k++) {
-            float a = vis_farm_blade + (float)k * (float)M_PI / 2.0f;
-            int x1 = 110 + (int)(52.0f * cosf(a));
-            int y1 = 132 + (int)(52.0f * sinf(a));
-            /* blade: a line plus a parallel offset line for width */
-            int px = (int)(3.0f * sinf(a)), py = -(int)(3.0f * cosf(a));
-            vis_line(110, 132, x1, y1, vis_hsv(0, 0, 230));
-            vis_line(110 + px, 132 + py, x1 + px, y1 + py, vis_hsv(0, 0, 200));
-        }
-    }
 
-    /* --- fence: rails first, then one post per band. The dirt road
-     * crosses the fence line around x 290..360, so no posts there. --- */
-    vis_line(30, 302, 610, 302, vis_hsv(28, 200, 100));
-    vis_line(30, 316, 610, 316, vis_hsv(28, 200, 100));
-    for (i = 0; i < 24; i++) {
-        int x = 30 + i * 25;
-        int h;
-        if (x > 285 && x < 365) continue;
-        h = 10 + (int)(vis_bar[i] * 26.0f);
-        frect(x, 316 - h, 5, h, vis_hsv(28, 200, 115));
-    }
 
-    /* --- animals: three sheep and a cow --- */
-    vis_farm_sheep(210, 392);
-    vis_farm_sheep(335, 418);
-    vis_farm_sheep(475, 398);
-    frect(130, 420, 40, 18, vis_hsv(0, 0, 30));
-    frect(142, 420, 12, 10, vis_hsv(0, 0, 240));
-    vis_disc(172, 424, 8, vis_hsv(0, 0, 30));
-    vis_line(130, 438, 130, 448, vis_hsv(0, 0, 30));
-    vis_line(166, 438, 166, 448, vis_hsv(0, 0, 30));
+/* v35 (SCENE STORIES — FARM: The Standoff): when the story
+ * chicken meets the cow at the trough with KICK live, they hold
+ * a standoff: the flock watches (heads up), the cow aims her
+ * head, and the music decides — a strong KICK onset and the cow
+ * wins (the chicken scurries back and drinks from the far edge,
+ * head high); two quiet beats and the chicken wins (she drinks
+ * dead centre while the cow turns away). PERC returning
+ * dissolves it — the shipped crossing retakes her. */
 
-    /* --- hay bales --- */
-    vis_disc(575, 425, 16, vis_hsv(45, 210, 185));
-    vis_disc(575, 425, 8, vis_hsv(45, 210, 140));
-    vis_disc(95, 448, 13, vis_hsv(45, 210, 185));
-    vis_disc(95, 448, 6, vis_hsv(45, 210, 140));
-}
 
-/* vis_city.c — CITY mode (v22 feed).
- * A dusk city skyline.
- *
- * Picture: a purple-to-orange dusk sky (12 gradient bands) with a
- * moon, over a row of 24 buildings along a dark street (horizon
- * at y=345). One tall tower with an antenna and a blinking red
- * light rises in the middle. The street is wet: each building
- * throws a reflection streak down the road, and three streetlights
- * glow over pools of light.
- *
- * Music mapping:
- *   BEAT (env/beat) — the lit windows flash (brightness follows
- *     env) and the lit-window pattern steps on every beat.
- *   SPECTRUM (vis_bar[24]) — one building per band (band i ->
- *     building i): building height follows its band.
- *   LEVEL (vis_level) — streetlight glow radius/brightness
- *     and skyline brightness follow the level.
- *
- * Cost: 24 building rects, ~300 small window rects, 24
- * reflection streaks, 3 streetlights — all cheap primitives.
- *
- * Port integration (v22 builder): function signature
- *   static void vis_render_city(float env, int beat)
- * env is the port's beat envelope; beat is 1 on the frame the beat
- * index advances. Slots into the A-cycle after the v19 modes.
- * Uses only names already in part_vis.c.
- */
-static int vis_city_frame;
-static int vis_city_winphase;  /* lit-window pattern, steps on beat */
 
-static void vis_render_city(float env, int beat)
-{
-    float level = vis_level();
-    int i;
-    vis_city_frame++;
-    if (beat) vis_city_winphase++;
+/* v36: THE COMFORTER — the pig's waddle (see the flock block). */
 
-    /* --- dusk sky: purple at the top, through magenta and red to
-     * orange at the horizon --- */
-    {
-        static const int hues[12] = { 275, 290, 305, 320, 335, 350,
-                                      5, 15, 20, 25, 28, 30 };
-        for (i = 0; i < 12; i++)
-            frect(0, i * 25, 640, 25, vis_hsv(hues[i], 215, 55 + i * 5));
-    }
-    vis_disc(105, 62, 20, vis_hsv(50, 25, 235));
-    vis_disc(98, 56, 5, vis_hsv(50, 20, 200));
-    vis_disc(112, 68, 4, vis_hsv(50, 20, 200));
 
-    /* --- buildings: one per band, height follows the band --- */
-    for (i = 0; i < 24; i++) {
-        float band = vis_bar[i];
-        int x = i * 26 + 1;
-        int h = 45 + (int)(band * 185.0f);
-        int top = 345 - h;
-        int ry, c;
-        uint16_t col = vis_hsv(245, 140, 26 + (int)(level * 22.0f));
-        if (i == 12) { h += 65; top = 345 - h; }   /* the tall tower */
-        frect(x, top, 24, h, col);
-        frect(x, top, 24, 3, vis_hsv(245, 140, 60 + (int)(level * 22.0f)));
-        /* lit windows: 2 columns, pattern steps on the beat */
-        for (ry = top + 10; ry < 338; ry += 18) {
-            int lit = ((i * 7 + (ry / 18) * 3 + vis_city_winphase) % 3) != 0;
-            uint16_t wcol;
-            if (!lit) continue;
-            wcol = vis_hsv(45, 220, 140 + (int)(env * 115.0f));
-            for (c = 0; c < 2; c++)
-                frect(x + 5 + c * 10, ry, 5, 7, wcol);
-        }
-        /* tower antenna + blinking red light */
-        if (i == 12) {
-            vis_line(x + 12, top, x + 12, top - 32, C_DIMT);
-            if ((vis_city_frame / 15) % 2 == 0)
-                vis_disc(x + 12, top - 34, 3, vis_hsv(0, 255, 255));
-        }
-    }
 
-    /* --- street: sidewalk, road, wet reflections, dashes --- */
-    frect(0, 345, 640, 135, vis_hsv(250, 45, 26));
-    frect(0, 345, 640, 14, vis_hsv(250, 40, 40));
-    frect(0, 385, 640, 60, vis_hsv(250, 35, 20));
-    for (i = 0; i < 24; i++) {
-        float band = vis_bar[i];
-        int x = i * 26 + 1;
-        int rh = 10 + (int)(band * 24.0f);
-        frect(x + 4, 388, 16, rh, vis_hsv(45, 200, 40 + (int)(band * 50.0f)));
-    }
-    for (i = 0; i < 16; i++)
-        frect(i * 40, 412, 22, 3, vis_hsv(45, 60, 120));
+/* one sheep: white wool body, dark head, legs. v33: the head
+ * has two postures — down grazing (its graze loop's phase) or
+ * up, alert (the flock startle). v36: the legs trot — when the
+ * sheep is actually walking (its wander is carrying it), the
+ * legs scissor with the walk phase; standing sheep keep the
+ * shipped stance. */
+/* v33 test hooks: the camel's crossing and the story chicken. */
 
-    /* --- streetlights: glow follows the level --- */
-    {
-        static const int sx[3] = { 90, 320, 550 };
-        for (i = 0; i < 3; i++) {
-            int x = sx[i];
-            vis_disc(x, 305, 10 + (int)(level * 12.0f),
-                     vis_hsv(45, 200, 35 + (int)(level * 55.0f)));
-            vis_line(x, 345, x, 305, C_DIMT);
-            vis_line(x, 305, x + 14, 305, C_DIMT);
-            vis_disc(x + 16, 307, 4, vis_hsv(45, 220, 255));
-            vis_disc(x + 16, 352, 10, vis_hsv(45, 180, 25 + (int)(level * 35.0f)));
-        }
-    }
-}
+  /* lit-window pattern, steps on beat */
+/* v33 cast state: the antenna's kick flash (KICK), the car
+ * (LINE), the faulty streetlight (ATMOS). */
+
+
+
+
+/* v36: THE WINDOW ARGUMENT (see the window loop). */
+
+
 
 /* vis_ocean.c — OCEAN mode (v22 feed).
  * The open sea.
@@ -5412,176 +4600,20 @@ static void vis_render_city(float env, int beat)
  * index advances. Slots into the A-cycle after the v19 modes.
  * Uses only names already in part_vis.c.
  */
-static int vis_ocean_frame;
+
 /* sine lookup, sin(2*pi*k/256)*1024 — the wave loop reads the
  * table instead of calling sinf 792 times a frame (qemu's
  * softfloat sinf is the expensive part of this mode). Hardcoded
  * integers, so the waves are bit-identical on x86 and aarch64. */
-static const int16_t vis_ocean_sin[256] = {
-        0,    25,    50,    75,   100,   125,   150,   175,
-      200,   224,   249,   273,   297,   321,   345,   369,
-      392,   415,   438,   460,   483,   505,   526,   548,
-      569,   590,   610,   630,   650,   669,   688,   706,
-      724,   742,   759,   775,   792,   807,   822,   837,
-      851,   865,   878,   891,   903,   915,   926,   936,
-      946,   955,   964,   972,   980,   987,   993,   999,
-     1004,  1009,  1013,  1016,  1019,  1021,  1023,  1024,
-     1024,  1024,  1023,  1021,  1019,  1016,  1013,  1009,
-     1004,   999,   993,   987,   980,   972,   964,   955,
-      946,   936,   926,   915,   903,   891,   878,   865,
-      851,   837,   822,   807,   792,   775,   759,   742,
-      724,   706,   688,   669,   650,   630,   610,   590,
-      569,   548,   526,   505,   483,   460,   438,   415,
-      392,   369,   345,   321,   297,   273,   249,   224,
-      200,   175,   150,   125,   100,    75,    50,    25,
-        0,   -25,   -50,   -75,  -100,  -125,  -150,  -175,
-     -200,  -224,  -249,  -273,  -297,  -321,  -345,  -369,
-     -392,  -415,  -438,  -460,  -483,  -505,  -526,  -548,
-     -569,  -590,  -610,  -630,  -650,  -669,  -688,  -706,
-     -724,  -742,  -759,  -775,  -792,  -807,  -822,  -837,
-     -851,  -865,  -878,  -891,  -903,  -915,  -926,  -936,
-     -946,  -955,  -964,  -972,  -980,  -987,  -993,  -999,
-    -1004, -1009, -1013, -1016, -1019, -1021, -1023, -1024,
-    -1024, -1024, -1023, -1021, -1019, -1016, -1013, -1009,
-    -1004,  -999,  -993,  -987,  -980,  -972,  -964,  -955,
-     -946,  -936,  -926,  -915,  -903,  -891,  -878,  -865,
-     -851,  -837,  -822,  -807,  -792,  -775,  -759,  -742,
-     -724,  -706,  -688,  -669,  -650,  -630,  -610,  -590,
-     -569,  -548,  -526,  -505,  -483,  -460,  -438,  -415,
-     -392,  -369,  -345,  -321,  -297,  -273,  -249,  -224,
-     -200,  -175,  -150,  -125,  -100,   -75,   -50,   -25,
-};
 
-static void vis_render_ocean(float env, int beat)
-{
-    float level = vis_level();
-    int i;
-    (void)beat;
-    vis_ocean_frame++;
 
-    /* --- sky: blue, sun, drifting clouds --- */
-    frect(0, 0, 640, 150, vis_hsv(200, 150, 235));
-    {
-        int k;
-        int v = 200 + (int)(level * 55.0f);
-        vis_disc(95, 55, 26, vis_hsv(45, 220, v));
-        for (k = 0; k < 8; k++) {
-            float a = vis_ocean_frame * 0.002f + (float)k * (float)M_PI / 4.0f;
-            int x0 = 95 + (int)(32.0f * cosf(a)), y0 = 55 + (int)(32.0f * sinf(a));
-            int x1 = 95 + (int)(43.0f * cosf(a)), y1 = 55 + (int)(43.0f * sinf(a));
-            vis_line(x0, y0, x1, y1, vis_hsv(45, 200, v));
-        }
-        for (k = 0; k < 3; k++) {
-            int cx = (300 + (int)(vis_ocean_frame * 0.1f) + k * 230) % 720 - 40;
-            int cy = 40 + k * 32;
-            vis_disc(cx, cy, 15, vis_hsv(0, 0, 245));
-            vis_disc(cx + 17, cy + 4, 12, vis_hsv(0, 0, 245));
-            vis_disc(cx - 17, cy + 5, 11, vis_hsv(0, 0, 245));
-        }
-    }
+/* v33 cast state: the whale's dive cycle (BASS), the boat's
+ * drift (LINE), the gulls' scatter and dive (PERC). */
+enum { WH_SURFACE, WH_DIVE, WH_UNDER, WH_RISE };
 
-    /* --- water: deepening blue bands --- */
-    for (i = 0; i < 8; i++)
-        frect(0, 150 + i * 42, 640, 42, vis_hsv(208, 220, 100 - i * 6));
 
-    /* --- sun glitter on the water: brightness follows level --- */
-    for (i = 0; i < 12; i++) {
-        int gx = 70 + (i * 7) % 60;
-        int gy = 165 + i * 27;
-        float tw = 0.5f + 0.5f * sinf(vis_ocean_frame * 0.07f + (float)i * 1.9f);
-        int v = (int)(level * 255.0f * tw);
-        if (v > 30) vis_disc(gx, gy, 2 + (i % 2), vis_hsv(45, 150, 90 + v));
-    }
+   /* v36: THE ESCORT (see the gull block) */
 
-    /* --- waves: one per band, height and brightness follow it.
-     * Phase in table units (256 steps = 2*pi); x steps 20 px, so
-     * the table index steps by 20*0.07*256/(2*pi) = 57. --- */
-    for (i = 0; i < 24; i++) {
-        float band = vis_bar[i];
-        int y0 = 165 + i * 13;
-        float a = 2.0f + band * 9.0f;
-        float ph = vis_ocean_frame * 0.03f + (float)i * 0.9f;
-        uint16_t col = vis_hsv(195, 150, 130 + (int)(band * 80.0f));
-        int idx = (int)(ph * 40.743f) & 255;
-        int px = 0, py = y0 + (int)(a * vis_ocean_sin[idx]) / 1024;
-        int x;
-        for (x = 20; x <= 640; x += 20) {
-            int y;
-            idx = (idx + 57) & 255;
-            y = y0 + (int)(a * vis_ocean_sin[idx]) / 1024;
-            vis_line(px, py, x, y, col);
-            px = x; py = y;
-        }
-    }
-
-    /* --- whale tail: rises and falls, spouts on the beat --- */
-    {
-        int ty = 215 + (int)(sinf(vis_ocean_frame * 0.02f) * 5.0f);
-        uint16_t whale = vis_hsv(220, 120, 70);
-        int lx[3] = { 190, 148, 186 };
-        int ly[3] = { ty, ty - 28, ty - 12 };
-        int rx[3] = { 190, 232, 194 };
-        int ry[3] = { ty, ty - 28, ty - 12 };
-        vis_line(190, ty + 30, 190, ty, whale);
-        vis_polyfill(lx, ly, 3, whale);
-        vis_polyfill(rx, ry, 3, whale);
-        if (env > 0.35f) {
-            int k;
-            for (k = 0; k < 3; k++) {
-                int sx = 190 + (k - 1) * 10;
-                int sy = ty - 30 - (int)(env * 30.0f) - k * 6;
-                vis_disc(sx, sy, 3 + (int)(env * 3.0f), vis_hsv(0, 0, 240));
-            }
-            vis_line(190, ty - 28, 190, ty - 28 - (int)(env * 34.0f), vis_hsv(0, 0, 220));
-        }
-    }
-
-    /* --- sailboat: bobbing follows the level --- */
-    {
-        int bob = (int)(sinf(vis_ocean_frame * 0.045f) * 3.0f
-                        + level * 6.0f * sinf(vis_ocean_frame * 0.09f));
-        int hx[4] = { 360, 420, 406, 374 };
-        int hy[4] = { 215 + bob, 215 + bob, 232 + bob, 232 + bob };
-        int mx[3] = { 393, 393, 430 };
-        int my[3] = { 152 + bob, 212 + bob, 212 + bob };
-        int jx[3] = { 387, 387, 356 };
-        int jy[3] = { 156 + bob, 212 + bob, 212 + bob };
-        int fx[3] = { 390, 404, 390 };
-        int fy[3] = { 148 + bob, 152 + bob, 156 + bob };
-        vis_polyfill(hx, hy, 4, vis_hsv(0, 200, 200));
-        vis_line(390, 215 + bob, 390, 148 + bob, vis_hsv(25, 200, 80));
-        vis_polyfill(mx, my, 3, vis_hsv(0, 0, 245));
-        vis_polyfill(jx, jy, 3, vis_hsv(200, 40, 240));
-        vis_polyfill(fx, fy, 3, vis_hsv(0, 230, 210));
-    }
-
-    /* --- seagulls: drifting Vs, wings flapping --- */
-    for (i = 0; i < 3; i++) {
-        int gx = (120 + i * 180 + (int)(vis_ocean_frame * 0.25f)) % 640;
-        int gy = 70 + i * 22 + (int)(sinf(vis_ocean_frame * 0.03f + (float)i) * 6.0f);
-        int flap = (int)(sinf(vis_ocean_frame * 0.3f + (float)i * 2.0f) * 4.0f);
-        vis_line(gx - 10, gy, gx, gy - 4 - flap, vis_hsv(0, 0, 240));
-        vis_line(gx, gy - 4 - flap, gx + 10, gy, vis_hsv(0, 0, 240));
-    }
-
-    /* --- lighthouse on a rock, beam sweeping --- */
-    {
-        float th = vis_ocean_frame * 0.02f;
-        int ex = 576 + (int)(cosf(th) * 190.0f);
-        int ey = 72 + (int)(sinf(th) * 60.0f);
-        uint16_t beam = vis_hsv(45, 170, 80 + (int)(level * 110.0f));
-        int kx[4] = { 548, 604, 592, 562 };
-        int ky[4] = { 150, 150, 118, 124 };
-        vis_polyfill(kx, ky, 4, vis_hsv(0, 0, 60));
-        frect(568, 78, 16, 44, vis_hsv(0, 0, 245));
-        frect(568, 92, 16, 10, vis_hsv(0, 230, 200));
-        frect(566, 66, 20, 12, vis_hsv(0, 0, 40));
-        vis_disc(576, 72, 4, vis_hsv(45, 255, 255));
-        vis_line(576, 70, ex, ey - 2, beam);
-        vis_line(576, 72, ex, ey, beam);
-        vis_line(576, 74, ex, ey + 2, beam);
-    }
-}
 
 /* vis_mountains.c — MOUNTAINS mode (v22 feed).
  * A mountain valley at midday.
@@ -5626,173 +4658,29 @@ static uint32_t vis_mountains_rand(void)
     return vis_mountains_seed >> 8;
 }
 
-static int vis_mountains_frame;
-static int vis_mountains_init;
-static float vis_mountains_cloud_x[4];
-static const int vis_mountains_cloud_y[4] = { 52, 96, 68, 128 };
-static const int vis_mountains_cloud_r[4] = { 20, 15, 24, 13 };
-static float vis_mountains_eagle_x = -40.0f;
-/* peak tables, recomputed each frame from the spectrum bands */
-static int vis_mountains_px[3][8];
-static int vis_mountains_py[3][8];
-static const int vis_mountains_base_y[3] = { 300, 345, 395 };
-static const int vis_mountains_base_h[3] = { 75, 95, 115 };
-static const int vis_mountains_off[3] = { 0, 27, 53 };
-/* pine positions along the near ridge (x only; y from the ridge) */
-static const int vis_mountains_pines[10] =
-    { 30, 95, 160, 230, 300, 370, 440, 500, 560, 615 };
 
-static void vis_mountains_init_once(void)
-{
-    if (vis_mountains_init) return;
-    vis_mountains_init = 1;
-    for (int i = 0; i < 4; i++)
-        vis_mountains_cloud_x[i] = (float)(vis_mountains_rand() % 640);
-}
+
+
+
+
+/* peak tables, recomputed each frame from the spectrum bands */
+
+
+
+
+
+/* pine positions along the near ridge (x only; y from the ridge) */
+
 
 /* near-ridge surface height at x (linear interp between peaks) */
-static int vis_mountains_ridge_y(int x)
-{
-    int r = 2;
-    if (x <= vis_mountains_px[r][0]) return vis_mountains_py[r][0];
-    for (int i = 0; i < 7; i++) {
-        int x0 = vis_mountains_px[r][i], x1 = vis_mountains_px[r][i + 1];
-        if (x >= x0 && x <= x1) {
-            int y0 = vis_mountains_py[r][i], y1 = vis_mountains_py[r][i + 1];
-            return y0 + (x - x0) * (y1 - y0) / (x1 - x0);
-        }
-    }
-    return vis_mountains_py[r][7];
-}
+/* v33 cast state: the eagle's climb (LINE), the falling cone
+ * (BASS), the avalanche (EVENTS), the lake fish (KICK). */
 
-static void vis_render_mountains(float env, int beat)
-{
-    (void)beat;
-    float level = vis_level();
-    vis_mountains_init_once();
-    vis_mountains_frame++;
 
-    /* --- peak heights: one peak per band (24 peaks, 8 per ridge) --- */
-    for (int r = 0; r < 3; r++) {
-        for (int i = 0; i < 8; i++) {
-            float band = vis_bar[(r * 8 + i) % 24];
-            int h = (int)(vis_mountains_base_h[r] * (0.5f + 0.9f * band));
-            vis_mountains_px[r][i] = i * 80 + 40 + vis_mountains_off[r];
-            if (vis_mountains_px[r][i] > 640) vis_mountains_px[r][i] = 640;
-            vis_mountains_py[r][i] = vis_mountains_base_y[r] - h;
-        }
-    }
 
-    /* --- sky: blue at the top, pale lavender at the horizon --- */
-    for (int y0 = 0; y0 < 300; y0 += 8) {
-        float t = (float)y0 / 300.0f;
-        int h = (int)(215.0f + 55.0f * t);       /* 215 -> 270 */
-        int s = (int)(190.0f - 130.0f * t);      /* 190 -> 60 */
-        int v = (int)(170.0f + 60.0f * t);       /* 170 -> 230 */
-        frect(0, y0, 640, 8, vis_hsv(h, s, v));
-    }
-    /* --- sun: warm disc + pale glow, top right --- */
-    vis_disc(520, 72, 42, vis_hsv(45, 110, 150));
-    vis_disc(520, 72, 26, vis_hsv(45, 120, 255));
 
-    /* --- clouds: drift speed follows the level --- */
-    for (int i = 0; i < 4; i++) {
-        vis_mountains_cloud_x[i] += 0.15f + level * 0.9f;
-        if (vis_mountains_cloud_x[i] > 700.0f) vis_mountains_cloud_x[i] = -70.0f;
-        int cx = (int)vis_mountains_cloud_x[i], cy = vis_mountains_cloud_y[i];
-        int r = vis_mountains_cloud_r[i];
-        uint16_t cc = vis_hsv(220, 30, 205);
-        vis_disc(cx - r, cy + 4, r * 3 / 4, cc);
-        vis_disc(cx, cy, r, cc);
-        vis_disc(cx + r, cy + 5, r * 2 / 3, cc);
-    }
+/* v36 (SCENE STORIES): THE HELD BREATH's clock + arm phrase. */
 
-    /* --- ridges: far pale, mid violet, near dark --- */
-    {
-        static const int hue[3] = { 265, 250, 245 };
-        static const int sat[3] = { 90, 140, 160 };
-        static const int val[3] = { 120, 80, 48 };
-        for (int r = 0; r < 3; r++) {
-            uint16_t c = vis_hsv(hue[r], sat[r], val[r]);
-            int base_y = vis_mountains_base_y[r];
-            int prev_x = 0, prev_y = base_y;
-            for (int i = 0; i < 8; i++) {
-                int x = vis_mountains_px[r][i], y = vis_mountains_py[r][i];
-                int xs[4] = { prev_x, x, x, prev_x };
-                int ys[4] = { prev_y, y, base_y, base_y };
-                vis_polyfill(xs, ys, 4, c);
-                prev_x = x; prev_y = y;
-            }
-            /* last span out to the right edge */
-            {
-                int xs[4] = { prev_x, 640, 640, prev_x };
-                int ys[4] = { prev_y, base_y, base_y, base_y };
-                vis_polyfill(xs, ys, 4, c);
-            }
-        }
-    }
-
-    /* --- snowcaps: white caps on the tallest far/mid peaks,
-     * glinting on the beat --- */
-    {
-        int cap_v = 190 + (int)(env * 65.0f);
-        uint16_t cap = vis_hsv(0, 0, cap_v);
-        int tallest_y = 480, tallest_x = 320;
-        for (int r = 0; r < 2; r++) {
-            for (int i = 0; i < 8; i++) {
-                int px = vis_mountains_px[r][i], py = vis_mountains_py[r][i];
-                int h = vis_mountains_base_y[r] - py;
-                if (py < tallest_y) { tallest_y = py; tallest_x = px; }
-                if (h < (int)(vis_mountains_base_h[r] * 0.95f)) continue;
-                int xs[3] = { px - 11, px + 11, px };
-                int ys[3] = { py + 13, py + 13, py - 2 };
-                vis_polyfill(xs, ys, 3, cap);
-            }
-        }
-        /* glint sparkle on the tallest peak while env is high */
-        if (env > 0.6f)
-            vis_disc(tallest_x, tallest_y, 3, vis_hsv(0, 0, 255));
-    }
-
-    /* --- meadow strip, then the valley lake --- */
-    frect(0, 395, 640, 30, vis_hsv(130, 150, 38));
-    frect(0, 425, 640, 55, vis_hsv(215, 170, 45));
-    /* lake shimmer: drifting bright streaks, brighter when loud */
-    {
-        static const int shim_y[3] = { 435, 450, 465 };
-        uint16_t sh = vis_hsv(210, 60, 70 + (int)(level * 130.0f));
-        for (int s = 0; s < 6; s++) {
-            int x = (s * 113 + (int)(vis_mountains_frame * (1.0f + level * 2.0f))) % 640;
-            frect(x, shim_y[s % 3], 40, 2, sh);
-        }
-    }
-
-    /* --- pines on the lower slopes of the near ridge --- */
-    for (int i = 0; i < 10; i++) {
-        int x = vis_mountains_pines[i];
-        int y = vis_mountains_ridge_y(x) + 6;
-        uint16_t tr = vis_hsv(140, 200, 55);
-        vis_line(x, y, x, y - 8, vis_hsv(140, 200, 30));
-        int xs[3] = { x - 7, x + 7, x };
-        int ys[3] = { y - 4, y - 4, y - 24 };
-        vis_polyfill(xs, ys, 3, tr);
-    }
-
-    /* --- eagle: soar height follows the level --- */
-    {
-        vis_mountains_eagle_x += 0.5f + level * 0.8f;
-        if (vis_mountains_eagle_x > 680.0f) vis_mountains_eagle_x = -40.0f;
-        int ex = (int)vis_mountains_eagle_x;
-        int ey = 100 + (int)(sinf(vis_mountains_frame * 0.05f) * 18.0f)
-                     - (int)(level * 45.0f);
-        uint16_t ek = vis_hsv(0, 0, 20);
-        vis_line(ex - 14, ey - 6, ex - 7, ey - 2, ek);
-        vis_line(ex - 7, ey - 2, ex, ey, ek);
-        vis_line(ex, ey, ex + 7, ey - 2, ek);
-        vis_line(ex + 7, ey - 2, ex + 14, ey - 6, ek);
-        vis_disc(ex, ey, 2, ek);
-    }
-}
 
 /* vis_space.c — SPACE mode (v22 feed).
  * Deep space.
@@ -5835,189 +4723,31 @@ static uint32_t vis_space_rand(void)
     return vis_space_seed >> 8;
 }
 
-static int vis_space_frame;
-static int vis_space_init;
-/* 24 star clusters, one per spectrum band */
-static int vis_space_cl_cx[24], vis_space_cl_cy[24];
-static int vis_space_star_dx[24][5], vis_space_star_dy[24][5];
-static int vis_space_star_ph[24][5];
-/* faint background stars */
-static int vis_space_bg_x[40], vis_space_bg_y[40], vis_space_bg_ph[40];
-/* rocket flight */
-static float vis_space_rocket_t;
-/* shooting star state */
-static int vis_space_shoot_active;
-static float vis_space_shoot_x, vis_space_shoot_y;
-static float vis_space_shoot_vx, vis_space_shoot_vy;
-static int vis_space_shoot_life;
 
-static void vis_space_init_once(void)
-{
-    if (vis_space_init) return;
-    vis_space_init = 1;
-    for (int c = 0; c < 24; c++) {
-        vis_space_cl_cx[c] = 20 + (int)(vis_space_rand() % 600);
-        vis_space_cl_cy[c] = 20 + (int)(vis_space_rand() % 440);
-        for (int s = 0; s < 5; s++) {
-            vis_space_star_dx[c][s] = (int)(vis_space_rand() % 25) - 12;
-            vis_space_star_dy[c][s] = (int)(vis_space_rand() % 25) - 12;
-            vis_space_star_ph[c][s] = (int)(vis_space_rand() % 628);
-        }
-    }
-    for (int i = 0; i < 40; i++) {
-        vis_space_bg_x[i] = (int)(vis_space_rand() % 640);
-        vis_space_bg_y[i] = (int)(vis_space_rand() % 480);
-        vis_space_bg_ph[i] = (int)(vis_space_rand() % 628);
-    }
-}
+/* 24 star clusters, one per spectrum band */
+
+
+
+/* faint background stars */
+
+/* rocket flight */
+
+/* v36 (SCENE STORIES): the rendezvous / orbit shared state —
+ * her centroid (published by her block each frame, read by the
+ * rocket's the next), and the two beats' flags. */
+
+
+/* shooting star state */
+
+
+
+
 
 /* one half of the tilted ring ellipse (a0..a1 radians); the back
  * half (sin < 0, above the planet centre) is drawn before the
  * planet, the front half after it. */
-static void vis_space_ring_half(int cx, int cy, int rx, int ry,
-                                float a0, float a1, uint16_t c)
-{
-    int prev_x = cx + (int)(rx * cosf(a0));
-    int prev_y = cy + (int)(ry * sinf(a0));
-    for (int k = 1; k <= 32; k++) {
-        float a = a0 + (a1 - a0) * (float)k / 32.0f;
-        int x = cx + (int)(rx * cosf(a));
-        int y = cy + (int)(ry * sinf(a));
-        vis_line(prev_x, prev_y, x, y, c);
-        prev_x = x; prev_y = y;
-    }
-}
-
-static void vis_render_space(float env, int beat)
-{
-    float level = vis_level();
-    vis_space_init_once();
-    vis_space_frame++;
-
-    /* --- near-black field --- */
-    frect(0, 0, 640, 480, vis_hsv(250, 200, 8));
-
-    /* --- faint background stars, gently twinkling --- */
-    for (int i = 0; i < 40; i++) {
-        float tw = 0.7f + 0.3f * sinf(vis_space_frame * 0.07f
-                                      + vis_space_bg_ph[i] * 0.01f);
-        vis_disc(vis_space_bg_x[i], vis_space_bg_y[i], 1,
-                 vis_hsv(0, 0, (int)(42.0f * tw)));
-    }
-
-    /* --- star clusters: one per band, brightness follows its band --- */
-    for (int c = 0; c < 24; c++) {
-        float band = vis_bar[c];
-        int v = 70 + (int)(band * 185.0f);
-        for (int s = 0; s < 5; s++) {
-            float tw = 0.75f + 0.25f * sinf(vis_space_frame * 0.11f
-                                           + vis_space_star_ph[c][s] * 0.01f);
-            int vv = (int)(v * tw);
-            if (vv > 255) vv = 255;
-            vis_disc(vis_space_cl_cx[c] + vis_space_star_dx[c][s],
-                     vis_space_cl_cy[c] + vis_space_star_dy[c][s],
-                     s == 0 ? 2 : 1, vis_hsv(0, 0, vv));
-        }
-    }
-
-    /* --- nebula: overlapping coloured discs, brightness follows
-     * the level --- */
-    {
-        static const int neb_x[6] = { 470, 520, 430, 500, 560, 450 };
-        static const int neb_y[6] = { 330, 350, 360, 300, 330, 310 };
-        static const int neb_r[6] = { 55, 45, 40, 35, 30, 28 };
-        static const int neb_h[6] = { 300, 270, 180, 300, 270, 200 };
-        int nv = 30 + (int)(level * 90.0f);
-        for (int i = 0; i < 6; i++)
-            vis_disc(neb_x[i], neb_y[i], neb_r[i],
-                     vis_hsv(neb_h[i], 200, nv));
-    }
-
-    /* --- ringed planet, lower left: centre (210,230), R 64 --- */
-    {
-        const int pcx = 210, pcy = 230, R = 64;
-        int ring_v = 90 + (int)(level * 120.0f);
-        uint16_t ring = vis_hsv(35, 160, ring_v);
-        /* back half of the ring (behind the planet) */
-        vis_space_ring_half(pcx, pcy, 112, 26, (float)M_PI, 2.0f * (float)M_PI, ring);
-        /* planet disc: horizontal bands, hue by row */
-        static const int band_h[3] = { 25, 280, 200 };
-        static const int band_v[3] = { 200, 170, 190 };
-        for (int y = pcy - R; y <= pcy + R; y++) {
-            int dy = y - pcy;
-            int hw = (int)sqrtf((float)(R * R - dy * dy));
-            if (hw <= 0) continue;
-            int bi = ((y / 9) % 3 + 3) % 3;
-            frect(pcx - hw, y, 2 * hw + 1, 1,
-                  vis_hsv(band_h[bi], 160, band_v[bi]));
-        }
-        /* front half of the ring, three passes for thickness;
-         * glow follows the level */
-        int front_v = 110 + (int)(level * 145.0f);
-        uint16_t fring = vis_hsv(35, 140, front_v);
-        vis_space_ring_half(pcx, pcy, 112, 24, 0.0f, (float)M_PI, fring);
-        vis_space_ring_half(pcx, pcy, 112, 26, 0.0f, (float)M_PI, fring);
-        vis_space_ring_half(pcx, pcy, 112, 28, 0.0f, (float)M_PI, fring);
-    }
-
-    /* --- moon, top right, with craters --- */
-    vis_disc(505, 105, 22, vis_hsv(0, 10, 210));
-    vis_disc(498, 98, 4, vis_hsv(0, 10, 120));
-    vis_disc(512, 112, 5, vis_hsv(0, 10, 120));
-    vis_disc(505, 116, 3, vis_hsv(0, 10, 120));
-
-    /* --- rocket: flies diagonally up to the right, flame
-     * flickers with the beat --- */
-    {
-        vis_space_rocket_t += 1.0f;
-        int rx = (int)(vis_space_rocket_t * 1.4f) % 760 - 60;
-        int ry = 430 - (int)((float)(rx + 60) * 0.55f);
-        if (rx > -20 && rx < 660) {
-            /* body: three parallel lines nose-ward (up-right) */
-            uint16_t body = vis_hsv(0, 0, 230);
-            vis_line(rx, ry, rx + 12, ry - 12, body);
-            vis_line(rx - 2, ry + 2, rx + 10, ry - 10, body);
-            vis_line(rx + 2, ry - 2, rx + 14, ry - 14, body);
-            /* window */
-            vis_disc(rx + 7, ry - 7, 2, vis_hsv(180, 200, 255));
-            /* flame: flickers with env, trailing down-left */
-            int fl = 4 + (int)(env * 7.0f);
-            int fx[3] = { rx - 1, rx + 3, rx - fl };
-            int fy[3] = { ry + 1, ry - 3, ry + fl };
-            vis_polyfill(fx, fy, 3, vis_hsv(40, 230, 255));
-        }
-    }
-
-    /* --- shooting star: spawns on the beat, streaks ~12 frames --- */
-    if (beat && !vis_space_shoot_active) {
-        vis_space_shoot_x = 80.0f + (float)(vis_space_rand() % 480);
-        vis_space_shoot_y = 20.0f + (float)(vis_space_rand() % 120);
-        vis_space_shoot_vx = (vis_space_rand() % 2) ? 13.0f : -13.0f;
-        vis_space_shoot_vy = 6.0f + (float)(vis_space_rand() % 4);
-        vis_space_shoot_life = 12;
-        vis_space_shoot_active = 1;
-    }
-    if (vis_space_shoot_active) {
-        float hx = vis_space_shoot_x, hy = vis_space_shoot_y;
-        /* head + two fading trail segments */
-        vis_line((int)hx, (int)hy, (int)(hx - vis_space_shoot_vx * 0.5f),
-                 (int)(hy - vis_space_shoot_vy * 0.5f), vis_hsv(0, 0, 255));
-        vis_line((int)(hx - vis_space_shoot_vx * 0.5f),
-                 (int)(hy - vis_space_shoot_vy * 0.5f),
-                 (int)(hx - vis_space_shoot_vx * 1.4f),
-                 (int)(hy - vis_space_shoot_vy * 1.4f), vis_hsv(0, 0, 160));
-        vis_line((int)(hx - vis_space_shoot_vx * 1.4f),
-                 (int)(hy - vis_space_shoot_vy * 1.4f),
-                 (int)(hx - vis_space_shoot_vx * 2.6f),
-                 (int)(hy - vis_space_shoot_vy * 2.6f), vis_hsv(0, 0, 80));
-        vis_space_shoot_x += vis_space_shoot_vx;
-        vis_space_shoot_y += vis_space_shoot_vy;
-        if (--vis_space_shoot_life <= 0
-            || vis_space_shoot_x < -60.0f || vis_space_shoot_x > 700.0f
-            || vis_space_shoot_y > 500.0f)
-            vis_space_shoot_active = 0;
-    }
-}
+/* v33 cast state: the planet's band drift (BASS) and storm
+ * spot (EVENTS), the satellite's pass (PERC). */
 
 /* vis_rain.c — RAIN mode (v22 feed).
  * A rainy street at night.
@@ -6059,220 +4789,41 @@ static void vis_render_space(float env, int beat)
  * Uses only names already in part_vis.c.
  */
 static uint32_t vis_rain_seed = 31337u;
-static uint32_t vis_rain_rand(void)
-{
-    vis_rain_seed = vis_rain_seed * 1664525u + 1013904223u;
-    return vis_rain_seed >> 8;
-}
-
 static int vis_rain_frame;
-static int vis_rain_init;
+
 /* drifting storm clouds */
-static float vis_rain_cloud_x[5];
-static const int vis_rain_cloud_y[5] = { 60, 110, 45, 140, 85 };
-static const int vis_rain_cloud_r[5] = { 70, 55, 85, 48, 62 };
+
+
+
 /* skyline buildings: x, width, height above the horizon */
-static const int vis_rain_bldg[8][3] = {
-    { 0, 70, 60 }, { 80, 55, 90 }, { 145, 80, 45 }, { 235, 60, 110 },
-    { 305, 90, 70 }, { 405, 65, 95 }, { 480, 75, 55 }, { 565, 75, 85 }
-};
+
 /* lit windows: building index, offset x, offset y (from horizon) */
-static int vis_rain_win_b[24], vis_rain_win_x[24], vis_rain_win_y[24];
+
 /* puddles: centre x, centre y, radius x, radius y */
-static const int vis_rain_puddle[3][4] = {
-    { 150, 380, 110, 14 }, { 420, 430, 140, 16 }, { 560, 365, 80, 11 }
-};
+
 /* splashes: expanding rings in the puddles */
-#define VIS_RAIN_MAXSPLASH 16
-static int vis_rain_splash_x[VIS_RAIN_MAXSPLASH];
-static int vis_rain_splash_y[VIS_RAIN_MAXSPLASH];
-static int vis_rain_splash_r[VIS_RAIN_MAXSPLASH];
-static int vis_rain_splash_life[VIS_RAIN_MAXSPLASH];
+
+
+
+
 /* lightning */
-static int vis_rain_flash;      /* frames left of the sky brightening */
-static int vis_rain_bolt_n;     /* beats since start (bolt every 3rd) */
-static int vis_rain_bolt_x;
-static int vis_rain_bolt_px[7], vis_rain_bolt_py[7];
+      /* frames left of the sky brightening */
+     /* beats since start (bolt every 3rd) */
+
+
 
 /* flat ellipse (a puddle, a cloud) via per-row spans */
-static void vis_rain_ellipse(int cx, int cy, int rx, int ry, uint16_t c)
-{
-    if (rx < 1) rx = 1;
-    if (ry < 1) ry = 1;
-    for (int dy = -ry; dy <= ry; dy++) {
-        float f = 1.0f - (float)(dy * dy) / (float)(ry * ry);
-        if (f < 0.0f) continue;
-        int hw = (int)(rx * sqrtf(f));
-        frect(cx - hw, cy + dy, 2 * hw + 1, 1, c);
-    }
-}
+/* v36: a splash at a chosen spot (the flooded stretch's rings,
+ * the rain dancer's answering rings). */
+/* v36 (SCENE STORIES): the blackout's clock + the flooded
+ * stretch's flag (see vis_render_rain). */
 
-static void vis_rain_init_once(void)
-{
-    if (vis_rain_init) return;
-    vis_rain_init = 1;
-    for (int i = 0; i < 5; i++)
-        vis_rain_cloud_x[i] = (float)(vis_rain_rand() % 640);
-    for (int i = 0; i < 24; i++) {
-        int b = (int)(vis_rain_rand() % 8);
-        vis_rain_win_b[i] = b;
-        vis_rain_win_x[i] = 6 + (int)(vis_rain_rand() % (vis_rain_bldg[b][1] - 12));
-        vis_rain_win_y[i] = 10 + (int)(vis_rain_rand() % (vis_rain_bldg[b][2] - 16));
-    }
-    for (int i = 0; i < VIS_RAIN_MAXSPLASH; i++)
-        vis_rain_splash_life[i] = 0;
-}
 
-static void vis_rain_spawn_splash(void)
-{
-    for (int i = 0; i < VIS_RAIN_MAXSPLASH; i++) {
-        if (vis_rain_splash_life[i] > 0) continue;
-        int p = (int)(vis_rain_rand() % 3);
-        int cx = vis_rain_puddle[p][0], cy = vis_rain_puddle[p][1];
-        int rx = vis_rain_puddle[p][2], ry = vis_rain_puddle[p][3];
-        vis_rain_splash_x[i] = cx - rx + (int)(vis_rain_rand() % (2 * rx));
-        vis_rain_splash_y[i] = cy - ry / 2 + (int)(vis_rain_rand() % ry);
-        vis_rain_splash_r[i] = 1;
-        vis_rain_splash_life[i] = 14;
-        return;
-    }
-}
+/* v33 cast state: the lamp drip (KICK) and the distant car
+ * (LINE). */
 
-static void vis_render_rain(float env, int beat)
-{
-    (void)env;
-    float level = vis_level();
-    vis_rain_init_once();
-    vis_rain_frame++;
 
-    /* --- lightning: on the beat the sky brightens for ~4 frames;
-     * every third beat throws a bolt --- */
-    if (beat) {
-        vis_rain_flash = 4;
-        vis_rain_bolt_n++;
-        if (vis_rain_bolt_n % 3 == 0) {
-            vis_rain_bolt_x = 60 + (int)(vis_rain_rand() % 520);
-            vis_rain_bolt_px[0] = vis_rain_bolt_x;
-            vis_rain_bolt_py[0] = 40;
-            int bx = vis_rain_bolt_x;
-            for (int k = 1; k < 7; k++) {
-                bx += (int)(vis_rain_rand() % 41) - 20;
-                vis_rain_bolt_px[k] = bx;
-                vis_rain_bolt_py[k] = 40 + k * 43;
-            }
-        }
-    }
-    int flash_v = vis_rain_flash > 0 ? vis_rain_flash * 28 : 0;
-    if (vis_rain_flash > 0) vis_rain_flash--;
 
-    /* --- sky: dark grey storm gradient, brighter while flashing --- */
-    for (int y0 = 0; y0 < 300; y0 += 6) {
-        float t = (float)y0 / 300.0f;
-        int v = (int)(28.0f + 34.0f * t) + flash_v;
-        if (v > 255) v = 255;
-        frect(0, y0, 640, 6, vis_hsv(220, 25, v));
-    }
-    /* --- storm clouds: slow dark blobs --- */
-    for (int i = 0; i < 5; i++) {
-        vis_rain_cloud_x[i] += 0.12f + level * 0.25f;
-        if (vis_rain_cloud_x[i] > 720.0f) vis_rain_cloud_x[i] = -80.0f;
-        int v = 16 + flash_v / 2;
-        if (v > 255) v = 255;
-        vis_rain_ellipse((int)vis_rain_cloud_x[i], vis_rain_cloud_y[i],
-                         vis_rain_cloud_r[i], vis_rain_cloud_r[i] / 3,
-                         vis_hsv(220, 20, v));
-    }
-    /* --- skyline silhouette + lit windows --- */
-    for (int b = 0; b < 8; b++) {
-        int x = vis_rain_bldg[b][0], w = vis_rain_bldg[b][1];
-        int h = vis_rain_bldg[b][2];
-        frect(x, 300 - h, w, h, vis_hsv(230, 60, 22 + flash_v / 3));
-    }
-    for (int i = 0; i < 24; i++) {
-        int b = vis_rain_win_b[i];
-        int x = vis_rain_bldg[b][0] + vis_rain_win_x[i];
-        int y = 300 - vis_rain_win_y[i];
-        frect(x, y, 3, 4, vis_hsv(45, 200, 190));
-    }
-
-    /* --- wet pavement: darker toward the viewer --- */
-    for (int y0 = 300; y0 < 480; y0 += 6) {
-        float t = (float)(y0 - 300) / 180.0f;
-        int v = (int)(48.0f - 20.0f * t) + flash_v / 4;
-        if (v > 255) v = 255;
-        frect(0, y0, 640, 6, vis_hsv(220, 40, v));
-    }
-    /* --- puddles + faint reflection streaks --- */
-    for (int p = 0; p < 3; p++) {
-        int cx = vis_rain_puddle[p][0], cy = vis_rain_puddle[p][1];
-        int rx = vis_rain_puddle[p][2], ry = vis_rain_puddle[p][3];
-        vis_rain_ellipse(cx, cy, rx, ry, vis_hsv(210, 120, 70 + flash_v / 3));
-        frect(cx - rx / 2, cy - 1, rx, 2,
-              vis_hsv(210, 60, 100 + (int)(level * 100.0f)));
-    }
-
-    /* --- streetlight: glow, cone, pole, lamp head --- */
-    {
-        int glow_v = 110 + (int)(level * 60.0f);
-        vis_disc(162, 152, 46, vis_hsv(45, 160, glow_v));
-        int cx[4] = { 150, 174, 210, 90 };
-        int cy[4] = { 158, 158, 300, 300 };
-        vis_polyfill(cx, cy, 4, vis_hsv(45, 120, 120));
-        frect(128, 150, 4, 150, vis_hsv(220, 20, 60));
-        vis_line(130, 150, 160, 150, vis_hsv(220, 20, 60));
-        vis_disc(162, 152, 6, vis_hsv(45, 150, 255));
-    }
-    /* --- streetlight reflection in the puddle below it:
-     * brightness follows the level --- */
-    {
-        int rv = 90 + (int)(level * 165.0f);
-        frect(146, 372, 8, 16, vis_hsv(45, 180, rv / 2));
-        frect(149, 372, 3, 16, vis_hsv(45, 180, rv));
-    }
-
-    /* --- rain: one column per band, density + speed follow it --- */
-    for (int c = 0; c < 24; c++) {
-        float band = vis_bar[c];
-        int n = 2 + (int)(band * 6.0f);
-        int speed = 10 + (int)(band * 9.0f);
-        uint16_t rc = vis_hsv(210, 60, 130 + (int)(band * 100.0f));
-        for (int k = 0; k < n; k++) {
-            unsigned seed = (unsigned)(c * 131 + k * 7919);
-            int x = c * 26 + (int)(seed % 22) + 2;
-            int y = (int)((seed * 13u + (unsigned)(vis_rain_frame * speed)) % 470u) + 5;
-            vis_line(x, y, x - 3, y + 10, rc);
-        }
-    }
-
-    /* --- splashes: spawn on the beat and more when loud --- */
-    if (beat) {
-        vis_rain_spawn_splash();
-        vis_rain_spawn_splash();
-    }
-    if ((vis_rain_rand() % 100) < (unsigned)(level * 30.0f))
-        vis_rain_spawn_splash();
-    {
-        int maxr = 3 + (int)(level * 7.0f);
-        for (int i = 0; i < VIS_RAIN_MAXSPLASH; i++) {
-            if (vis_rain_splash_life[i] <= 0) continue;
-            vis_rain_splash_r[i] += 1;
-            if (vis_rain_splash_r[i] >= maxr || --vis_rain_splash_life[i] <= 0) {
-                vis_rain_splash_life[i] = 0;
-                continue;
-            }
-            vis_circle(vis_rain_splash_x[i], vis_rain_splash_y[i],
-                       vis_rain_splash_r[i], vis_hsv(210, 40, 150));
-        }
-    }
-
-    /* --- lightning bolt, drawn over everything while flashing --- */
-    if (vis_rain_flash >= 2 && vis_rain_bolt_n % 3 == 0) {
-        for (int k = 0; k < 6; k++)
-            vis_line(vis_rain_bolt_px[k], vis_rain_bolt_py[k],
-                     vis_rain_bolt_px[k + 1], vis_rain_bolt_py[k + 1],
-                     vis_hsv(0, 0, 255));
-    }
-}
 
 /* vis_sunset.c — SUNSET mode (v22 feed).
  * Sunset over hills.
@@ -6316,189 +4867,2816 @@ static uint32_t vis_sunset_rand(void)
 }
 
 static int vis_sunset_frame;
-static int vis_sunset_init;
+
 /* clouds: one per band */
-static float vis_sunset_cloud_x[24];
-static int vis_sunset_cloud_y[24];
-static int vis_sunset_cloud_rx[24];
+
+
+
 /* hill peaks (fixed tables) */
-static const int vis_sunset_far_pk[8] = { 40, 70, 35, 80, 45, 65, 30, 75 };
-static const int vis_sunset_near_pk[8] = { 60, 95, 50, 110, 70, 100, 55, 85 };
+
+
 /* birds */
-#define VIS_SUNSET_MAXBIRDS 10
-static int vis_sunset_bird_x[VIS_SUNSET_MAXBIRDS];
-static int vis_sunset_bird_y[VIS_SUNSET_MAXBIRDS];
-static int vis_sunset_bird_sp[VIS_SUNSET_MAXBIRDS];
-static int vis_sunset_bird_ph[VIS_SUNSET_MAXBIRDS];
+
+
+
+
 
 /* flat ellipse via per-row spans */
-static void vis_sunset_ellipse(int cx, int cy, int rx, int ry, uint16_t c)
-{
-    if (rx < 1) rx = 1;
-    if (ry < 1) ry = 1;
-    for (int dy = -ry; dy <= ry; dy++) {
-        float f = 1.0f - (float)(dy * dy) / (float)(ry * ry);
-        if (f < 0.0f) continue;
-        int hw = (int)(rx * sqrtf(f));
-        frect(cx - hw, cy + dy, 2 * hw + 1, 1, c);
-    }
-}
-
-static void vis_sunset_init_once(void)
-{
-    if (vis_sunset_init) return;
-    vis_sunset_init = 1;
-    for (int i = 0; i < 24; i++) {
-        vis_sunset_cloud_x[i] = (float)(vis_sunset_rand() % 640);
-        vis_sunset_cloud_y[i] = 30 + (i % 6) * 42 + (int)(vis_sunset_rand() % 15);
-        vis_sunset_cloud_rx[i] = 26 + (int)(vis_sunset_rand() % 20);
-    }
-    for (int i = 0; i < VIS_SUNSET_MAXBIRDS; i++) {
-        vis_sunset_bird_x[i] = (int)(vis_sunset_rand() % 640);
-        vis_sunset_bird_y[i] = 40 + (int)(vis_sunset_rand() % 180);
-        vis_sunset_bird_sp[i] = 1 + (int)(vis_sunset_rand() % 2);
-        vis_sunset_bird_ph[i] = (int)(vis_sunset_rand() % 628);
-    }
-}
-
 /* near-hill surface height at x (linear interp between peaks) */
-static int vis_sunset_hill_y(int x)
+/* v33 cast state: the sun's long arc (ATMOS), the perched
+ * bird (PERC's tree), the cottage window (KICK). */
+
+   /* 0 gone, 1 perched, 2 flying off */
+
+
+/* vis_dancer.c — DANCER mode (vis1 prototype).
+ * A dancing silhouette in the State of the Art spirit.
+ *
+ * Picture (full frame): a dark stage — a deep indigo gradient, a
+ * halo of part-hue light behind the figure with two concentric
+ * rings (the SOTA backdrop nod), a floor line at y=434 with a
+ * glow pool under the dancer, and 24 stage lights along the
+ * floor's front edge, one per spectrum band.
+ *
+ * v2 (rotoscope): the LEAD figure is a real dancer, traced from
+ * filmed footage the way Spaceballs made the original — outlines
+ * stored as 64-point polygons (dancer_frames.h, see
+ * vis-dancer-prep/rotoscope/SOURCES.md), played back beat-locked
+ * (one loop per 2 beats, loops alternate per phrase) and MORPHED
+ * point-for-point between stored frames. A TREATMENT system
+ * re-skins her per phrase, SOTA-section-style: SOLID (dark body,
+ * part-hue rim), INVERT (bright body, dark rim), MOIRE (animated
+ * interference plasma clipped inside the silhouette), OUTLINE
+ * (rim only). GLITCH is punctuation, not a treatment: slice /
+ * ghost displacement fired on treatment cuts, chapter changes,
+ * fills and energy peaks; a treatment cut also leaves an
+ * AFTERIMAGE — the outgoing outline fades over ~8 frames.
+ * v29e adds two more layers over the lead: RGB SPLIT (the edge
+ * in two hue channels, offset driven by the bass bands) and
+ * DATAMOSH SMEAR (a fast move snapshots the outline; stretched
+ * copies drag behind the figure for a few frames).
+ * v31: the lead becomes a COMPANY — the cast system below (HER,
+ * HER 2, HIM, the guest, and the rare moon guest) rotates solos,
+ * duets, an ensemble and chorus/zoom events through the same
+ * treatment language; the v29e layers ride the lead instance.
+ *
+ * The v1 procedural figure is not deleted: demoted to a BACKING
+ * dancer — the same segmented silhouette (head, torso, upper and
+ * lower arms, upper and lower legs, filled polygon limbs via
+ * vis_dancer_seg), drawn smaller, dimmer, stage-left, running the
+ * pose scheduler a phrase behind the lead. Its joint angles are
+ * computed each frame from a pose table, eased toward the target
+ * so pose changes morph, plus procedural overlays (bounce, sway,
+ * arm swing, step) on the beat phase.
+ *
+ * Music — what follows what:
+ *   BEAT (env + tick phase) — the body drops on the beat (env),
+ *     the feet step alternately (lift peaks mid-beat), the head
+ *     nods, the halo swells.
+ *   SPECTRUM — bass (bands 0..3) arms the fill jump; hats
+ *     (bands 19..23) shimmer the elbows at double time; the 24
+ *     stage lights ARE the bands.
+ *   LEVEL (smoothed) — the energy: scales the bounce, the swing
+ *     and which poses the scheduler may pick. Quiet = a sway,
+ *     loud = points, struts and jumps.
+ *   PHRASE (every 4 bars, from the beat count) — a new pose is
+ *     picked; the rim colour's part advances.
+ *   CHAPTER (au.cur, via r36s_expect) — a spin (the figure's
+ *     x-squash sweeps through zero and lands mirrored) and a
+ *     fresh pose.
+ *
+ * Cost: the gradient and floor are banded frects (the whole
+ * frame painted once, like every scene), the halo is two discs,
+ * the figure is ~24 small polyfills (rim + main passes) — no
+ * per-pixel loops, no low-res buffer needed.
+ *
+ * Port integration (vis1 builder): function signature
+ *   static void vis_render_dancer(float env, int beat)
+ * env is the port's beat envelope; beat is 1 on the frame the
+ * beat index advances. Slots into the A-cycle after SUNSET.
+ * Uses only names already in part_vis.c.
+ */
+struct vis_dpose {
+    float lean;        /* torso tilt in the screen plane, deg */
+    float pelvis;      /* pelvis roll, deg */
+    float head;        /* head tilt against the torso, deg */
+    float sh_l, el_l;  /* left shoulder (0 = down, 170 = up), elbow bend */
+    float sh_r, el_r;
+    float hip_l, knee_l;
+    float hip_r, knee_r;
+    float crouch;      /* 0..1: root drop + knee bend bias */
+};
+enum { VDP_GROOVE, VDP_ARMS_UP, VDP_POINT_R, VDP_POINT_L,
+       VDP_LEAN_L, VDP_LEAN_R, VDP_CROUCH, VDP_STRUT, VDP_NPOSES };
+static const struct vis_dpose vis_dposes[VDP_NPOSES] = {
+    /* lean pelvis head  sh_l el_l  sh_r el_r  hip_l knee_l hip_r knee_r crouch */
+    {   3,   0,   -3,    22,  18,    22,  18,    9,   10,    9,   10,   0.12f },  /* GROOVE */
+    {  -2,   0,   -6,   158,  18,   166,  26,   13,    8,   13,    8,   0.04f },  /* ARMS_UP */
+    {   7,   3,    7,    28,  92,    96,   4,   12,   10,    8,   14,   0.10f },  /* POINT_R */
+    {  -7,  -3,   -7,    96,   4,    28,  92,    8,   14,   12,   10,   0.10f },  /* POINT_L */
+    { -13,  -5,    5,    58,  26,    18,  64,   17,    9,    6,   15,   0.18f },  /* LEAN_L */
+    {  13,   5,   -5,    18,  64,    58,  26,    6,   15,   17,    9,   0.18f },  /* LEAN_R */
+    {   9,   0,   -8,    42,  38,    42,  38,   15,   20,   15,   20,   0.72f },  /* CROUCH */
+    {  -5,   4,    4,   118,  34,    32,  78,   20,    6,    7,   22,   0.08f },  /* STRUT */
+};
+#define VIS_DANCER_FLOOR 434
+static struct vis_dpose vis_dancer_cur, vis_dancer_tgt;
+static int vis_dancer_pose = VDP_GROOVE;
+static int vis_dancer_frame;
+static int vis_dancer_init;
+static int vis_dancer_last_bar = -1;
+static int vis_dancer_last_chapter = -1;
+/* vis_dancer_part (the rim colour's part) is declared with the
+ * shared cast block above the scenes — CLUB sets it too. */
+static float vis_dancer_energy;      /* smoothed level, 0..1 */
+static float vis_dancer_spin = -1.0f;   /* 0..1 while a spin runs, else -1 */
+static float vis_dancer_face = 1.0f;    /* +1 / -1: the resting x-squash */
+static float vis_dancer_jump = -1.0f;   /* 0..1 while a jump runs, else -1 */
+static int vis_dancer_jump_pending;
+static uint32_t vis_dancer_seed = 2718u;
+static uint32_t vis_dancer_rand(void)
 {
-    int base_y = 480, base_h = 130;
-    int prev_x = 0, prev_y = base_y;
-    for (int i = 0; i < 8; i++) {
-        int px = i * 80 + 40;
-        int py = base_y - base_h * vis_sunset_near_pk[i] / 110;
-        if (x >= prev_x && x <= px)
-            return prev_y + (x - prev_x) * (py - prev_y) / (px - prev_x);
-        prev_x = px; prev_y = py;
-    }
-    return prev_y;
+    vis_dancer_seed = vis_dancer_seed * 1664525u + 1013904223u;
+    return vis_dancer_seed >> 8;
+}
+static void vis_dancer_ease(struct vis_dpose *cur, const struct vis_dpose *tgt, float k)
+{
+    cur->lean   += (tgt->lean   - cur->lean)   * k;
+    cur->pelvis += (tgt->pelvis - cur->pelvis) * k;
+    cur->head   += (tgt->head   - cur->head)   * k;
+    cur->sh_l   += (tgt->sh_l   - cur->sh_l)   * k;
+    cur->el_l   += (tgt->el_l   - cur->el_l)   * k;
+    cur->sh_r   += (tgt->sh_r   - cur->sh_r)   * k;
+    cur->el_r   += (tgt->el_r   - cur->el_r)   * k;
+    cur->hip_l  += (tgt->hip_l  - cur->hip_l)  * k;
+    cur->knee_l += (tgt->knee_l - cur->knee_l) * k;
+    cur->hip_r  += (tgt->hip_r  - cur->hip_r)  * k;
+    cur->knee_r += (tgt->knee_r - cur->knee_r) * k;
+    cur->crouch += (tgt->crouch - cur->crouch) * k;
+}
+/* the backing dancer's pending pose: picked a phrase ahead and
+ * applied at the next phrase boundary, so it dances a phrase
+ * behind the lead. */
+static struct vis_dpose vis_dancer_back_pending;
+/* pick the backing dancer's next pose: the energy gates the
+ * repertoire, and the current pose is never repeated straight away. */
+static void vis_dancer_pick(void)
+{
+    static const int calm[] = { VDP_GROOVE, VDP_LEAN_L, VDP_LEAN_R, VDP_CROUCH };
+    static const int mid[]  = { VDP_GROOVE, VDP_LEAN_L, VDP_LEAN_R, VDP_CROUCH,
+                                VDP_POINT_L, VDP_POINT_R, VDP_STRUT };
+    static const int full[] = { VDP_GROOVE, VDP_LEAN_L, VDP_LEAN_R, VDP_CROUCH,
+                                VDP_POINT_L, VDP_POINT_R, VDP_STRUT, VDP_ARMS_UP };
+    const int *set = calm;
+    int n = 4;
+    if (vis_dancer_energy > 0.52f) { set = full; n = 8; }
+    else if (vis_dancer_energy > 0.30f) { set = mid; n = 7; }
+    int pick = set[vis_dancer_rand() % (unsigned)n];
+    if (pick == vis_dancer_pose) pick = set[(vis_dancer_rand() + 1u) % (unsigned)n];
+    if (pick == vis_dancer_pose) pick = VDP_GROOVE;
+    vis_dancer_pose = pick;
+    vis_dancer_back_pending = vis_dposes[pick];
+}
+/* one limb segment as a tapered filled quad (w0/w1 = full widths) */
+static void vis_dancer_seg(int x0, int y0, int x1, int y1, int w0, int w1, uint16_t c)
+{
+    int dx = x1 - x0, dy = y1 - y0;
+    int len = (int)sqrtf((float)(dx * dx + dy * dy));
+    if (len < 1) len = 1;
+    int pxn = -dy * 64 / len, pyn = dx * 64 / len;   /* unit perpendicular x64 */
+    int ax[4], ay[4];
+    ax[0] = x0 + pxn * w0 / 128; ay[0] = y0 + pyn * w0 / 128;
+    ax[1] = x0 - pxn * w0 / 128; ay[1] = y0 - pyn * w0 / 128;
+    ax[2] = x1 - pxn * w1 / 128; ay[2] = y1 - pyn * w1 / 128;
+    ax[3] = x1 + pxn * w1 / 128; ay[3] = y1 + pyn * w1 / 128;
+    vis_polyfill(ax, ay, 4, c);
+}
+/* limb widths scale (the backing dancer is drawn at 0.62) */
+static float vis_dancer_wscale = 1.0f;
+/* the whole figure in one colour (two passes: rim, then body) */
+static void vis_dancer_draw(const int *jx, const int *jy, uint16_t c)
+{
+    enum { HC, NK, HD, SL, EL, WL, SR, ER, WR, PL, KL, AL, PR, KR, AR };
+    float w = vis_dancer_wscale;
+    vis_dancer_seg(jx[PL], jy[PL], jx[PR], jy[PR], (int)(17 * w), (int)(17 * w), c);  /* pelvis */
+    vis_dancer_seg(jx[HC], jy[HC], jx[NK], jy[NK], (int)(34 * w), (int)(29 * w), c);  /* torso */
+    vis_dancer_seg(jx[NK], jy[NK], jx[HD], jy[HD], (int)(10 * w), (int)(10 * w), c);  /* neck */
+    vis_disc(jx[HD], jy[HD], (int)(15 * w), c);                                      /* head */
+    vis_dancer_seg(jx[SL], jy[SL], jx[EL], jy[EL], (int)(11 * w), (int)(9 * w), c);   /* arm L */
+    vis_dancer_seg(jx[EL], jy[EL], jx[WL], jy[WL], (int)(9 * w), (int)(7 * w), c);
+    vis_dancer_seg(jx[SR], jy[SR], jx[ER], jy[ER], (int)(11 * w), (int)(9 * w), c);   /* arm R */
+    vis_dancer_seg(jx[ER], jy[ER], jx[WR], jy[WR], (int)(9 * w), (int)(7 * w), c);
+    vis_dancer_seg(jx[PL], jy[PL], jx[KL], jy[KL], (int)(15 * w), (int)(12 * w), c);  /* leg L */
+    vis_dancer_seg(jx[KL], jy[KL], jx[AL], jy[AL], (int)(12 * w), (int)(8 * w), c);
+    vis_dancer_seg(jx[PR], jy[PR], jx[KR], jy[KR], (int)(15 * w), (int)(12 * w), c);  /* leg R */
+    vis_dancer_seg(jx[KR], jy[KR], jx[AR], jy[AR], (int)(12 * w), (int)(8 * w), c);
 }
 
-static void vis_render_sunset(float env, int beat)
+/* ================================================================
+ * The lead figure: a real rotoscoped dancer (dancer_frames.h —
+ * traced from filmed footage, see vis-dancer-prep/rotoscope/).
+ * Playback is beat-locked: one stored loop per 2 beats, loops
+ * alternate per phrase (4 bars), and consecutive stored frames
+ * are morphed point-for-point (every frame shares the 64-point
+ * arc-length parameterisation — the original demo's tween trick,
+ * resampled to a common parameterisation exactly as theirs was).
+ *
+ * TREATMENTS re-skin her per phrase, the way the 1992 demo kept
+ * re-skinning its dancer section by section:
+ *   SOLID   — dark body, part-hue rim offset up-left.
+ *   INVERT  — the negative: bright part-hue body, dark rim.
+ *   MOIRE   — animated interference plasma clipped INSIDE the
+ *             silhouette (she becomes a window onto pattern),
+ *             computed on 2x2 blocks like GOOM's economy, with
+ *             the rim drawn over the top.
+ *   OUTLINE — the figure reduced to its edge only.
+ * GLITCH is punctuation over any treatment: slice displacement
+ * (MOIRE) or ghost outlines + tear bars (the fills), fired on
+ * treatment cuts, chapter changes, fills and energy peaks for
+ * ~3 frames. A treatment cut also snapshots the outgoing outline
+ * as an AFTERIMAGE that fades over ~8 frames.
+ *
+ * THE CAST (v31, ported from the vis2 prototype; grown in v34
+ * and v36): HER is joined by traced guests — HER 2
+ * (dancer2_frames.h), HIM (male_frames.h) and, in the guest
+ * slot, BEAVIS (beavis_frames.h) — and by the v34 silhouette
+ * films (the DUET and PAIR couples, SOLO-F, the podium pair
+ * and the DJ). All figures share the
+ * 64-point / 208x256-box format, so one calc/paint path stages
+ * any of them. Phrases rotate on a 15-phrase cycle (~106 s at
+ * 136 BPM; the slot map lives at vis_dancer_stage below):
+ * solos and duets are the staple; slots 8 and 9 are EVENTS, the
+ * minority by design — the ENSEMBLE (the company together at
+ * differing scales, each figure carrying a DIFFERENT
+ * treatment, with glitch tears swapping treatments and scales
+ * mid-phrase) and, alternating by cycle, a clone CHORUS of HER
+ * or a ZOOM solo (scale grows across the phrase and snaps back
+ * on the cut; every figure also breathes gently with the level
+ * envelope); slot 14 is THE STAGE (v36). The v1 stick figure
+ * backs HER's solos only (slot 0). The MOON GUEST
+ * (moon_frames.h) is rarer still: once in four cycles it takes
+ * the guest slot instead of the regular guest — OUTLINE
+ * treatment only, never named on screen, an occasional treat
+ * rather than a cast member.
+ *
+ * COPYRIGHT: the guest outlines are personal-preview material
+ * (see the headers and rotoscope/SOURCES.md) — Beavis is
+ * MTV/Paramount copyright; HER 2, HIM and the moon guest are
+ * unverified-provenance GIF traces. This is a personal build:
+ * none of the guests ship in a public release.
+ * ================================================================ */
+/* v32: dancer_frames.h is included early in host.c now — the
+ * tiny play-indicator dancer (assemble_host.py's v20 block)
+ * needs HER points before this file. The other cast headers
+ * stay here. */
+#include "dancer2_frames.h"
+#include "male_frames.h"
+#include "beavis_frames.h"
+#include "moon_frames.h"
+/* v34: the new blood — the four silhouette sources traced
+ * 2026-12-09 (rotoscope/DUET-SOURCE.md): the duet pair, the
+ * conversation pair (+ their one-shot conversation data), the
+ * soloist, and the CLUB stage company (DJ, podium dancers, the
+ * stage set itself). All supplied for this build, origin
+ * unstated — personal-preview family; none of them ship
+ * publicly. */
+#include "duet_l_frames.h"
+#include "duet_r_frames.h"
+#include "pair_m_frames.h"
+#include "pair_f_frames.h"
+#include "pair_conv_frames.h"
+#include "solo_f_frames.h"
+#include "dj_frames.h"
+#include "podium_l_frames.h"
+#include "podium_r_frames.h"
+#include "stage_geometry.h"
+/* VIS rollout (2026-12-17): traced from generated video, licence-clean */
+#include "moonwalk_frames.h"
+#include "robot_frames.h"
+#include "break_frames.h"
+/* WF11 (2026-12-18): four more, traced the same way from video
+ * generated for this build (wf11-work/trace_wf11.py) */
+#include "shuffle_frames.h"
+#include "cybergoth_frames.h"
+#include "zombie_frames.h"
+#include "frobot_frames.h"
+#include "cat_frames_left.h"
+#include "cat_frames_right.h"
+/* the treatment + cast enums, the per-figure stage state and the
+ * instance buffers are declared with the v33 cast block above the
+ * scenes (CLUB's resident company and SPACE's cameo use them);
+ * vis_dancer_trt itself stays here with the DANCER mode. */
+static int vis_dancer_trt = VDTRT_SOLID;
+/* v29e: two more glitch layers over the lead figure — in v31
+ * they ride the stage's lead instance (the first figure staged
+ * each frame: HER in her solos, exactly as v29e shipped).
+ * RGB SPLIT — the silhouette's edge drawn twice more, offset
+ * left/right into two hue channels; the offset follows the bass
+ * bands, so a heavy low end tears the edge wide and a quiet
+ * passage closes it to nothing. vis_dancer_rgb_dx keeps the
+ * last offset (the tests read it).
+ * DATAMOSH SMEAR — when the figure's centroid travels fast
+ * (a kick, a turn), the current outline is snapshotted; for the
+ * next few frames, stretched copies of it drag behind the
+ * figure toward its new position, fading — the datamosh drag.
+ * vis_dancer_smear_update does the bookkeeping once per drawn
+ * frame; the draw happens in vis_dancer_stage, around the lead
+ * instance's paint. */
+static int vis_dancer_rgb_dx;
+static int vis_dancer_smear_x[DFR_POINTS], vis_dancer_smear_y[DFR_POINTS];
+static int vis_dancer_smear_age;                 /* frames left; 0 = inactive */
+static int vis_dancer_smear_cx, vis_dancer_smear_cy;   /* the snapshot's centroid */
+static int vis_dancer_cur_cx, vis_dancer_cur_cy;       /* this frame's centroid */
+static int vis_dancer_prev_cx = -1, vis_dancer_prev_cy;
+#define VD_SMEAR_FRAMES 5
+#define VD_SMEAR_MIN_SPEED 7   /* px/frame of centroid travel that arms a smear */
+static int vis_dancer_rgb_offset(void)
+{
+    float bass = (vis_bar[0] + vis_bar[1] + vis_bar[2] + vis_bar[3]) * 0.25f;
+    int dx = (int)(bass * 11.0f);
+    return dx < 0 ? 0 : dx > 11 ? 11 : dx;
+}
+static void vis_dancer_smear_update(const int *px, const int *py)
+{
+    int cx = 0, cy = 0, i;
+    for (i = 0; i < DFR_POINTS; i++) { cx += px[i]; cy += py[i]; }
+    cx /= DFR_POINTS; cy /= DFR_POINTS;
+    vis_dancer_cur_cx = cx; vis_dancer_cur_cy = cy;
+    if (vis_dancer_prev_cx >= 0 && vis_dancer_smear_age <= 0) {
+        int dx = cx - vis_dancer_prev_cx, dy = cy - vis_dancer_prev_cy;
+        if (dx * dx + dy * dy >= VD_SMEAR_MIN_SPEED * VD_SMEAR_MIN_SPEED) {
+            for (i = 0; i < DFR_POINTS; i++) {
+                vis_dancer_smear_x[i] = px[i];
+                vis_dancer_smear_y[i] = py[i];
+            }
+            vis_dancer_smear_cx = cx; vis_dancer_smear_cy = cy;
+            vis_dancer_smear_age = VD_SMEAR_FRAMES;
+        }
+    }
+    vis_dancer_prev_cx = cx; vis_dancer_prev_cy = cy;
+}
+#define VD_MASK_W 336
+#define VD_MASK_H 400
+static int vis_dancer_glitch;
+static int vis_dancer_glitch_dx[8];
+static int vis_dancer_glitch_y[3];
+#define VD_MASK_W 336
+#define VD_MASK_H 400
+static uint8_t vis_dancer_mask[VD_MASK_W * VD_MASK_H];
+
+static void vis_dancer_glitch_start(void)
+{
+    vis_dancer_glitch = 3;
+    for (int s = 0; s < 8; s++)
+        vis_dancer_glitch_dx[s] = (int)(vis_dancer_rand() % 25u) - 12;
+    for (int s = 0; s < 3; s++)
+        vis_dancer_glitch_y[s] = (int)(vis_dancer_rand() % 300u);
+    /* in an ensemble phrase (slot 8) a tear also swaps the
+     * company's treatments — and, on alternate tears, two
+     * figures' scales (vis_dancer_stage reads vd_ens_swaps) */
+    {
+        uint32_t t = r36s_beat_tick();
+        if ((int)((t / 24u) / 16u) % 10 == 8) vd_ens_swaps++;
+    }
+}
+static void vis_dancer_outline(const int *px, const int *py, int n, uint16_t c)
+{
+    for (int i = 0; i < n; i++) {
+        int j = (i + 1) % n;
+        vis_line(px[i], py[i], px[j], py[j], c);
+    }
+}
+static void vis_dancer_filloff(const int *px, const int *py, int n,
+                               int dx, int dy, uint16_t c)
+{
+    int ox[DFR_POINTS], oy[DFR_POINTS];
+    for (int i = 0; i < n; i++) { ox[i] = px[i] + dx; oy[i] = py[i] + dy; }
+    vis_polyfill(ox, oy, n, c);
+}
+/* The silhouette mask, shared by MOIRE and (v33) GOOM FILL:
+ * rasterise the 64-point outline into vis_dancer_mask (origin at
+ * the bounding box's top-left, returned in box[4]). Returns 0
+ * when the figure is too big for the mask — the callers fall
+ * back to a flat polyfill, exactly as MOIRE always did. */
+static int vis_dancer_mask_build(const int *px, const int *py, int *box)
+{
+    int xmin = 640, xmax = 0, ymin = 480, ymax = 0, p;
+    for (p = 0; p < DFR_POINTS; p++) {
+        if (px[p] < xmin) xmin = px[p];
+        if (px[p] > xmax) xmax = px[p];
+        if (py[p] < ymin) ymin = py[p];
+        if (py[p] > ymax) ymax = py[p];
+    }
+    if (xmax - xmin >= VD_MASK_W || ymax - ymin >= VD_MASK_H) return 0;
+    memset(vis_dancer_mask, 0, (size_t)VD_MASK_W * VD_MASK_H);
+    for (int y = ymin; y <= ymax; y++) {
+        int xs[32], k = 0;
+        for (p = 0; p < DFR_POINTS; p++) {
+            int j = (p + 1) % DFR_POINTS;
+            int y0 = py[p], y1 = py[j];
+            if ((y0 <= y && y < y1) || (y1 <= y && y < y0)) {
+                int x = px[p]
+                      + (y - y0) * (px[j] - px[p]) / (y1 - y0);
+                if (k < 32) xs[k++] = x;
+            }
+        }
+        for (int i = 1; i < k; i++) {
+            int t = xs[i], j = i - 1;
+            while (j >= 0 && xs[j] > t) { xs[j + 1] = xs[j]; j--; }
+            xs[j + 1] = t;
+        }
+        for (int i = 0; i + 1 < k; i += 2) {
+            int xa = xs[i] < xmin ? xmin : xs[i];
+            int xb = xs[i + 1] > xmax ? xmax : xs[i + 1];
+            for (int x = xa; x <= xb; x++)
+                vis_dancer_mask[(y - ymin) * VD_MASK_W + (x - xmin)] = 1;
+        }
+    }
+    box[0] = xmin; box[1] = xmax; box[2] = ymin; box[3] = ymax;
+    return 1;
+}
+/* MOIRE: rasterise the silhouette into a mask, then composite an
+ * animated interference field through it on 2x2 blocks. Takes any
+ * figure's points + the field centre (the figure's stage centre),
+ * so guests and ensemble members moire exactly like HER. */
+static void vis_dancer_moire(const int *px, const int *py,
+                             float env, uint16_t rim, int field_cx)
+{
+    int box[4];
+    if (!vis_dancer_mask_build(px, py, box)) {
+        vis_polyfill(px, py, DFR_POINTS, rim);
+        return;
+    }
+    int xmin = box[0], xmax = box[1], ymin = box[2], ymax = box[3];
+    uint16_t pal[64];
+    for (int i = 0; i < 64; i++) {
+        int v = 24 + (i & 15) * 13 + (int)(env * 36.0f);
+        if (v > 255) v = 255;
+        pal[i] = r36s_vis_part_col((vis_dancer_part + (i >> 4)) % 6, v);
+    }
+    int t = vis_dancer_frame * 2;
+    int gl = vis_dancer_glitch > 0;
+    for (int by = ymin & ~1; by <= ymax; by += 2) {
+        int gdx = gl ? vis_dancer_glitch_dx[((by - ymin) / 48) & 7] : 0;
+        for (int bx = xmin & ~1; bx <= xmax; bx += 2) {
+            int hit = 0;
+            for (int yy = 0; yy < 2 && !hit; yy++)
+                for (int xx = 0; xx < 2 && !hit; xx++) {
+                    int mx = bx + xx - gdx - xmin, my = by + yy - ymin;
+                    if (mx >= 0 && mx < VD_MASK_W && my >= 0 && my < VD_MASK_H)
+                        hit = vis_dancer_mask[my * VD_MASK_W + mx];
+                }
+            if (!hit) continue;
+            int dx = bx - field_cx, dy = by - (VIS_DANCER_FLOOR - 190);
+            int d1 = (dx * dx + dy * dy) >> 6;
+            int v = vis_sin_tab[(d1 + t) & 255]
+                  + vis_sin_tab[(bx * 2 - t * 3) & 255]
+                  + vis_sin_tab[(by * 3 + d1 - t) & 255];
+            int inten = (v + 384) >> 1;
+            if (inten > 255) inten = 255;
+            if (inten < 0) inten = 0;
+            uint16_t c = pal[inten >> 2];
+            for (int yy = 0; yy < 2; yy++) {
+                int sy = by + yy;
+                if (sy < 0 || sy > 479) continue;
+                uint16_t *rowp = frame640 + sy * 640;
+                for (int xx = 0; xx < 2; xx++) {
+                    int sx = bx + xx;
+                    if (sx >= 0 && sx < 640) rowp[sx] = c;
+                }
+            }
+        }
+    }
+    vis_dancer_outline(px, py, DFR_POINTS, rim);
+}
+/* GOOM FILL (v33): the live Goom buffer sampled inside the
+ * silhouette — the goom brought to the dance. Same clip machinery
+ * as MOIRE (the shared mask, 2x2 blocks), but instead of a
+ * computed interference field each block samples the Goom frame:
+ * the figure's bounding box maps onto the whole 160x120 Goom
+ * picture, so the dancer becomes a window of flowing liquid
+ * light, still beat-locked by the shared calc. The engine is
+ * stepped by the caller (vis_goom_step) on phrases that stage
+ * this treatment; if Goom failed to init, the fill degrades to
+ * the flat rim polyfill, MOIRE's own fallback. The block count
+ * is kept for the unit tests (vis_dancer_probe_goom_blocks). */
+static int vis_dancer_goom_blocks;
+static void vis_dancer_goomfill(const int *px, const int *py, uint16_t rim)
+{
+    int box[4];
+    vis_dancer_goom_blocks = 0;
+    if (!vis_goom || !vis_dancer_mask_build(px, py, box)) {
+        vis_polyfill(px, py, DFR_POINTS, rim);
+        return;
+    }
+    int xmin = box[0], xmax = box[1], ymin = box[2], ymax = box[3];
+    int bw = xmax - xmin, bh = ymax - ymin;
+    if (bw < 8 || bh < 8) { vis_polyfill(px, py, DFR_POINTS, rim); return; }
+    for (int by = ymin & ~1; by <= ymax; by += 2) {
+        int gy = (by - ymin) * (VIS_GOOM_H - 1) / bh;
+        const uint32_t *src = vis_goom_buf + (size_t)gy * VIS_GOOM_W;
+        for (int bx = xmin & ~1; bx <= xmax; bx += 2) {
+            int hit = 0;
+            for (int yy = 0; yy < 2 && !hit; yy++)
+                for (int xx = 0; xx < 2 && !hit; xx++) {
+                    int mx = bx + xx - xmin, my = by + yy - ymin;
+                    if (mx >= 0 && mx < VD_MASK_W && my >= 0 && my < VD_MASK_H)
+                        hit = vis_dancer_mask[my * VD_MASK_W + mx];
+                }
+            if (!hit) continue;
+            int gx = (bx - xmin) * (VIS_GOOM_W - 1) / bw;
+            uint32_t spx = src[gx];
+            uint16_t c = (uint16_t)((((spx >> 19) & 0x1Fu) << 11)
+                                  | (((spx >> 10) & 0x3Fu) << 5)
+                                  | ((spx >> 3) & 0x1Fu));
+            vis_dancer_goom_blocks++;
+            for (int yy = 0; yy < 2; yy++) {
+                int sy = by + yy;
+                if (sy < 0 || sy > 479) continue;
+                uint16_t *rowp = frame640 + sy * 640;
+                for (int xx = 0; xx < 2; xx++) {
+                    int sx = bx + xx;
+                    if (sx >= 0 && sx < 640) rowp[sx] = c;
+                }
+            }
+        }
+    }
+    vis_dancer_outline(px, py, DFR_POINTS, rim);
+}
+
+/* ---- calc: morph one figure's loop into an instance buffer.
+ * The 2-beat lock is shared by every figure: one stored loop per
+ * 2 beats, consecutive frames morphed point-for-point. cx/S place
+ * and scale the shared 208x256 box on stage; lift raises the
+ * baseline (upstage figures stand higher); toff staggers a clone's
+ * phase. Bounce (the caller's env term) lands the feet. ---- */
+static void vis_dancer_calc(int inst, const uint8_t *data, int nfr,
+                            uint32_t tick, int playing,
+                            float cx, float S, float bounce, float lift,
+                            uint32_t toff)
+{
+    float fpos;
+    if (playing) fpos = (float)((tick + toff) % 48u) / 48.0f * (float)nfr;
+    else fpos = fmodf((float)vis_dancer_frame * 0.30f, (float)nfr);
+    int k0 = (int)fpos;
+    float fr = fpos - (float)k0;
+    int k1 = (k0 + 1) % nfr;
+    for (int p = 0; p < DFR_POINTS; p++) {
+        const uint8_t *a = data + (k0 * DFR_POINTS + p) * 2;
+        const uint8_t *b = data + (k1 * DFR_POINTS + p) * 2;
+        float bx = (float)a[1] + ((float)b[1] - (float)a[1]) * fr;
+        float by = (float)a[0] + ((float)b[0] - (float)a[0]) * fr;
+        vd_ix[inst][p] = (int)(cx + (bx - (float)DFR_BOX_W * 0.5f) * S);
+        vd_iy[inst][p] = (int)((float)VIS_DANCER_FLOOR - lift
+                               - ((float)(DFR_BOX_H - 1) - by) * S - bounce);
+    }
+}
+
+/* ---- paint: one figure under one treatment (the v29d language,
+ * unchanged) + the glitch ghosts. The glitch counter itself is
+ * owned by vis_dancer_stage and decremented once per frame. ---- */
+/* v35 (GOOMSTAGE): the silhouette paint — the inverse of GOOM
+ * FILL. The figure is a near-black cut-out with the part-colour
+ * rim, whatever treatment the rotation assigned: SOLID / INVERT /
+ * GOOM all land on the plain silhouette, MOIRE and OUTLINE land
+ * on the outline-emphasis variant (a second rim pass, a pixel
+ * over) — MOIRE and GOOM FILL themselves do not apply here, the
+ * inversion is the point. The glitch punctuation (offset rim
+ * ghosts + the dark tear bars) rides along, as do the stage's
+ * afterimages / RGB split / smear, which draw outlines directly
+ * and never come through here. vd_silh is set only around
+ * GOOMSTAGE's stage call; the DANCER and CLUB paints are
+ * untouched. The moon guest's slot keeps the OUTLINE treatment
+ * he always had — here its emphasis variant, still no body
+ * colour beyond the near-black. */
+static int vd_silh;
+static void vis_dancer_paint_silh(const int *px, const int *py, int trt,
+                                  float env, uint16_t rim)
+{
+    int p;
+    uint16_t body = vis_hsv(268, 200, 10);   /* near-black, a violet soul */
+    (void)env;
+    vis_polyfill(px, py, DFR_POINTS, body);
+    vis_dancer_outline(px, py, DFR_POINTS, rim);
+    if (trt == VDTRT_OUTLINE || trt == VDTRT_MOIRE) {
+        int ox[DFR_POINTS], oy[DFR_POINTS];
+        for (p = 0; p < DFR_POINTS; p++) { ox[p] = px[p] + 1; oy[p] = py[p]; }
+        vis_dancer_outline(ox, oy, DFR_POINTS, rim);
+    }
+    if (vis_dancer_glitch > 0) {
+        int gx[DFR_POINTS], gy[DFR_POINTS];
+        for (p = 0; p < DFR_POINTS; p++) { gx[p] = px[p] + vis_dancer_glitch_dx[2]; gy[p] = py[p]; }
+        vis_dancer_outline(gx, gy, DFR_POINTS, rim);
+        for (p = 0; p < DFR_POINTS; p++) { gx[p] = px[p] + vis_dancer_glitch_dx[5]; }
+        vis_dancer_outline(gx, gy, DFR_POINTS,
+                           r36s_vis_part_col((vis_dancer_part + 2) % 6, 200));
+        for (int s = 0; s < 3; s++) {
+            int ty = VIS_DANCER_FLOOR - 330 + vis_dancer_glitch_y[s];
+            if (ty > 40 && ty < VIS_DANCER_FLOOR)
+                frect(180, ty, 320, 3, vis_hsv(268, 190, 12));
+        }
+    }
+}
+
+static void vis_dancer_paint(const int *px, const int *py, int trt,
+                             float env, uint16_t rim, int field_cx)
+{
+    int p;
+    if (vd_silh) { vis_dancer_paint_silh(px, py, trt, env, rim); return; }   /* v35: GOOMSTAGE */
+    uint16_t body = vis_hsv(268, 190, 30);
+    switch (trt) {
+    case VDTRT_INVERT:
+        vis_dancer_filloff(px, py, DFR_POINTS, -3, -3, body);
+        vis_polyfill(px, py, DFR_POINTS, rim);
+        break;
+    case VDTRT_OUTLINE:
+        vis_polyfill(px, py, DFR_POINTS, vis_hsv(262, 190, 15));
+        vis_dancer_outline(px, py, DFR_POINTS, rim);
+        /* a second line pass, a pixel over, for edge weight */
+        {
+            int ox[DFR_POINTS], oy[DFR_POINTS];
+            for (p = 0; p < DFR_POINTS; p++) { ox[p] = px[p] + 1; oy[p] = py[p]; }
+            vis_dancer_outline(ox, oy, DFR_POINTS, rim);
+        }
+        break;
+    case VDTRT_MOIRE:
+        vis_dancer_moire(px, py, env, rim, field_cx);
+        break;
+    case VDTRT_GOOM:
+        vis_dancer_goomfill(px, py, rim);
+        break;
+    default: /* VDTRT_SOLID */
+        vis_dancer_filloff(px, py, DFR_POINTS, -3, -3, rim);
+        vis_polyfill(px, py, DFR_POINTS, body);
+        break;
+    }
+
+    /* glitch punctuation over the filled treatments (MOIRE slices
+     * displace inside vis_dancer_moire instead) */
+    if (vis_dancer_glitch > 0) {
+        if (trt == VDTRT_SOLID || trt == VDTRT_INVERT) {
+            int gx[DFR_POINTS], gy[DFR_POINTS];
+            for (p = 0; p < DFR_POINTS; p++) { gx[p] = px[p] + vis_dancer_glitch_dx[2]; gy[p] = py[p]; }
+            vis_dancer_outline(gx, gy, DFR_POINTS, rim);
+            for (p = 0; p < DFR_POINTS; p++) { gx[p] = px[p] + vis_dancer_glitch_dx[5]; }
+            vis_dancer_outline(gx, gy, DFR_POINTS,
+                               r36s_vis_part_col((vis_dancer_part + 2) % 6, 200));
+            for (int s = 0; s < 3; s++) {
+                int ty = VIS_DANCER_FLOOR - 330 + vis_dancer_glitch_y[s];
+                if (ty > 40 && ty < VIS_DANCER_FLOOR)
+                    frect(180, ty, 320, 3, vis_hsv(268, 190, 12));
+            }
+        } else if (trt == VDTRT_OUTLINE) {
+            int gx[DFR_POINTS], gy[DFR_POINTS];
+            for (p = 0; p < DFR_POINTS; p++) { gx[p] = px[p] + vis_dancer_glitch_dx[3]; gy[p] = py[p]; }
+            vis_dancer_outline(gx, gy, DFR_POINTS,
+                               r36s_vis_part_col((vis_dancer_part + 2) % 6, 200));
+        }
+    }
+}
+
+/* a figure's loop table entry */
+static void vd_fig_loop(int fig, int phrase,
+                        const uint8_t **data, int *nfr)
+{
+    switch (fig) {
+    case VDF_HER2: {
+        int li = phrase % WFR_NLOOPS;
+        *data = wfr_loops[li].data; *nfr = wfr_loops[li].frames;
+        break;
+    }
+    case VDF_HIM: {
+        int li = phrase % MFR_NLOOPS;
+        *data = mfr_loops[li].data; *nfr = mfr_loops[li].frames;
+        break;
+    }
+    case VDF_BEAVIS:
+        *data = bfr_loops[0].data; *nfr = bfr_loops[0].frames;
+        break;
+    case VDF_MOON:
+        *data = lfr_loops[0].data; *nfr = lfr_loops[0].frames;
+        break;
+    /* v34: the new blood — same per-phrase loop alternation,
+     * except the loop index also counts cycles: each new figure
+     * owns exactly one slot in the 14-phrase rotation, and a
+     * fixed slot's phrases all share a parity, so plain
+     * phrase % NLOOPS would pin one loop forever. */
+    case VDF_DUETL: {
+        int li = (phrase + phrase / 14) % DTL_NLOOPS;
+        *data = dtl_loops[li].data; *nfr = dtl_loops[li].frames;
+        break;
+    }
+    case VDF_DUETR: {
+        int li = (phrase + phrase / 14) % DTR_NLOOPS;
+        *data = dtr_loops[li].data; *nfr = dtr_loops[li].frames;
+        break;
+    }
+    case VDF_PAIRM: {
+        int li = (phrase + phrase / 14) % PAM_NLOOPS;
+        *data = pam_loops[li].data; *nfr = pam_loops[li].frames;
+        break;
+    }
+    case VDF_PAIRF: {
+        int li = (phrase + phrase / 14) % PAF_NLOOPS;
+        *data = paf_loops[li].data; *nfr = paf_loops[li].frames;
+        break;
+    }
+    case VDF_SOLOF: {
+        int li = (phrase + phrase / 14) % SFF_NLOOPS;
+        *data = sff_loops[li].data; *nfr = sff_loops[li].frames;
+        break;
+    }
+    /* the CLUB stage company: phrase-parity defaults — the CLUB
+     * renderer picks their loops by track energy and only falls
+     * back on these when it asks vd_fig_loop at all. */
+    case VDF_DJ:
+        *data = djf_loops[0].data; *nfr = djf_loops[0].frames;
+        break;
+    case VDF_PODIUML: {
+        int li = phrase % PDL_NLOOPS;
+        *data = pdl_loops[li].data; *nfr = pdl_loops[li].frames;
+        break;
+    }
+    case VDF_PODIUMR:
+        *data = pdr_loops[0].data; *nfr = pdr_loops[0].frames;
+        break;
+    case VDF_GLIDE: {
+        int li = (phrase + phrase / 14) % MWK_NLOOPS;
+        *data = mwk_loops[li].data; *nfr = mwk_loops[li].frames;
+        break;
+    }
+    case VDF_ROBOT: {
+        int li = (phrase + phrase / 14) % RBT_NLOOPS;
+        *data = rbt_loops[li].data; *nfr = rbt_loops[li].frames;
+        break;
+    }
+    case VDF_BREAK: {
+        int li = (phrase + phrase / 14) % BRK_NLOOPS;
+        *data = brk_loops[li].data; *nfr = brk_loops[li].frames;
+        break;
+    }
+    /* WF11: the new company — same per-phrase loop alternation
+     * as the rollout solos (their slots sit in the 22-phrase
+     * rotation; the /14 term is the house formula, kept). */
+    case VDF_SHUFFLE: {
+        int li = (phrase + phrase / 14) % SHF_NLOOPS;
+        *data = shf_loops[li].data; *nfr = shf_loops[li].frames;
+        break;
+    }
+    case VDF_CYBERGOTH: {
+        int li = (phrase + phrase / 14) % CYG_NLOOPS;
+        *data = cyg_loops[li].data; *nfr = cyg_loops[li].frames;
+        break;
+    }
+    case VDF_ZOMBIE: {
+        int li = (phrase + phrase / 14) % ZOM_NLOOPS;
+        *data = zom_loops[li].data; *nfr = zom_loops[li].frames;
+        break;
+    }
+    case VDF_FESTROBOT: {
+        int li = (phrase + phrase / 14) % FRB_NLOOPS;
+        *data = frb_loops[li].data; *nfr = frb_loops[li].frames;
+        break;
+    }
+    default: { /* VDF_HER */
+        int li = phrase % DFR_NLOOPS;
+        *data = dfr_loops[li].data; *nfr = dfr_loops[li].frames;
+        break;
+    }
+    }
+}
+
+/* ================================================================
+ * VIS rollout: THE MELD + fullscreen stick steering.
+ * Meld: on phrase cuts / chapter changes (and bass onsets) the
+ * staged instances' points are pulled toward the mean outline
+ * (translated to each instance's own centroid) before painting;
+ * 2 dim ghost outlines of the pulled points ride along. The pull
+ * is EXACTLY skipped when the effective env < 0.01, so the
+ * no-event path is bit-identical to the pre-rollout stage.
+ * Cost cap (the ORGANIC lesson): the pull is timed in the
+ * vis_goom_us pattern; an EMA over ~1500us thins (no ghosts,
+ * halved k), over ~3000us disables the pull for 30 frames.
+ * Steering: vis_idle_steer is called from ev_abs (assembler rep)
+ * BEFORE idle_on_input, only stores while idle_active; every
+ * application below is gated on idle_active and non-zero steer
+ * values, and idle_exit() zeroes the values.
+ * ================================================================ */
+static float vis_meld_env;            /* 0..1 event envelope */
+static float vis_meld_level = 0.8f;   /* per-scene scale, set by renderers */
+static int vis_meld_hold;             /* frames of hold before decay */
+static float vis_meld_prev_energy;
+static uint32_t vis_meld_us;          /* last pull cost, us */
+static float vis_meld_us_ema;
+static int vis_meld_disable;          /* frames of cost-cap disable left */
+static float vis_steer_lx, vis_steer_ly, vis_steer_rx, vis_steer_ry;
+static float vis_steer_zoom = 1.0f;   /* recomputed per stage/cats frame */
+static int vis_steer_pan;             /* px, recomputed per scene frame */
+static void vis_meld_trigger(float energy)
+{
+    float e = 0.45f + energy;
+    if (e > 1.0f) e = 1.0f;
+    if (e > vis_meld_env) vis_meld_env = e;
+    vis_meld_hold = 6;
+}
+static float vis_meld_eff(void)
+{
+    float e = vis_meld_env;
+    if (idle_active) {
+        /* wf12 s8: symmetric — right stick UP raises the meld, DOWN
+         * releases it (before WF12 down did nothing). */
+        float b = -vis_steer_ry;
+        e += b * 0.8f;
+    }
+    if (e < 0.0f) e = 0.0f;
+    if (e > 1.0f) e = 1.0f;
+    return e;
+}
+float vis_meld_env_now(void) { return vis_meld_eff(); }
+/* wf12 s8: step the VIS mode by d (wrapping) — the fullscreen
+ * D-pad L/R job. vis_mode_cycle() above is the +1 case. */
+static void vis_mode_step(int d)
+{
+    vis_mode = ((vis_mode + d) % VIS_NMODES + VIS_NMODES) % VIS_NMODES;
+    logmsg("vis: mode %s (step %+d)\n", vis_mode_names[vis_mode], d);
+}
+uint32_t vis_meld_us_now(void) { return vis_meld_us; }
+void vis_meld_probe_fire(float energy) { vis_meld_trigger(energy); }
+void vis_meld_probe_set(float e)
+{
+    if (e < 0.0f) e = 0.0f;
+    if (e > 1.0f) e = 1.0f;
+    vis_meld_env = e;
+    vis_meld_hold = 6;
+}
+static int vis_idle_steer(int axis, float norm)
+{
+    if (!idle_active) return 0;
+    if (axis < 0 || axis > 3) return 0;
+    if (norm < -1.0f) norm = -1.0f;
+    if (norm > 1.0f) norm = 1.0f;
+    if (axis == 0) vis_steer_lx = norm;
+    else if (axis == 1) vis_steer_ly = norm;
+    else if (axis == 2) vis_steer_rx = norm;
+    else vis_steer_ry = norm;
+    return 1;
+}
+/* Apply the meld to vd_ix/vd_iy for ni instances (figs may be
+ * NULL; used only for the single-instance afterimage fallback).
+ * Called after every instance's calc and BEFORE any paint. */
+static void vis_meld_apply(int ni, const int *figs, float energy)
+{
+    /* bass onset: a fast energy jump spikes the meld */
+    if (energy - vis_meld_prev_energy > 0.20f) vis_meld_trigger(energy);
+    vis_meld_prev_energy = energy;
+    if (vis_meld_hold > 0) vis_meld_hold--;
+    else {
+        vis_meld_env *= 0.94f;
+        if (vis_meld_env < 0.01f) vis_meld_env = 0.0f;
+    }
+    float eff = vis_meld_eff();
+    if (eff < 0.01f || ni <= 0) return;   /* no-event path: untouched, bit-identical */
+    if (vis_meld_disable > 0) { vis_meld_disable--; return; }
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int thin = (vis_meld_us_ema > 1500.0f) ? 1 : 0;
+    float k = 0.55f * eff * vis_meld_level * (thin ? 0.5f : 1.0f);
+    if (ni >= 2) {
+        static int mx[DFR_POINTS], my[DFR_POINTS];
+        int mcx = 0, mcy = 0, i, p;
+        for (p = 0; p < DFR_POINTS; p++) {
+            int sx = 0, sy = 0;
+            for (i = 0; i < ni; i++) { sx += vd_ix[i][p]; sy += vd_iy[i][p]; }
+            mx[p] = sx / ni; my[p] = sy / ni;
+            mcx += mx[p]; mcy += my[p];
+        }
+        mcx /= DFR_POINTS; mcy /= DFR_POINTS;
+        for (i = 0; i < ni; i++) {
+            int cx = 0, cy = 0;
+            for (p = 0; p < DFR_POINTS; p++) { cx += vd_ix[i][p]; cy += vd_iy[i][p]; }
+            cx /= DFR_POINTS; cy /= DFR_POINTS;
+            for (p = 0; p < DFR_POINTS; p++) {
+                int tx = mx[p] - mcx + cx, ty = my[p] - mcy + cy;
+                vd_ix[i][p] += (int)((float)(tx - vd_ix[i][p]) * k);
+                vd_iy[i][p] += (int)((float)(ty - vd_iy[i][p]) * k);
+            }
+        }
+    } else if (figs && figs[0] >= 0 && figs[0] < VDF_N && vd_fig_trail[figs[0]] > 0) {
+        int f = figs[0], p;
+        for (p = 0; p < DFR_POINTS; p++) {
+            vd_ix[0][p] += (int)((float)(vd_fig_tx[f][p] - vd_ix[0][p]) * k);
+            vd_iy[0][p] += (int)((float)(vd_fig_ty[f][p] - vd_iy[0][p]) * k);
+        }
+    }
+    /* wf12 s7: the sideways meld lean — RX biases the pull
+     * horizontally: every pulled point (and the ghost outlines
+     * drawn below from the same points) shifts by steer x eff,
+     * symmetric about centre. Exactly zero at centre steer: the
+     * branch is skipped and the path is the pre-WF12 one. The
+     * steer values themselves already die with idle (idle_exit
+     * zeroes them), like LX/LY/RY. */
+    if (idle_active && vis_steer_rx != 0.0f) {
+        int lean = (int)(vis_steer_rx * eff * 28.0f);
+        if (lean)
+            for (int i = 0; i < ni; i++)
+                for (int p = 0; p < DFR_POINTS; p++)
+                    vd_ix[i][p] += lean;
+    }
+    if (eff > 0.25f && !thin) {
+        uint16_t gc = r36s_vis_part_col(vis_dancer_part, 36 + (int)(eff * 50.0f));
+        for (int i = 0; i < ni; i++) {
+            vis_dancer_outline(vd_ix[i], vd_iy[i], DFR_POINTS, gc);
+            vis_dancer_outline(vd_ix[i], vd_iy[i], DFR_POINTS, dim565(gc));
+        }
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    vis_meld_us = (uint32_t)((t1.tv_sec - t0.tv_sec) * 1000000
+                             + (t1.tv_nsec - t0.tv_nsec) / 1000);
+    vis_meld_us_ema = (vis_meld_us_ema <= 0.0f) ? (float)vis_meld_us
+                      : vis_meld_us_ema * 0.9f + (float)vis_meld_us * 0.1f;
+    if (vis_meld_us_ema > 3000.0f) vis_meld_disable = 30;
+}
+
+/* ---- the stage: who dances this phrase, where, how big, under
+ * which treatment. The 15-phrase rotation (phrase = 16 beats; v36: 15th slot added,
+ * v34 extended the v31 10-phrase rotation — slots 0-4, 6-9 are
+ * the shipped map untouched, the new blood takes 5 and 10-13,
+ * HER 2's second solo moved 5 -> 12):
+ *   0 HER solo        1 HIM solo       2 HER 2 solo
+ *   3 DUET A          4 GUEST        5 SILHOUETTE DUET
+ *   6 DUET B          7 HIM solo
+ *   8 ENSEMBLE (event)   9 CHORUS / ZOOM (event, alternating)
+ *  10 SOLO-F (featured) 11 PAIR DUET  12 HER 2 solo
+ *  13 HER solo (bookend)
+ *  15 GLIDE featured solo   16 ROBOT featured solo   17 BREAK featured solo
+ *     (VIS rollout: the new traced figures, cx 320, S ~1.0, the
+ *     rotation's current treatment — the SOLOF slot-10 pattern.)
+ *  14 THE STAGE (v36: the CLUB stage comes home — the set, the
+ *     DJ at her booth and the podium dancers, staged big; the
+ *     rotation grows 14 -> 15 phrases to hold it. In v34's CLUB
+ *     tableau the DJ read poorly, buried behind the company
+ *     lead; here the trio IS the act and she is the tallest
+ *     figure on the stage — see vis_dancer_stage_tableau.)
+ * Duets: HER (slot 3) or HER 2 (slot 6) stage-left, HIM right,
+ * one shared scale and treatment — the pair are one act.
+ * Slot 5 is the silhouette duet as its source choreographed it:
+ * DUET-L dances from the top; DUET-R holds her statue pose for
+ * the phrase's first 96 ticks (the source's 2-second hold), then
+ * comes alive on a loop clock that starts when she wakes.
+ * Slot 11 is the conversation pair at source-true relative
+ * scale: PAIR-F at 0.85x PAIR-M's scale. In both new duets a
+ * MOIRE treatment lands on the larger figure only (the smaller
+ * takes OUTLINE) — the ensemble's MOIRE-to-largest rule.
+ * ENSEMBLE: the company together — HIM small upstage, HER 2
+ * mid-scale, HER large downstage — each under a DIFFERENT
+ * treatment (base + draw index + glitch swaps, mod 4, so at
+ * most one MOIRE at a time), and an odd swap count exchanges
+ * the upstage/downstage scales.
+ * SCALE MODEL ("zoomy"): every figure's scale breathes with
+ * the level envelope (x1 + 0.10*env); the ZOOM event grows its
+ * soloist across the phrase (x1.00 -> x1.35 of base, plus an
+ * env swell x1 + 0.15*env) and snaps back on the phrase cut. */
+/* v36: THE STAGE phrase's tableau — the CLUB trio on the
+ * DANCER stage, staged through the CLUB machinery
+ * (vis_club_stage_fig) at DANCER scales. The DJ is the tallest
+ * figure (S 1.05 against the podiums' 0.62, on the raised booth
+ * line) and there is no company lead in front of her — the two
+ * faults that buried her in v34's CLUB tableau. Loop choice
+ * mirrors the CLUB tableau's ears: the DJ throws her arms up on
+ * a HOOK peak, PODIUM-L steps to a busy LINE, PODIUM-R grooves
+ * while PERC speaks.
+ * max2framesfix (Ian): the DJ doubles — S 2.10, a main
+ * character. This tableau is the ONLY place she is staged at
+ * figure scale: it serves the DANCER and GOOMSTAGE modes (the
+ * shared vis_dancer_stage), and nothing else changes — CLUB
+ * shows the whole-stage actor, DANCEFLOOR has its own trio at
+ * its own scale. The anchoring is by construction: the calc
+ * plants the figure's base on FLOOR - lift at ANY scale, so
+ * her booth line stays planted as she grows. (The mini-viz
+ * preview downscales this same picture, so she is big there
+ * too while the stage phrase runs — the shared draw path,
+ * stated rather than hidden.) */
+static void vis_dancer_stage_tableau(float env, int phrase, uint32_t tick, int playing)
+{
+    vis_cast_update();   /* the cast's ears (the DANCER renderer does not run it) */
+    float hook = vc_l(VC_HOOK);
+    int dj_peak = (vc_raw[VC_HOOK] > 0.05f &&
+                   (hook > 0.40f || vc_o(VC_HOOK) > 0.55f));
+    vis_club_stage_fig(0, VDF_DJ, dj_peak ? 1 : 0, (float)CLUB_STG_DJ_CX, 2.10f,   /* max2framesfix: was 1.05 — the DJ at twice the scale */
+                       (float)(VIS_DANCER_FLOOR - CLUB_STG_BOOTH_Y),
+                       hook * 5.0f, env,
+                       r36s_vis_part_col(phrase % 6, 120 + (int)(env * 120.0f)),
+                       tick, playing);
+    float line = vc_l(VC_LINE);
+    int pdl = (line > 0.5f) ? 2 : (phrase & 1);
+    vis_club_stage_fig(1, VDF_PODIUML, pdl, (float)CLUB_STG_PDL_CX, 0.62f,
+                       (float)(VIS_DANCER_FLOOR - CLUB_STG_DECK_Y),
+                       env * 4.0f + line * 3.0f, env,
+                       r36s_vis_part_col(PART_LINE, 120 + (int)(env * 120.0f)),
+                       tick, playing);
+    float perc = vc_l(VC_PERC);
+    int pdr = (perc > 0.35f || vc_o(VC_PERC) > 0.5f) ? 0 : 1;
+    vis_club_stage_fig(2, VDF_PODIUMR, pdr, (float)CLUB_STG_PDR_CX, 0.62f,
+                       (float)(VIS_DANCER_FLOOR - CLUB_STG_DECK_Y),
+                       env * 4.0f + perc * 3.0f, env,
+                       r36s_vis_part_col(PART_PERC, 120 + (int)(env * 120.0f)),
+                       tick, playing);
+}
+
+static void vis_dancer_stage(float env, float energy, uint32_t tick, int playing)
+{
+    int phrase = (int)((tick / 24u) / 16u);
+    int slot = phrase % 22;   /* VIS rollout: 18 slots — 15 GLIDE, 16 ROBOT, 17 BREAK featured solos added; WF11: 22 — 18 SHUFFLE, 19 CYBERGOTH, 20 ZOMBIE, 21 FESTIVE ROBOT */
+    int cycle = phrase / 22;
+    float bounce = env * (3.0f + 7.0f * energy);
+    float sway = 6.0f * sinf((float)vis_dancer_frame * 0.01f);
+    float zb = 1.0f + 0.10f * env;             /* envelope breathing */
+    uint16_t rim = r36s_vis_part_col(vis_dancer_part, 120 + (int)(env * 120.0f));
+    struct { int fig, trt; float cx, S, lift; uint32_t toff; uint32_t tick; } inst[VD_MAX_INST];
+    int ni = 0, f, i, p;
+    switch (slot) {
+    case 0: case 13:
+        inst[ni++] = (typeof(inst[0])){ VDF_HER, vis_dancer_trt, 336.0f + sway, 1.45f * zb, 0.0f, 0 };
+        break;
+    case 1: case 7:
+        inst[ni++] = (typeof(inst[0])){ VDF_HIM, vis_dancer_trt, 336.0f + sway, 1.45f * zb, 0.0f, 0 };
+        break;
+    case 2: case 12:
+        inst[ni++] = (typeof(inst[0])){ VDF_HER2, vis_dancer_trt, 336.0f + sway, 1.45f * zb, 0.0f, 0 };
+        break;
+    case 5: { /* the SILHOUETTE DUET, with her statue entrance */
+        int trt_l = vis_dancer_trt, trt_r = vis_dancer_trt;
+        uint32_t ptick = tick % 384u;
+        uint32_t rtick = (ptick < 96u) ? (tick - ptick) : (tick - 96u);
+        if (vis_dancer_trt == VDTRT_MOIRE) trt_r = VDTRT_OUTLINE;
+        inst[ni++] = (typeof(inst[0])){ VDF_DUETL, trt_l, 198.0f + sway, 1.12f * zb, 0.0f, 0, 0 };
+        inst[ni++] = (typeof(inst[0])){ VDF_DUETR, trt_r, 448.0f + sway, 1.12f * zb, 0.0f, 0, rtick };
+        break;
+    }
+    case 10:
+        inst[ni++] = (typeof(inst[0])){ VDF_SOLOF, vis_dancer_trt, 336.0f + sway, 1.45f * zb, 0.0f, 0 };
+        break;
+    case 11: { /* the PAIR DUET — she at 0.85x his scale */
+        int trt_m = vis_dancer_trt, trt_f = vis_dancer_trt;
+        if (vis_dancer_trt == VDTRT_MOIRE) trt_f = VDTRT_OUTLINE;
+        inst[ni++] = (typeof(inst[0])){ VDF_PAIRM, trt_m, 198.0f + sway, 1.12f * zb, 0.0f, 0, 0 };
+        inst[ni++] = (typeof(inst[0])){ VDF_PAIRF, trt_f, 448.0f + sway, 1.12f * 0.85f * zb, 0.0f, 0, 0 };
+        break;
+    }
+    case 4:
+        /* the guest slot: the regular guest dances here — except
+         * once in four cycles, when the MOON GUEST takes it
+         * instead, OUTLINE only: an occasional treat. */
+        if (cycle % 4 == 3)
+            inst[ni++] = (typeof(inst[0])){ VDF_MOON, VDTRT_OUTLINE, 336.0f + sway, 1.45f * zb, 0.0f, 0 };
+        else
+            inst[ni++] = (typeof(inst[0])){ VDF_BEAVIS, vis_dancer_trt, 336.0f + sway, 1.45f * zb, 0.0f, 0 };
+        break;
+    case 3: case 6: {
+        int left = (slot == 3) ? VDF_HER : VDF_HER2;
+        inst[ni++] = (typeof(inst[0])){ left, vis_dancer_trt, 198.0f + sway, 1.12f * zb, 0.0f, 0 };
+        inst[ni++] = (typeof(inst[0])){ VDF_HIM, vis_dancer_trt, 448.0f + sway, 1.12f * zb, 0.0f, 0 };
+        break;
+    }
+    case 8: { /* ENSEMBLE — drawn upstage first */
+        float s_small = 0.74f, s_big = 1.38f;
+        int t_him, t_her2, t_her, big;
+        float sc_him, sc_her;
+        if (vd_ens_swaps & 1) { float t = s_small; s_small = s_big; s_big = t; }
+        t_him = (vis_dancer_trt + 0 + vd_ens_swaps) % VDTRT_N;
+        t_her2 = (vis_dancer_trt + 1 + vd_ens_swaps) % VDTRT_N;
+        t_her = (vis_dancer_trt + 2 + vd_ens_swaps) % VDTRT_N;
+        /* MOIRE always lands on the largest figure on stage
+         * (vis2 fix pass): the interference field's features are
+         * sized for a wide silhouette — on a narrow figure the
+         * rings stack into discrete coloured discs and the dancer
+         * dissolves into blobs (HER 2 at mid scale was the proof3
+         * casualty). The phrase's treatment SET is unchanged;
+         * only the assignment moves. HIM's scale is s_small,
+         * HER 2's is 1.02, HER's is s_big. */
+        sc_him = s_small; sc_her = s_big;
+        big = (sc_him >= 1.02f && sc_him >= sc_her) ? 0
+            : (sc_her >= 1.02f) ? 2 : 1;
+        if (big == 0 && t_him != VDTRT_MOIRE) {
+            if (t_her2 == VDTRT_MOIRE) { t_her2 = t_him; t_him = VDTRT_MOIRE; }
+            else if (t_her == VDTRT_MOIRE) { t_her = t_him; t_him = VDTRT_MOIRE; }
+        } else if (big == 1 && t_her2 != VDTRT_MOIRE) {
+            if (t_him == VDTRT_MOIRE) { t_him = t_her2; t_her2 = VDTRT_MOIRE; }
+            else if (t_her == VDTRT_MOIRE) { t_her = t_her2; t_her2 = VDTRT_MOIRE; }
+        } else if (big == 2 && t_her != VDTRT_MOIRE) {
+            if (t_him == VDTRT_MOIRE) { t_him = t_her; t_her = VDTRT_MOIRE; }
+            else if (t_her2 == VDTRT_MOIRE) { t_her2 = t_her; t_her = VDTRT_MOIRE; }
+        }
+        inst[ni++] = (typeof(inst[0])){ VDF_HIM, t_him, 330.0f + sway, s_small * zb, 30.0f, 0 };
+        inst[ni++] = (typeof(inst[0])){ VDF_HER2, t_her2, 452.0f + sway, 1.02f * zb, 6.0f, 0 };
+        inst[ni++] = (typeof(inst[0])){ VDF_HER, t_her, 208.0f + sway, s_big * zb, 0.0f, 0 };
+        break;
+    }
+    case 15:
+        inst[ni++] = (typeof(inst[0])){ VDF_GLIDE, vis_dancer_trt, 320.0f + sway, 1.0f * zb, 0.0f, 0 };
+        break;
+    case 16:
+        inst[ni++] = (typeof(inst[0])){ VDF_ROBOT, vis_dancer_trt, 320.0f + sway, 1.0f * zb, 0.0f, 0 };
+        break;
+    case 17:
+        inst[ni++] = (typeof(inst[0])){ VDF_BREAK, vis_dancer_trt, 320.0f + sway, 1.0f * zb, 0.0f, 0 };
+        break;
+    case 18:
+        inst[ni++] = (typeof(inst[0])){ VDF_SHUFFLE, vis_dancer_trt, 320.0f + sway, 1.0f * zb, 0.0f, 0 };
+        break;
+    case 19:
+        inst[ni++] = (typeof(inst[0])){ VDF_CYBERGOTH, vis_dancer_trt, 320.0f + sway, 1.0f * zb, 0.0f, 0 };
+        break;
+    case 20:
+        inst[ni++] = (typeof(inst[0])){ VDF_ZOMBIE, vis_dancer_trt, 320.0f + sway, 1.0f * zb, 0.0f, 0 };
+        break;
+    case 21:
+        inst[ni++] = (typeof(inst[0])){ VDF_FESTROBOT, vis_dancer_trt, 320.0f + sway, 1.0f * zb, 0.0f, 0 };
+        break;
+    case 14: /* v36: THE STAGE — painted in the paint phase below
+              * (the set + the CLUB tableau at DANCER scales); no
+              * inst[] entries. */
+        break;
+    default: /* slot 9: the alternating event */
+        if ((cycle & 1) == 0) { /* CHORUS: HER x5, staggered */
+            static const float cxs[VD_MAX_INST] = { 84.0f, 212.0f, 340.0f, 468.0f, 596.0f };
+            static const float scs[VD_MAX_INST] = { 0.72f, 0.88f, 1.00f, 0.88f, 0.72f };
+            for (i = 0; i < VD_MAX_INST; i++)
+                inst[ni++] = (typeof(inst[0])){ VDF_HER, vis_dancer_trt, cxs[i] + sway, scs[i] * 0.98f * zb, 0.0f, (uint32_t)(i * 8) };
+        } else { /* ZOOM: HIM grows across the phrase, snaps back */
+            float prog = (float)((tick / 24u) % 64u) / 64.0f;
+            float S = 1.45f * (1.0f + 0.35f * prog) * (1.0f + 0.15f * env);
+            inst[ni++] = (typeof(inst[0])){ VDF_HIM, vis_dancer_trt, 336.0f + sway, S, 0.0f, 0 };
+        }
+        break;
+    }
+
+    /* VIS rollout: fullscreen stick zoom (idle only; exactly 1.0 otherwise) */
+    vis_steer_zoom = idle_active ? (1.0f + 0.18f * (-vis_steer_ly)) : 1.0f;
+    if (idle_active && vis_steer_ly != 0.0f)
+        for (i = 0; i < ni; i++) inst[i].S *= vis_steer_zoom;
+
+    /* afterimages first: each figure's outgoing outline, fading */
+    for (f = 0; f < VDF_N; f++) {
+        if (vd_fig_trail[f] > 0) {
+            vis_dancer_outline(vd_fig_tx[f], vd_fig_ty[f], DFR_POINTS,
+                               r36s_vis_part_col(vis_dancer_part, 24 + vd_fig_trail[f] * 7));
+            vd_fig_trail[f]--;
+        }
+    }
+    /* v36: THE STAGE phrase paints here — the set first, then
+     * the trio over it (the CLUB tableau's own order). */
+    if (slot == 14) {
+        vis_club_set_draw();
+        vis_dancer_stage_tableau(env, phrase, tick, playing);
+        vis_meld_apply(0, NULL, energy);
+        vd_inst_n = 0;
+        if (vis_dancer_glitch > 0) vis_dancer_glitch--;
+        return;
+    }
+    /* the instances, in draw order; the first instance of each
+     * figure becomes its primary (the afterimage source) */
+    for (i = 0; i < ni; i++) {
+        const uint8_t *data; int nfr;
+        vd_fig_loop(inst[i].fig, phrase, &data, &nfr);
+        vis_dancer_calc(i, data, nfr, inst[i].tick ? inst[i].tick : tick,
+                        playing, inst[i].cx, inst[i].S,
+                        bounce, inst[i].lift, inst[i].toff);
+        if (i == 0) {
+            /* v29e's lead layers ride the lead instance: the
+             * DATAMOSH SMEAR bookkeeping, the smear drag and the
+             * RGB SPLIT fringes, drawn under the body exactly as
+             * vis_dancer_lead drew them (the afterimages already
+             * went down above). The smear tracks one figure: a
+             * new lead resets it, so a cut never drags a stranger's
+             * outline across the stage. */
+            if (inst[0].fig != vd_smear_fig) {
+                vd_smear_fig = inst[0].fig;
+                vis_dancer_prev_cx = -1;
+                vis_dancer_smear_age = 0;
+            }
+            vis_dancer_smear_update(vd_ix[0], vd_iy[0]);
+            if (vis_dancer_smear_age > 0) {
+                int mvx = vis_dancer_cur_cx - vis_dancer_smear_cx;
+                int mvy = vis_dancer_cur_cy - vis_dancer_smear_cy;
+                for (int s = 3; s >= 1; s--) {
+                    int ox[DFR_POINTS], oy[DFR_POINTS];
+                    int bright = (30 + vis_dancer_smear_age * 12) * s / 3;
+                    for (p = 0; p < DFR_POINTS; p++) {
+                        ox[p] = vis_dancer_smear_x[p] + mvx * s / 4;
+                        oy[p] = vis_dancer_smear_y[p] + mvy * s / 4;
+                    }
+                    vis_dancer_outline(ox, oy, DFR_POINTS,
+                                       r36s_vis_part_col(vis_dancer_part, bright));
+                }
+                vis_dancer_smear_age--;
+            }
+            vis_dancer_rgb_dx = vis_dancer_rgb_offset();
+            if (vis_dancer_rgb_dx > 0) {
+                int ox[DFR_POINTS], oy[DFR_POINTS];
+                for (p = 0; p < DFR_POINTS; p++) { ox[p] = vd_ix[0][p] - vis_dancer_rgb_dx; oy[p] = vd_iy[0][p]; }
+                vis_dancer_outline(ox, oy, DFR_POINTS, r36s_vis_part_col((vis_dancer_part + 2) % 6, 170));
+                for (p = 0; p < DFR_POINTS; p++) { ox[p] = vd_ix[0][p] + vis_dancer_rgb_dx; }
+                vis_dancer_outline(ox, oy, DFR_POINTS, r36s_vis_part_col((vis_dancer_part + 4) % 6, 170));
+            }
+        }
+    }
+    /* VIS rollout: THE MELD — all instances' points are in, pull
+     * them toward the mean outline before any paint. */
+    {
+        int mfigs[VD_MAX_INST];
+        for (i = 0; i < ni; i++) mfigs[i] = inst[i].fig;
+        vis_meld_apply(ni, mfigs, energy);
+    }
+    for (i = 0; i < ni; i++) {
+        vis_dancer_paint(vd_ix[i], vd_iy[i], inst[i].trt, env, rim, (int)inst[i].cx);
+        {
+            int seen = 0;
+            for (int q = 0; q < i; q++) if (inst[q].fig == inst[i].fig) seen = 1;
+            if (!seen) {
+                for (p = 0; p < DFR_POINTS; p++) {
+                    vd_fig_x[inst[i].fig][p] = vd_ix[i][p];
+                    vd_fig_y[inst[i].fig][p] = vd_iy[i][p];
+                }
+                vd_fig_init[inst[i].fig] = 1;
+            }
+        }
+    }
+    vd_inst_n = ni;
+    if (vis_dancer_glitch > 0) vis_dancer_glitch--;
+}
+
+/* ---- vis2 prototype test hooks (test_evdev.c drives the cast
+ * through these; the cast's statics stay private). Figure ids
+ * match the VDF_* enum above: 0 HER, 1 HER 2, 2 HIM, 3 BEAVIS,
+ * 4 MOON, 5 DUET-L, 6 DUET-R, 7 PAIR-M, 8 PAIR-F, 9 SOLO-F,
+ * 10 DJ, 11 PODIUM-L, 12 PODIUM-R, 13 GLIDE, 14 ROBOT, 15 BREAK,
+ * 16 SHUFFLE, 17 CYBERGOTH, 18 ZOMBIE, 19 FESTIVE ROBOT. */
+int vis_dancer_probe_loops(int fig, int li, const uint8_t **data, int *nfr)
+{
+    const uint8_t *d; int n;
+    if (li < 0) return -1;
+    switch (fig) {
+    case VDF_HER:
+        if (li >= DFR_NLOOPS) return -1;
+        d = dfr_loops[li].data; n = dfr_loops[li].frames; break;
+    case VDF_HER2:
+        if (li >= WFR_NLOOPS) return -1;
+        d = wfr_loops[li].data; n = wfr_loops[li].frames; break;
+    case VDF_HIM:
+        if (li >= MFR_NLOOPS) return -1;
+        d = mfr_loops[li].data; n = mfr_loops[li].frames; break;
+    case VDF_BEAVIS:
+        if (li >= BFR_NLOOPS) return -1;
+        d = bfr_loops[li].data; n = bfr_loops[li].frames; break;
+    case VDF_MOON:
+        if (li >= LFR_NLOOPS) return -1;
+        d = lfr_loops[li].data; n = lfr_loops[li].frames; break;
+    case VDF_DUETL:
+        if (li >= DTL_NLOOPS) return -1;
+        d = dtl_loops[li].data; n = dtl_loops[li].frames; break;
+    case VDF_DUETR:
+        if (li >= DTR_NLOOPS) return -1;
+        d = dtr_loops[li].data; n = dtr_loops[li].frames; break;
+    case VDF_PAIRM:
+        if (li >= PAM_NLOOPS) return -1;
+        d = pam_loops[li].data; n = pam_loops[li].frames; break;
+    case VDF_PAIRF:
+        if (li >= PAF_NLOOPS) return -1;
+        d = paf_loops[li].data; n = paf_loops[li].frames; break;
+    case VDF_SOLOF:
+        if (li >= SFF_NLOOPS) return -1;
+        d = sff_loops[li].data; n = sff_loops[li].frames; break;
+    case VDF_DJ:
+        if (li >= DJF_NLOOPS) return -1;
+        d = djf_loops[li].data; n = djf_loops[li].frames; break;
+    case VDF_PODIUML:
+        if (li >= PDL_NLOOPS) return -1;
+        d = pdl_loops[li].data; n = pdl_loops[li].frames; break;
+    case VDF_PODIUMR:
+        if (li >= PDR_NLOOPS) return -1;
+        d = pdr_loops[li].data; n = pdr_loops[li].frames; break;
+    case VDF_GLIDE:
+        if (li >= MWK_NLOOPS) return -1;
+        d = mwk_loops[li].data; n = mwk_loops[li].frames; break;
+    case VDF_ROBOT:
+        if (li >= RBT_NLOOPS) return -1;
+        d = rbt_loops[li].data; n = rbt_loops[li].frames; break;
+    case VDF_BREAK:
+        if (li >= BRK_NLOOPS) return -1;
+        d = brk_loops[li].data; n = brk_loops[li].frames; break;
+    case VDF_SHUFFLE:
+        if (li >= SHF_NLOOPS) return -1;
+        d = shf_loops[li].data; n = shf_loops[li].frames; break;
+    case VDF_CYBERGOTH:
+        if (li >= CYG_NLOOPS) return -1;
+        d = cyg_loops[li].data; n = cyg_loops[li].frames; break;
+    case VDF_ZOMBIE:
+        if (li >= ZOM_NLOOPS) return -1;
+        d = zom_loops[li].data; n = zom_loops[li].frames; break;
+    case VDF_FESTROBOT:
+        if (li >= FRB_NLOOPS) return -1;
+        d = frb_loops[li].data; n = frb_loops[li].frames; break;
+    default:
+        return -1;
+    }
+    if (data) *data = d;
+    if (nfr) *nfr = n;
+    return 1;
+}
+int vis_dancer_probe_fig(int fig, int *cx, int *h)
+{
+    if (fig < 0 || fig >= VDF_N || !vd_fig_init[fig]) return 0;
+    int sx = 0, a = 9999, b = -1;
+    for (int p = 0; p < DFR_POINTS; p++) {
+        sx += vd_fig_x[fig][p];
+        if (vd_fig_y[fig][p] < a) a = vd_fig_y[fig][p];
+        if (vd_fig_y[fig][p] > b) b = vd_fig_y[fig][p];
+    }
+    if (cx) *cx = sx / DFR_POINTS;
+    if (h) *h = b - a;
+    return 1;
+}
+int vis_dancer_probe_inst(int inst, int *x0, int *x1)
+{
+    if (inst < 0 || inst >= vd_inst_n) return 0;
+    int a = 9999, b = -1;
+    for (int p = 0; p < DFR_POINTS; p++) {
+        if (vd_ix[inst][p] < a) a = vd_ix[inst][p];
+        if (vd_ix[inst][p] > b) b = vd_ix[inst][p];
+    }
+    if (x0) *x0 = a;
+    if (x1) *x1 = b;
+    return 1;
+}
+void vis_dancer_probe_reset(void)
+{
+    for (int f = 0; f < VDF_N; f++) vd_fig_init[f] = 0;
+    vis_dancer_trt = VDTRT_SOLID;
+}
+/* v33: test hooks for the GOOM FILL treatment — force the lead's
+ * treatment, and read how many 2x2 blocks the last goomfill
+ * painted (proof the fill engaged, not just the fallback). */
+void vis_dancer_probe_set_trt(int t) { vis_dancer_trt = t; }
+int vis_dancer_probe_goom_blocks(void) { return vis_dancer_goom_blocks; }
+
+/* ================================================================
+ * v34: the CLUB stage — the tableau and the conversation,
+ * defined here with the cast headers (vis_render_club calls the
+ * hooks declared at the top of the cast section).
+ * ================================================================ */
+const uint8_t *vis_club_set_outline(int *n)
+{
+    if (n) *n = STG_POINTS;
+    return &stg_outline[0][0];
+}
+
+/* tableau staging record (tests): intended baselines + centres */
+static int club_tab_base[VDF_N], club_tab_cx[VDF_N], club_tab_loop[VDF_N];
+
+static void vis_club_stage_fig(int slot, int fig, int li, float cx, float S,
+                               float lift, float bounce, float env,
+                               uint16_t rim, uint32_t tick, int playing)
+{
+    const uint8_t *data; int nfr, p;
+    if (vis_dancer_probe_loops(fig, li, &data, &nfr) < 0) return;
+    vis_dancer_calc(slot, data, nfr, tick, playing, cx, S, bounce, lift, 0);
+    vis_dancer_paint(vd_ix[slot], vd_iy[slot], VDTRT_SOLID, env, rim, (int)cx);
+    for (p = 0; p < DFR_POINTS; p++) {
+        vd_fig_x[fig][p] = vd_ix[slot][p];
+        vd_fig_y[fig][p] = vd_iy[slot][p];
+    }
+    vd_fig_init[fig] = 1;
+    club_tab_base[fig] = (int)((float)VIS_DANCER_FLOOR - lift);
+    club_tab_cx[fig] = (int)cx;
+    club_tab_loop[fig] = li;
+}
+
+/* ---- the conversation: a one-shot routine. The pair performs
+ * their exchange (pair_conv_frames.h: Point -> Answer ->
+ * Presentation -> Squat -> Answer; 57 frames over 288 ticks =
+ * 12 beats) while the club watches. Occasional by design: a
+ * HOOK entry starts it whenever the cooldown has passed; a
+ * chapter change is the backstop (and additionally waits for a
+ * prior run or phrase 24, so a hook-less set still sees it —
+ * eventually, not often). A 4-phrase cooldown follows every
+ * run. The DJ's duck passage is NOT in this data and never will
+ * be: it fragmented in every extraction (DUET-SOURCE.md). ---- */
+#define CLUB_CONV_TICKS 288.0f
+static int club_conv_active, club_conv_frame = -1, club_conv_runs;
+static float club_conv_prog;
+static uint32_t club_conv_last_tick;
+static int club_conv_cool_until;
+/* v35: the pair plays ONE venue at a time — CLUB and the DESERT
+ * restaging share this gate: the beat tick at which the pair
+ * last finished in the OTHER venue (and which venue it was).
+ * A venue's own cooldown is its own business (CLUB keeps its
+ * 4 phrases); the tour gate only stops the pair being booked
+ * across town within 8 phrases of a show, and never while the
+ * other venue has them on stage. */
+static uint32_t pair_tour_last_end;
+static int pair_tour_last_venue;   /* 1 = CLUB, 2 = DESERT */
+/* v36: the dance-off's courtesy — is the conversation on? */
+static int vis_club_v34_conv_update(uint32_t tick, int playing, int phrase)
+{
+    if (club_conv_active) {
+        if (playing) club_conv_prog += (float)(tick - club_conv_last_tick);
+        if (club_conv_prog >= CLUB_CONV_TICKS) {
+            club_conv_active = 0;
+            club_conv_frame = -1;
+            club_conv_runs++;
+            club_conv_cool_until = phrase + 4;
+            pair_tour_last_end = tick;   /* v35: the pair played CLUB */
+            pair_tour_last_venue = 1;
+        } else {
+            club_conv_frame = (int)(club_conv_prog / CLUB_CONV_TICKS * (float)PCV_FRAMES);
+        }
+    } else if (phrase >= club_conv_cool_until && !vis_desert_conv_on() &&
+               (pair_tour_last_venue != 2 || tick - pair_tour_last_end >= 3072u) &&
+               (vc_hook_edge ||
+                (vc_chapter_edge && (club_conv_runs > 0 || phrase >= 24)))) {
+        club_conv_active = 1;
+        club_conv_prog = 0.0f;
+        club_conv_frame = 0;
+    }
+    club_conv_last_tick = tick;
+    return club_conv_active;
+}
+
+/* one-shot morph: like vis_dancer_calc but the frame position
+ * is the caller's and the sequence never wraps. */
+static void vis_conv_calc(int inst, const uint8_t *data, float fpos,
+                          float cx, float S, float bounce, float lift)
+{
+    int k0 = (int)fpos, k1;
+    float fr;
+    if (k0 < 0) k0 = 0;
+    if (k0 > PCV_FRAMES - 1) k0 = PCV_FRAMES - 1;
+    fr = fpos - (float)k0;
+    if (fr < 0.0f) fr = 0.0f;
+    if (fr > 1.0f) fr = 1.0f;
+    k1 = (k0 + 1 < PCV_FRAMES) ? k0 + 1 : k0;
+    for (int p = 0; p < DFR_POINTS; p++) {
+        const uint8_t *a = data + (k0 * DFR_POINTS + p) * 2;
+        const uint8_t *b = data + (k1 * DFR_POINTS + p) * 2;
+        float bx = (float)a[1] + ((float)b[1] - (float)a[1]) * fr;
+        float by = (float)a[0] + ((float)b[0] - (float)a[0]) * fr;
+        vd_ix[inst][p] = (int)(cx + (bx - (float)DFR_BOX_W * 0.5f) * S);
+        vd_iy[inst][p] = (int)((float)VIS_DANCER_FLOOR - lift
+                               - ((float)(DFR_BOX_H - 1) - by) * S - bounce);
+    }
+}
+
+static void vis_club_v34_conv_draw(float env, float bounce)
+{
+    float fpos = club_conv_prog / CLUB_CONV_TICKS * (float)PCV_FRAMES;
+    uint16_t rim = r36s_vis_part_col(vis_dancer_part, 120 + (int)(env * 120.0f));
+    int p;
+    vis_conv_calc(0, &pcvm_conv[0][0][0], fpos, 238.0f, 0.98f, bounce, -6.0f);
+    vis_dancer_paint(vd_ix[0], vd_iy[0], VDTRT_SOLID, env, rim, 238);
+    if (club_conv_prog < 24.0f)   /* the entry flash, on him */
+        vis_dancer_outline(vd_ix[0], vd_iy[0], DFR_POINTS, vis_hsv(0, 0, 255));
+    for (p = 0; p < DFR_POINTS; p++) {
+        vd_fig_x[VDF_PAIRM][p] = vd_ix[0][p];
+        vd_fig_y[VDF_PAIRM][p] = vd_iy[0][p];
+    }
+    vd_fig_init[VDF_PAIRM] = 1;
+    vis_conv_calc(1, &pcvf_conv[0][0][0], fpos, 402.0f, 0.98f * 0.85f, bounce, -6.0f);
+    vis_dancer_paint(vd_ix[1], vd_iy[1], VDTRT_SOLID, env, rim, 402);
+    for (p = 0; p < DFR_POINTS; p++) {
+        vd_fig_x[VDF_PAIRF][p] = vd_ix[1][p];
+        vd_fig_y[VDF_PAIRF][p] = vd_iy[1][p];
+    }
+    vd_fig_init[VDF_PAIRF] = 1;
+    club_head_turn = 48;   /* the crowd watches the exchange */
+}
+
+/* v34 test hooks: the stage transform, the tableau placements,
+ * and the conversation's state. */
+int vis_club_probe_stage(int *deck_y, int *booth_y)
+{
+    if (deck_y) *deck_y = CLUB_STG_DECK_Y;
+    if (booth_y) *booth_y = CLUB_STG_BOOTH_Y;
+    return 1;
+}
+int vis_club_probe_tableau(int fig, int *base, int *cx)
+{
+    if (fig != VDF_DJ && fig != VDF_PODIUML && fig != VDF_PODIUMR) return 0;
+    if (!vd_fig_init[fig]) return 0;
+    if (base) *base = club_tab_base[fig];
+    if (cx) *cx = club_tab_cx[fig];
+    return 1;
+}
+int vis_club_probe_conv(void) { return club_conv_active ? club_conv_frame : -1; }
+int vis_club_probe_conv_runs(void) { return club_conv_runs; }
+int vis_club_probe_tableau_loop(int fig)
+{
+    if (fig != VDF_DJ && fig != VDF_PODIUML && fig != VDF_PODIUMR) return -1;
+    if (!vd_fig_init[fig]) return -1;
+    return club_tab_loop[fig];
+}
+
+/* ================================================================
+ * v35 (SCENE STORIES): the portable actor visit + the DESERT
+ * restaging of the conversation.
+ * ================================================================ */
+#define VIS_VISIT_TICKS 384.0f   /* one phrase: 16 beats */
+
+/* ---- the conversation, restaged in the DESERT: the pair's
+ * one-shot at the base of the near dune, in desert light. Same
+ * rarity discipline as CLUB, an 8-phrase cooldown of its own,
+ * and the shared pair gate — one venue at a time. The camel,
+ * if its crossing brings it near, pauses and watches (the
+ * desert renderer holds it while this runs). ---- */
+#define DESERT_CONV_TICKS 288.0f
+static int desert_conv_active, desert_conv_frame = -1;
+
+
+
+
+static int vis_desert_conv_on(void) { return desert_conv_active; }
+int vis_desert_probe_conv(void) { return desert_conv_active ? desert_conv_frame : -1; }
+
+/* v35: the cast's phrase cut, shared by the DANCER and GOOMSTAGE
+ * modes so the company's clock is one clock whichever stage it
+ * dances on: the rim colour's part advances, every figure's
+ * outgoing outline is snapshotted as a fading afterimage, the
+ * ensemble's swaps reset, the treatment advances and the cut
+ * glitches. (The FK figure's own phrase business — the pose
+ * swap, the spin — stays in vis_render_dancer.) */
+static void vis_dancer_phrase_cut(void)
+{
+    int i;
+    vis_dancer_part = (vis_dancer_part + 1) % 6;
+    for (int f = 0; f < VDF_N; f++) {
+        if (vd_fig_init[f]) {
+            for (i = 0; i < DFR_POINTS; i++) {
+                vd_fig_tx[f][i] = vd_fig_x[f][i];
+                vd_fig_ty[f][i] = vd_fig_y[f][i];
+            }
+            vd_fig_trail[f] = 8;
+        }
+    }
+    vd_ens_swaps = 0;
+    vis_dancer_trt = (vis_dancer_trt + 1) % VDTRT_N;
+    vis_dancer_glitch_start();
+    vis_meld_trigger(vis_dancer_energy);   /* VIS rollout: phrase cuts fire the meld */
+}
+
+/* v35: the halo gobo — the WARP logo as an SD asset
+ * (plates/warp_logo.png beside the theme plates), loaded once,
+ * lazily, with the plates' own fallback: if the file is absent
+ * or unreadable the halo renders exactly as it always has.
+ * The art is downsampled once into a fixed 168x117 RGB565
+ * buffer (the size it is drawn at, inside the halo's inner
+ * disc). */
+#define VIS_LOGO_W 168
+#define VIS_LOGO_H 117
+static uint16_t vis_logo_px[VIS_LOGO_W * VIS_LOGO_H];
+static int vis_logo_state;   /* 0 untried, 1 loaded, -1 absent */
+static void vis_logo_load(void)
+{
+    char path[640];
+    int w = 0, h = 0, n = 0;
+    unsigned char *img;
+    vis_logo_state = -1;
+    snprintf(path, sizeof path, "%s/plates/warp_logo.png", store_dir);
+    img = stbi_load(path, &w, &h, &n, 3);
+    if (!img) {
+        logmsg("vis: %s — %s (the halo stays stock)\n", path, stbi_failure_reason());
+        return;
+    }
+    for (int y = 0; y < VIS_LOGO_H; y++)
+        for (int x = 0; x < VIS_LOGO_W; x++) {
+            const unsigned char *p = img + ((size_t)(y * h / VIS_LOGO_H) * w + (x * w / VIS_LOGO_W)) * 3;
+            vis_logo_px[y * VIS_LOGO_W + x] = C565(p[0], p[1], p[2]);
+        }
+    stbi_image_free(img);
+    vis_logo_state = 1;
+    logmsg("vis: %s loaded (%dx%d, drawn %dx%d on the halo)\n", path, w, h, VIS_LOGO_W, VIS_LOGO_H);
+}
+/* the gobo itself: the logo projected onto the inner disc —
+ * the art's black is the stencil's mask (the disc colour shows
+ * through it), the art's bright colours land at backdrop
+ * brightness, breathing with the same pulse that drives the
+ * inner disc's value (v_in, 30..76). Circular-clipped to the
+ * disc; the dancers draw over it, in front, as always. */
+static void vis_logo_gobo(int cx, int cy, uint16_t disc, int v_in)
+{
+    float sc = (float)v_in / 64.0f;
+    int x0 = cx - VIS_LOGO_W / 2, y0 = cy - VIS_LOGO_H / 2;
+    int dr = (disc >> 11) & 31, dg = (disc >> 5) & 63, db = disc & 31;
+    for (int y = 0; y < VIS_LOGO_H; y++) {
+        int sy = y0 + y;
+        if (sy < 0 || sy > 479) continue;
+        int dy = sy - cy;
+        for (int x = 0; x < VIS_LOGO_W; x++) {
+            int sx = x0 + x;
+            if (sx < 0 || sx > 639) continue;
+            int dx = sx - cx;
+            if (dx * dx + dy * dy > 88 * 88) continue;
+            uint16_t lp = vis_logo_px[y * VIS_LOGO_W + x];
+            int lr = (lp >> 11) & 31, lg = (lp >> 5) & 63, lb = lp & 31;
+            float kr = (float)lr / 31.0f, kg = (float)lg / 63.0f, kb = (float)lb / 31.0f;
+            float k = kr > kg ? kr : kg;   /* the stencil: brightest channel wins */
+            if (kb > k) k = kb;
+            if (k <= 0.0f) continue;       /* mask black: the disc stands */
+            int r = dr + (int)(((float)lr * sc - (float)dr) * k);
+            int g = dg + (int)(((float)lg * sc - (float)dg) * k);
+            int b = db + (int)(((float)lb * sc - (float)db) * k);
+            if (r < 0) r = 0; if (r > 31) r = 31;
+            if (g < 0) g = 0; if (g > 63) g = 63;
+            if (b < 0) b = 0; if (b > 31) b = 31;
+            frame640[sy * 640 + sx] = (uint16_t)((r << 11) | (g << 5) | b);
+        }
+    }
+}
+
+static void vis_render_dancer(float env, int beat)
+{
+    const float D2R = (float)M_PI / 180.0f;
+    uint32_t tick = r36s_beat_tick();
+    int beatcount = (int)(tick / 24u);
+    float phase = (float)(tick % 24u) / 24.0f;         /* 0..1 through the beat */
+    float level = vis_level();
+    float bass = (vis_bar[0] + vis_bar[1] + vis_bar[2] + vis_bar[3]) * 0.25f;
+    float hat = (vis_bar[19] + vis_bar[20] + vis_bar[21] + vis_bar[22] + vis_bar[23]) * 0.2f;
+    int playing = ps_playing();
+    int i;
+
+    if (!vis_dancer_init) {
+        vis_dancer_init = 1;
+        vis_dancer_cur = vis_dancer_tgt = vis_dposes[VDP_GROOVE];
+        vis_dancer_back_pending = vis_dposes[VDP_GROOVE];
+    }
+    vis_dancer_frame++;
+
+    /* --- energy: the smoothed level; a stopped engine idles --- */
+    {
+        float tgt_e = playing ? level * 1.9f : 0.07f;
+        if (tgt_e > 1.0f) tgt_e = 1.0f;
+        vis_dancer_energy += (tgt_e - vis_dancer_energy) * 0.05f;
+    }
+    float energy = vis_dancer_energy;
+    float amp = 0.35f + 0.65f * energy;                /* overlay amplitude */
+
+    /* --- chapter change: spin + a fresh pose --- */
+    {
+        int chap = -1;
+        r36s_expect("chapter", &chap);
+        if (vis_dancer_last_chapter < 0) vis_dancer_last_chapter = chap;
+        else if (chap != vis_dancer_last_chapter) {
+            vis_dancer_last_chapter = chap;
+            if (vis_dancer_spin < 0.0f) vis_dancer_spin = 0.0f;
+            vis_dancer_pick();
+            vis_dancer_glitch_start();          /* the lead tears on a chapter cut */
+        }
+    }
+
+    /* --- the scheduler, on the beat --- */
+    if (beat && playing) {
+        int bar = beatcount / 4;
+        if (vis_dancer_last_bar < 0) vis_dancer_last_bar = bar;
+        if (bar != vis_dancer_last_bar) {
+            vis_dancer_last_bar = bar;
+            if (bar % 4 == 0) {                        /* phrase boundary */
+                /* backing dancer: the pending pose becomes active
+                 * (it dances a phrase behind the lead); pick next. */
+                vis_dancer_tgt = vis_dancer_back_pending;
+                if ((vis_dancer_rand() % 100u) < 85u) vis_dancer_pick();
+                /* the cast's cut (v35: shared with GOOMSTAGE —
+                 * see vis_dancer_phrase_cut). */
+                vis_dancer_phrase_cut();
+                if (energy > 0.55f && vis_dancer_spin < 0.0f
+                    && (vis_dancer_rand() % 100u) < 30u)
+                    vis_dancer_spin = 0.0f;
+            }
+        }
+        /* a bass-heavy last beat of the bar arms a fill jump */
+        if (beatcount % 4 == 3 && bass > 0.72f) vis_dancer_jump_pending = 1;
+        if (vis_dancer_jump_pending && vis_dancer_jump < 0.0f && energy > 0.4f) {
+            vis_dancer_jump = 0.0f;
+            vis_dancer_jump_pending = 0;
+            vis_dancer_glitch_start();          /* fills tear the lead, briefly */
+        }
+        /* rare tears on high-energy peaks */
+        if (energy > 0.8f && (vis_dancer_rand() % 100u) < 6u)
+            vis_dancer_glitch_start();
+    }
+
+    /* --- ease toward the pose (the SOTA morph) --- */
+    vis_dancer_ease(&vis_dancer_cur, &vis_dancer_tgt, 0.30f);
+    struct vis_dpose p = vis_dancer_cur;
+
+    /* --- continuous overlays on the beat phase --- */
+    float w2 = 2.0f * (float)M_PI * phase;
+    p.lean   += 3.0f * sinf(w2) * amp;
+    p.pelvis += 4.0f * sinf(w2) * amp;
+    p.head   += 7.0f * env + 2.0f * sinf(2.0f * w2);
+    {
+        float swing = 9.0f * sinf(w2) * amp;
+        p.sh_l += swing;
+        p.sh_r -= swing;
+        float shim = hat * 16.0f * sinf(2.0f * w2);
+        p.el_l += shim;
+        p.el_r -= shim;
+    }
+    float lift = sinf((float)M_PI * phase);            /* peaks mid-beat */
+    if (beatcount % 2 == 0) { p.knee_l += 15.0f * lift * amp; p.hip_l += 6.0f * lift * amp; }
+    else                    { p.knee_r += 15.0f * lift * amp; p.hip_r += 6.0f * lift * amp; }
+    p.knee_l += env * 6.0f;
+    p.knee_r += env * 6.0f;
+    p.knee_l += p.crouch * 34.0f;
+    p.knee_r += p.crouch * 34.0f;
+
+    /* --- spin / jump envelopes --- */
+    float squash = vis_dancer_face;
+    if (vis_dancer_spin >= 0.0f) {
+        vis_dancer_spin += 1.0f / 9.0f;
+        if (vis_dancer_spin >= 1.0f) {
+            vis_dancer_spin = -1.0f;
+            vis_dancer_face = -vis_dancer_face;
+            squash = vis_dancer_face;
+        } else {
+            squash = vis_dancer_face * cosf(vis_dancer_spin * (float)M_PI);
+        }
+    }
+    float jump_y = 0.0f, jump_bell = 0.0f;
+    if (vis_dancer_jump >= 0.0f) {
+        vis_dancer_jump += 1.0f / 10.0f;
+        if (vis_dancer_jump >= 1.0f) vis_dancer_jump = -1.0f;
+        else {
+            jump_bell = sinf(vis_dancer_jump * (float)M_PI);
+            jump_y = jump_bell * (24.0f + 26.0f * energy);
+            p.sh_l += (150.0f - p.sh_l) * jump_bell * 0.8f;
+            p.sh_r += (150.0f - p.sh_r) * jump_bell * 0.8f;
+            p.knee_l += jump_bell * 26.0f;
+            p.knee_r += jump_bell * 26.0f;
+        }
+    }
+
+    /* --- forward kinematics --- */
+    enum { HC, NK, HD, SL, EL, WL, SR, ER, WR, PL, KL, AL, PR, KR, AR, NJ };
+    int jx[NJ], jy[NJ];
+    float hx = 320.0f + 12.0f * sinf(vis_dancer_frame * 0.008f);
+    float hy = VIS_DANCER_FLOOR - 96.0f + p.crouch * 12.0f
+             + env * (3.0f + 7.0f * energy) - jump_y;
+    float sl = sinf(p.lean * D2R), cl = cosf(p.lean * D2R);
+    float sp = sinf(p.pelvis * D2R), cp = cosf(p.pelvis * D2R);
+    jx[HC] = (int)hx; jy[HC] = (int)hy;
+    jx[PL] = (int)(hx - cp * 11.0f); jy[PL] = (int)(hy - sp * 11.0f);
+    jx[PR] = (int)(hx + cp * 11.0f); jy[PR] = (int)(hy + sp * 11.0f);
+    jx[NK] = (int)(hx + sl * 62.0f); jy[NK] = (int)(hy - cl * 62.0f);
+    jx[SL] = (int)(jx[NK] - cl * 17.0f); jy[SL] = (int)(jy[NK] - sl * 17.0f);
+    jx[SR] = (int)(jx[NK] + cl * 17.0f); jy[SR] = (int)(jy[NK] + sl * 17.0f);
+    jx[HD] = (int)(jx[NK] + sl * 21.0f + cl * sinf(p.head * D2R) * 9.0f);
+    jy[HD] = (int)(jy[NK] - cl * 21.0f + sl * sinf(p.head * D2R) * 9.0f);
+    /* arms: angle from straight down, + = outward and up; the
+     * elbow bend folds the forearm back toward the body */
+    {
+        float a = p.sh_l * D2R, b = (p.sh_l - p.el_l) * D2R;
+        jx[EL] = (int)(jx[SL] - sinf(a) * 40.0f); jy[EL] = (int)(jy[SL] + cosf(a) * 40.0f);
+        jx[WL] = (int)(jx[EL] - sinf(b) * 38.0f); jy[WL] = (int)(jy[EL] + cosf(b) * 38.0f);
+        a = p.sh_r * D2R; b = (p.sh_r - p.el_r) * D2R;
+        jx[ER] = (int)(jx[SR] + sinf(a) * 40.0f); jy[ER] = (int)(jy[SR] + cosf(a) * 40.0f);
+        jx[WR] = (int)(jx[ER] + sinf(b) * 38.0f); jy[WR] = (int)(jy[ER] + cosf(b) * 38.0f);
+    }
+    /* legs: the shin folds back toward vertical as the knee bends */
+    {
+        float kl = p.knee_l > 60.0f ? 60.0f : p.knee_l;
+        float kr = p.knee_r > 60.0f ? 60.0f : p.knee_r;
+        float a = p.hip_l * D2R, b = p.hip_l * (1.0f - 0.7f * kl / 60.0f) * D2R;
+        jx[KL] = (int)(jx[PL] - sinf(a) * 52.0f); jy[KL] = (int)(jy[PL] + cosf(a) * 52.0f);
+        jx[AL] = (int)(jx[KL] - sinf(b) * 52.0f); jy[AL] = (int)(jy[KL] + cosf(b) * 52.0f);
+        a = p.hip_r * D2R; b = p.hip_r * (1.0f - 0.7f * kr / 60.0f) * D2R;
+        jx[KR] = (int)(jx[PR] + sinf(a) * 52.0f); jy[KR] = (int)(jy[PR] + cosf(a) * 52.0f);
+        jx[AR] = (int)(jx[KR] + sinf(b) * 52.0f); jy[AR] = (int)(jy[KR] + cosf(b) * 52.0f);
+    }
+    /* ground clamp: the lower foot rests on the floor (off while
+     * a jump is airborne) */
+    if (vis_dancer_jump < 0.0f) {
+        int low = jy[AL] > jy[AR] ? jy[AL] : jy[AR];
+        int dy = VIS_DANCER_FLOOR - low;
+        for (i = 0; i < NJ; i++) jy[i] += dy;
+    }
+    /* spin squash around the body's centre line */
+    if (squash < 0.999f) {
+        for (i = 0; i < NJ; i++)
+            jx[i] = (int)hx + (int)((jx[i] - (int)hx) * squash);
+    }
+
+    /* --- the stage --- */
+    for (i = 0; i < 16; i++) {
+        float t = (float)i / 15.0f;
+        frect(0, i * 30, 640, 30,
+              vis_hsv(262 - (int)(14.0f * t), 190, 13 + (int)(13.0f * t)));
+    }
+    frect(0, VIS_DANCER_FLOOR, 640, 480 - VIS_DANCER_FLOOR, vis_hsv(258, 170, 17));
+    /* halo + rings behind the lead, swelling on the beat */
+    {
+        int cx = (int)(336.0f + 6.0f * sinf((float)vis_dancer_frame * 0.01f)), cy = jy[HC] - 40;
+        int v_in = 30 + (int)(env * 30.0f) + (int)(energy * 16.0f);
+        vis_disc(cx, cy, 128, r36s_vis_part_col(vis_dancer_part, 20 + (int)(env * 22.0f) + (int)(energy * 14.0f)));
+        vis_disc(cx, cy, 88, r36s_vis_part_col(vis_dancer_part, v_in));
+        /* v35: the WARP logo as a gobo on the inner disc (Ian:
+         * "what is the central circle?? could it have the warp
+         * logo scaled on it?") — absent asset, stock halo. */
+        if (vis_logo_state == 0) vis_logo_load();
+        if (vis_logo_state > 0)
+            vis_logo_gobo(cx, cy, r36s_vis_part_col(vis_dancer_part, v_in), v_in);
+        uint16_t rc = r36s_vis_part_col((vis_dancer_part + 3) % 6, 52 + (int)(env * 40.0f));
+        vis_circle(cx, cy, 104 + (int)(env * 7.0f), rc);
+        vis_circle(cx, cy, 148 + (int)(env * 10.0f), dim565(rc));
+    }
+    /* floor glow pool + the floor line */
+    vis_disc((int)(336.0f + 6.0f * sinf((float)vis_dancer_frame * 0.01f)), VIS_DANCER_FLOOR + 4, 34, r36s_vis_part_col(vis_dancer_part, 34 + (int)(env * 26.0f)));
+    frect(0, VIS_DANCER_FLOOR, 640, 2, vis_hsv(255, 120, 40 + (int)(env * 50.0f)));
+    /* stage lights: one per band along the floor's front edge */
+    for (i = 0; i < 24; i++) {
+        int v = 36 + (int)(vis_bar[i] * 200.0f);
+        vis_disc(16 + i * 26, 468, 3, r36s_vis_part_col(i % 6, v));
+    }
+
+    /* --- the backing dancer: the v1 FK figure, remapped smaller
+     * and stage-left, dimmer — rim pass, then the silhouette.
+     * vis2: it backs HER's solos only (cast slot 0); in duet,
+     * ensemble and event phrases the traced cast is the show. --- */
+    if ((int)((tick / 24u) / 16u) % 10 == 0) {
+        const float BS = 0.62f;
+        for (i = 0; i < NJ; i++) {
+            jx[i] = 150 + (int)((jx[i] - 320) * BS);
+            jy[i] = VIS_DANCER_FLOOR - (int)((VIS_DANCER_FLOOR - jy[i]) * BS);
+        }
+        int rx[NJ], ry[NJ];
+        for (i = 0; i < NJ; i++) { rx[i] = jx[i] - 2; ry[i] = jy[i] - 2; }
+        vis_dancer_wscale = BS;
+        vis_dancer_draw(rx, ry, r36s_vis_part_col(vis_dancer_part, 52 + (int)(env * 40.0f)));
+        vis_dancer_draw(jx, jy, vis_hsv(268, 160, 17));
+        vis_dancer_wscale = 1.0f;
+        /* feet: a tick forward from each ankle */
+        int fd = squash >= 0.0f ? 7 : -7;
+        vis_dancer_seg(jx[AL], jy[AL], jx[AL] + fd, jy[AL] + 1, 5, 4, vis_hsv(268, 160, 17));
+        vis_dancer_seg(jx[AR], jy[AR], jx[AR] + fd, jy[AR] + 1, 5, 4, vis_hsv(268, 160, 17));
+    }
+
+    /* --- v33: GOOM FILL steps the Goom engine on the phrases
+     * that stage it — the lead's own treatment, or any of the
+     * ensemble's three assignments. The buffer then holds a live
+     * Goom frame for vis_dancer_goomfill to sample. --- */
+    {
+        int slot = (int)((tick / 24u) / 16u) % 10;
+        int need = (vis_dancer_trt == VDTRT_GOOM);
+        if (slot == 8) {
+            for (int k = 0; k < 3 && !need; k++)
+                if ((vis_dancer_trt + k) % VDTRT_N == VDTRT_GOOM) need = 1;
+        }
+        if (need) vis_goom_step();
+    }
+
+    /* --- the cast: this phrase's traced figures under their
+     * treatments (SOLID / INVERT / MOIRE / OUTLINE / GOOM, per-figure in
+     * ensemble phrases), glitch and afterimages woven in --- */
+    vis_meld_level = 0.8f;
+    vis_dancer_stage(env, energy, tick, playing);
+}
+
+/* ================================================================
+ * v35: GOOMSTAGE (mode 41) — the DANCER turned inside out (Ian:
+ * "another vis based on the dancer vis but inverted, so that it
+ * is goom layer but the dancers are silhouettes overlayed,
+ * rather than the goom layer showing on them"). The Goom field
+ * is the stage; the same company, the same 15-phrase rotation,
+ * staging and beat-lock, dances OVER it as near-black
+ * silhouettes with part-colour rims (vis_dancer_paint_silh).
+ * The scheduler state is the DANCER mode's own (the phrase cut
+ * is shared — vis_dancer_phrase_cut), so flipping between the
+ * two stages never restarts the show. The FK figure and the
+ * DANCER stage set (halo, floor, lights) are that mode's own
+ * dressing and are not drawn here. Treatments shipped: dark
+ * SOLID, outline emphasis (for the rotation's OUTLINE/MOIRE
+ * slots), GLITCH slices, AFTERIMAGE — MOIRE and GOOM FILL do
+ * not apply, the inversion is the point.
+ * ================================================================ */
+static void vis_render_goomstage(float env, int beat)
+{
+    uint32_t tick = r36s_beat_tick();
+    int beatcount = (int)(tick / 24u);
+    float level = vis_level();
+    int playing = ps_playing();
+
+    vis_dancer_frame++;
+    /* energy: the same smoothing as the DANCER mode (shared state) */
+    {
+        float tgt_e = playing ? level * 1.9f : 0.07f;
+        if (tgt_e > 1.0f) tgt_e = 1.0f;
+        vis_dancer_energy += (tgt_e - vis_dancer_energy) * 0.05f;
+    }
+    /* chapter change: the cast tears on the cut, as on the
+     * DANCER stage (the FK pose/spin business is that mode's). */
+    {
+        int chap = -1;
+        r36s_expect("chapter", &chap);
+        if (vis_dancer_last_chapter < 0) vis_dancer_last_chapter = chap;
+        else if (chap != vis_dancer_last_chapter) {
+            vis_dancer_last_chapter = chap;
+            vis_dancer_glitch_start();
+        }
+    }
+    if (beat && playing) {
+        int bar = beatcount / 4;
+        if (vis_dancer_last_bar < 0) vis_dancer_last_bar = bar;
+        if (bar != vis_dancer_last_bar) {
+            vis_dancer_last_bar = bar;
+            if (bar % 4 == 0) vis_dancer_phrase_cut();
+        }
+        /* rare tears on high-energy peaks, as the DANCER mode */
+        if (vis_dancer_energy > 0.8f && (vis_dancer_rand() % 100u) < 6u)
+            vis_dancer_glitch_start();
+    }
+
+    vis_goom_field();
+    vis_meld_level = 0.8f;
+    vd_silh = 1;
+    vis_dancer_stage(env, vis_dancer_energy, tick, playing);
+    vd_silh = 0;
+}
+
+/* ================================================================
+ * v35: GOOMCUBE (mode 42) — a tumbling cube over the Goom field,
+ * a dancer glued to each face (Ian: "can we do a tumbling 3d
+ * cube with occlusion and a dancer on each face of the cube?
+ * again on a goom layer?").
+ *
+ * Occlusion is exact by construction: the six face normals are
+ * rotated with the cube, a face shows only when its normal
+ * points at the camera (nz < 0), and the visible faces (three
+ * at any generic angle) are filled far-to-near (painter's
+ * order) with opaque quads — nothing behind can bleed through.
+ * Each dancer's 64-point outline is mapped onto its face's
+ * plane in cube space (u along the face's right, v up, the
+ * traced box inset to 0.90 of the half-size), rotated and
+ * perspective-projected with the face — no texture buffers;
+ * containment is preserved by the projection, so a figure can
+ * never spill off its face. Faces: +Z HER, -Z HIM, +X HER 2,
+ * -X SOLO-F, +Y DUET-L, -Y PAIR-F — the six most readable
+ * loops, each on the shared 2-beat morph clock.
+ * ================================================================ */
+
+
+
+
+
+/* the visible faces for a tumble angle, in painter's order
+ * (far first). Returns the count (3 at generic angles); cz[]
+ * receives each face's rotated normal z (centroid depth). */
+/* ================================================================
+ * v37: DANCEFLOOR (mode 43) — Ian's design, dictated 2026-12-09:
+ * the club stage brought home as a room of its own. The traced
+ * stage trio — the DJ at her booth, a podium dancer either side —
+ * stands in the UPPER screen, full-time and continuous (not a
+ * rotation cameo: the v36 DANCER stage phrase showed her for
+ * half a minute in seven, and Ian could not find her). Below,
+ * the dance floor: a CROWD of the Warp actors at ONE uniform
+ * scale, each on their own loop phase and treatment. Over the
+ * top, a mirror ball — present but MUTED (Ian: "fairly muted
+ * over the top of everything otherwise it would be too much"):
+ * dim silver, dim facets, a few faint sparkles. Behind the
+ * stage, the Goom field at half brightness as the lit back wall
+ * (the GOOMSTAGE pattern: the field behind, the cast in front,
+ * readability is the law).
+ *
+ * Layout (640x480): the set (stage_geometry.h, 256x144 box) at
+ * scale 1.45, top y=30 — it spans y 30..239, deck line at 153,
+ * booth line at 148. The DJ stands a touch larger than the
+ * podium dancers (0.44 vs 0.40 — she is a torso in her data and
+ * the v34/v36 lesson is that she must never read small). The
+ * crowd's feet are on the shared floor (VIS_DANCER_FLOOR, 434)
+ * at the uniform scale DF_CROWD_S; heads land near y 280, clear
+ * of the stage. The ball hangs at top centre (320, 44), r 13,
+ * drawn after the set and backdrop but BEFORE the cast, so no
+ * figure is ever washed by it; only the sparkles ride over the
+ * cast, at a whisper.
+ * ================================================================ */
+#define DF_STG_SS    1.45f
+#define DF_STG_TOP   30
+#define DF_STG_X0    134   /* (640 - 256*1.45) / 2 = 134.4 */
+#define DF_STG_DECK_Y  (DF_STG_TOP + 123)   /* 85 * 1.45 = 123.25 */
+#define DF_STG_BOOTH_Y (DF_STG_TOP + 118)   /* 82 * 1.45 = 118.9 */
+#define DF_STG_PDL_CX  (DF_STG_X0 + 136)    /* 94 * 1.45 = 136.3 */
+#define DF_STG_DJ_CX   (DF_STG_X0 + 205)    /* 142 * 1.45 = 205.9 */
+#define DF_STG_PDR_CX  (DF_STG_X0 + 268)    /* 185 * 1.45 = 268.25 */
+#define DF_DJ_S      0.44f
+#define DF_PODIUM_S  0.40f
+#define DF_CROWD_S   0.60f
+#define DF_CROWD_N   6
+
+static uint32_t vis_df_frame;
+static float df_ball_spin;
+/* last-render layer stats, for the unit tests (the findability
+ * lesson: assert the layers, not just the mode's existence) */
+static int df_stat_crowd, df_stat_stage, df_stat_ball, df_stat_goom;
+static float df_stat_s[DF_CROWD_N];
+
+int vis_df_probe(int *crowd, float *scales, int *stage, int *ball, int *goom)
+{
+    if (crowd) *crowd = df_stat_crowd;
+    if (scales) for (int i = 0; i < DF_CROWD_N; i++) scales[i] = df_stat_s[i];
+    if (stage) *stage = df_stat_stage;
+    if (ball) *ball = df_stat_ball;
+    if (goom) *goom = df_stat_goom;
+    return 1;
+}
+
+/* the Goom field as the room's lit back wall: the upper band
+ * only (screen y 0..243), dimmed one half-step so the cast owns
+ * the light, with the title strip kept solid while the chrome
+ * is up (vis_goom_field's rule). */
+static void vis_df_goom_band(void)
+{
+    vis_goom_step();
+    if (!vis_goom) return;
+    df_stat_goom = 1;
+    for (int y = 0; y < 61; y++) {
+        const uint32_t *src = vis_goom_buf + (size_t)y * VIS_GOOM_W;
+        for (int x = 0; x < VIS_GOOM_W; x++) {
+            uint32_t px = src[x];
+            uint16_t c = (uint16_t)((((px >> 19) & 0x1Fu) << 11)
+                                  | (((px >> 10) & 0x3Fu) << 5)
+                                  | ((px >> 3) & 0x1Fu));
+            c = dim565(c);
+            for (int dy = 0; dy < 4; dy++) {
+                uint16_t *row = frame640 + (4 * y + dy) * 640 + 4 * x;
+                row[0] = c; row[1] = c; row[2] = c; row[3] = c;
+            }
+        }
+    }
+    if (!idle_active)
+        frect(0, 0, 640, 26, r36s_vis_part_col(1, 14));
+}
+
+/* the mirror ball, muted: a dim silver disc, sparse dim facets
+ * turning slowly, a gentle swing. No halo flash (CLUB's ball
+ * flashes; this one must not). Peak value anywhere is 89 of
+ * 255 — it hangs over the room, never over the cast's light. */
+static void vis_df_ball(float env)
+{
+    df_ball_spin += 0.020f + env * 0.030f;
+    int cx = 320 + (int)(5.0f * sinf(df_ball_spin * 0.37f));
+    int cy = 44, r = 13;
+    vis_line(cx, 26, cx, cy - r, vis_hsv(0, 0, 38));
+    vis_disc(cx, cy, r, vis_hsv(0, 0, 50));
+    float cs = cosf(df_ball_spin), sn = sinf(df_ball_spin);
+    for (int fr = -2; fr <= 2; fr++) {
+        for (int fc = -2; fc <= 2; fc++) {
+            int rx = (int)(fc * 5 * cs - fr * 5 * sn);
+            int ry = (int)(fc * 5 * sn + fr * 5 * cs);
+            if (rx * rx + ry * ry > 10 * 10) continue;
+            int v = 56 + ((fc * 37 + fr * 61 + (int)(df_ball_spin * 40.0f)) & 31);
+            frect(cx + rx - 2, cy + ry - 2, 4, 4, vis_hsv(0, 0, v));
+        }
+    }
+    df_stat_ball = 1;
+}
+
+/* one crowd dancer: the shared machinery (vd_fig_loop picks the
+ * figure's loop for the phrase; vis_dancer_calc places it on
+ * the floor; vis_dancer_paint dresses it), staged and painted
+ * in one pass, its outline kept as the figure's primary. */
+static void vis_df_crowd_fig(int slot, int fig, int trt, float cx, float S,
+                             float bounce, float env, uint16_t rim,
+                             uint32_t tick, int playing, uint32_t toff)
+{
+    const uint8_t *data; int nfr, p;
+    int phrase = (int)((tick / 24u) / 16u);
+    vd_fig_loop(fig, phrase, &data, &nfr);
+    vis_dancer_calc(slot, data, nfr, tick, playing, cx, S, bounce, 0.0f, toff);
+    vis_dancer_paint(vd_ix[slot], vd_iy[slot], trt, env, rim, (int)cx);
+    for (p = 0; p < DFR_POINTS; p++) {
+        vd_fig_x[fig][p] = vd_ix[slot][p];
+        vd_fig_y[fig][p] = vd_iy[slot][p];
+    }
+    vd_fig_init[fig] = 1;
+}
+
+static void vis_render_dancefloor(float env, int beat)
 {
     (void)beat;
+    uint32_t tick = r36s_beat_tick();
+    int playing = ps_playing();
+    int phrase = (int)((tick / 24u) / 16u);
+    int i;
+    vis_dancer_frame++;   /* the stopped-engine morph clock, shared */
+    vis_df_frame++;
+    vis_cast_update();    /* the cast's ears */
+    df_stat_crowd = 0; df_stat_stage = 0; df_stat_ball = 0; df_stat_goom = 0;
+
+    /* --- the room: the Goom back wall above, the floor below --- */
+    vis_df_goom_band();
+    frect(0, 244, 640, 236, vis_hsv(265, 200, 16));
+    vis_line(0, 244, 640, 244, vis_hsv(265, 150, 58));
+    {
+        static const int frows[] = { 292, 344, 398 };
+        for (i = 0; i < 3; i++)
+            vis_line(0, frows[i], 640, frows[i], vis_hsv(280, 180, 32));
+    }
+    vis_line(0, VIS_DANCER_FLOOR, 640, VIS_DANCER_FLOOR, vis_hsv(265, 150, 66));
+
+    /* --- max2: THE WHOLE STAGE as one actor across the top
+     * half (replacing the separated set + stage trio — the GIF
+     * is one actor, not pieces), then the ball over the room.
+     * The crowd below is untouched. --- */
+    vis_stage_actor_draw(74, 2, 0.48f, tick, playing);
+    df_stat_stage = 1;
+    vis_stage_twinkles(74, 2, 492, 170, vis_df_frame);
+    vis_df_ball(env);
+
+    /* --- the dance floor: the crowd, ONE uniform scale for
+     * every dancer (Ian explicit), each on their own loop phase
+     * and treatment, in their own part colour — a crowd, not a
+     * clone chorus. The shared envelope breathing applies to all
+     * alike, so they stay the same size as each other at every
+     * instant. --- */
+    {
+        static const int figs[DF_CROWD_N] = { VDF_HER, VDF_HIM, VDF_HER2,
+                                              VDF_SOLOF, VDF_DUETL, VDF_PAIRF };
+        static const int trts[DF_CROWD_N] = { VDTRT_SOLID, VDTRT_OUTLINE, VDTRT_INVERT,
+                                              VDTRT_SOLID, VDTRT_OUTLINE, VDTRT_INVERT };
+        float S = DF_CROWD_S * (1.0f + 0.05f * env);
+        float bounce = env * 5.0f;
+        for (i = 0; i < DF_CROWD_N; i++) {
+            float cx = 72.0f + (float)i * 102.0f;
+            uint16_t rim = r36s_vis_part_col(i, 140 + (int)(env * 110.0f));
+            vis_df_crowd_fig(i % VD_MAX_INST, figs[i], trts[i], cx, S,
+                             bounce, env, rim, tick, playing, (uint32_t)(i * 8));
+            df_stat_s[i] = S;
+            df_stat_crowd++;
+        }
+    }
+
+    /* --- the ball's sparkles, over everything, at a whisper --- */
+    for (i = 0; i < 5; i++) {
+        float tw = sinf(df_ball_spin * (0.9f + 0.13f * (float)i) + (float)i * 2.4f);
+        if (tw < 0.55f) continue;
+        int sx = 320 + (int)(sinf(df_ball_spin * 0.53f + (float)i * 1.7f) * (56.0f + 20.0f * (float)i));
+        int sy = 58 + (int)((float)((vis_df_frame / 7u + (unsigned)(i * 29)) % 120u));
+        frect(sx, sy, 2, 2, vis_hsv(0, 0, 72));
+    }
+}
+
+/* ================================================================
+ * v29e: the unified lower knob strip — the firmware frame's
+ * bottom row, drawn on every host page so paging between a
+ * firmware page and a host page no longer breaks the frame.
+ * Geometry is the firmware's own: the LCD knob row sits at LCD
+ * (6+i*59, 194) with its values at LCD y 209; the LCD is copied
+ * x2 into the frame, so names land at frame (12+i*118, 390) and
+ * values at (12+i*118, 418), size 2 — the same cells render_live
+ * touches up on firmware pages (the selected knob's name red,
+ * 0xF800; unselected names dim, as in the host's KNOB lines).
+ * Content is the underlying page's real knobs: every host page
+ * overlays GLOBAL, so the strip shows GLOBAL's K1..K4 names and
+ * live values — and the right stick really does turn them from
+ * any host page, so the strip tells the truth. Two pages
+ * override cells through host_strip_cell (part_macro.c): DICE
+ * puts SIDES in K1 (the stick sets it there, K1 selected), and
+ * MACRO shows its parameter window (its stick flow is the param
+ * flow). On VIS a fifth cell at x 486 — the live panel's column
+ * on firmware pages — carries CYCLE, the VIS page's own toggle
+ * (B on the page; in the saver, A and B step by hand). The idle
+ * screensaver does NOT draw this strip: the saver stays a
+ * frameless pure picture (the v27 rule, reaffirmed in v29e).
+ * ================================================================ */
+static void knob_strip_draw(void)
+{
+    /* v32 (theming v2): the strip's per-theme treatment (ch_style,
+     * part_theme.c). Presence, geometry and truthfulness are the
+     * v29e frame's — only the styling moves: a band, rules, an
+     * inverted/blocked/underlined selected cell. NEON is CH_PLAIN,
+     * the stock look. Block styles draw the cell in ch_sel with
+     * ch_band as the ink on it. */
+    if (ch_style == CH_BAND)
+        frect(0, 386, 640, 50, ch_band);
+    if (ch_style == CH_DBLRULE) {
+        frect(0, 383, 640, 2, ch_sel);
+        frect(0, 387, 640, 1, ch_sel);
+    }
+    if (ch_style == CH_CELLRULES)
+        for (int k = 1; k < 5; k++)
+            frect(6 + k * 118, 388, 1, 44, ch_dim);
+    for (int k = 0; k < 4; k++) {
+        const char *nm = NULL;
+        char val[32];
+        int sel = (k == knob_sel);
+        val[0] = 0;
+        if (!host_strip_cell(k, &nm, val, sizeof val, &sel)) {
+            nm = r36s_knob_name(k);
+            r36s_knob_value(k, val, sizeof val);
+        }
+        if (!nm || !nm[0]) continue;
+        int x = 12 + k * 118;
+        int block = sel && (ch_style == CH_INVERT || ch_style == CH_BLOCK || ch_style == CH_GOLDBLOCK);
+        if (block)
+            frect(x - 5, 387, 116, 46, ch_sel);
+        if (sel && ch_style == CH_TICKS) {
+            frect(x - 5, 387, 12, 2, ch_sel); frect(x - 5, 387, 2, 12, ch_sel);
+            frect(x + 99, 387, 12, 2, ch_sel); frect(x + 109, 387, 2, 12, ch_sel);
+            frect(x - 5, 431, 12, 2, ch_sel); frect(x - 5, 421, 2, 12, ch_sel);
+            frect(x + 99, 431, 12, 2, ch_sel); frect(x + 109, 421, 2, 12, ch_sel);
+        }
+        if (sel && ch_style == CH_BRACKETS) {
+            frect(x - 6, 387, 2, 47, ch_sel); frect(x - 6, 387, 10, 2, ch_sel); frect(x - 6, 432, 10, 2, ch_sel);
+            frect(x + 112, 387, 2, 47, ch_sel); frect(x + 104, 387, 10, 2, ch_sel); frect(x + 104, 432, 10, 2, ch_sel);
+        }
+        uint16_t nmcol = block ? ch_band : sel ? (ch_style == CH_UNDERLINE ? C_TEXT : ch_sel) : C_DIMT;
+        ftext(x, 390, 2, nmcol, nm);
+        if (sel && ch_style == CH_UNDERLINE)
+            frect(x, 402, ftext_w(nm, 2), 2, ch_sel);
+        if (val[0]) {
+            int vx = x;
+            if (ch_style == CH_DBLRULE) {   /* INFRA: values right-aligned in their cells */
+                int vw = ftext_w(val, 2);
+                if (vw < 106) vx = x + 106 - vw;
+            }
+            ftext(vx, 418, 2, block ? ch_band : C_TEXT, val);
+        }
+    }
+    if (vis_active) {
+        int on = vis_cycle_on();
+        ftext(486, 390, 2, on ? C_LATCH : C_DIMT, "CYCLE");
+        ftext(486, 418, 2, C_TEXT, on ? "ON" : "OFF");
+    }
+}
+
+/* ================================================================
+ * VIS rollout scenes (2026-12-17): five staged environments + the
+ * DANCING CATS mode. Shared prologue copied from vis_render_goomstage:
+ * vis_dancer_frame++, shared energy smoothing toward level,
+ * chapter-change -> glitch (+meld), phrase boundary while playing
+ * -> vis_dancer_phrase_cut(). Each scene paints a layered backdrop,
+ * stages the full actor company via vis_dancer_stage, then adds its
+ * own light/particle layer. Cheap primitives only, seeded LCG,
+ * no heap, no per-pixel floating point.
+ * ================================================================ */
+static uint32_t vis_scene_seed = 424243u;
+static uint32_t vis_scene_rand(void)
+{
+    vis_scene_seed = vis_scene_seed * 1664525u + 1013904223u;
+    return vis_scene_seed >> 8;
+}
+static float vis_scene_begin(float meld_scale)
+{
+    uint32_t tick = r36s_beat_tick();
+    int beatcount = (int)(tick / 24u);
+    int playing = ps_playing();
+    vis_meld_level = meld_scale;
+    vis_steer_pan = idle_active ? (int)(vis_steer_lx * 30.0f) : 0;
+    vis_dancer_frame++;
+    {
+        float tgt_e = playing ? vis_level() * 1.9f : 0.07f;
+        if (tgt_e > 1.0f) tgt_e = 1.0f;
+        vis_dancer_energy += (tgt_e - vis_dancer_energy) * 0.05f;
+    }
+    {
+        int chap = -1;
+        r36s_expect("chapter", &chap);
+        if (vis_dancer_last_chapter < 0) vis_dancer_last_chapter = chap;
+        else if (chap != vis_dancer_last_chapter) {
+            vis_dancer_last_chapter = chap;
+            vis_dancer_glitch_start();
+            vis_meld_trigger(vis_dancer_energy);
+        }
+    }
+    /* phrase boundary: reuse the beat scheduler state via a local
+     * bar tracker keyed on the shared last-bar is DANCER's own, so
+     * scenes track bars through vis_beat's caller env: use the
+     * tick-derived bar directly against a scene static. */
+    {
+        static int scene_last_bar = -1;
+        int bar = beatcount / 4;
+        if (scene_last_bar < 0) scene_last_bar = bar;
+        if (bar != scene_last_bar) {
+            scene_last_bar = bar;
+            if (bar % 4 == 0 && playing) vis_dancer_phrase_cut();
+        }
+    }
+    return vis_dancer_energy;
+}
+static void vis_scene_gradient(int h0, int s0, int v0, int h1, int v1)
+{
+    for (int i = 0; i < 16; i++) {
+        float t = (float)i / 15.0f;
+        frect(0, i * 30, 640, 30, vis_hsv(h0 + (int)((h1 - h0) * t), s0,
+              v0 + (int)((v1 - v0) * t)));
+    }
+}
+static void vis_scene_stars(int n, int ymax, uint32_t seed)
+{
+    uint32_t s = seed;
+    for (int i = 0; i < n; i++) {
+        s = s * 1664525u + 1013904223u; int x = (int)((s >> 8) % 640u);
+        s = s * 1664525u + 1013904223u; int y = (int)((s >> 8) % (uint32_t)ymax);
+        s = s * 1664525u + 1013904223u; int v = 60 + (int)((s >> 8) % 160u);
+        if (((vis_dancer_frame + i) & 15) == 0) v = v / 2;
+        fpx(x + vis_steer_pan, y, vis_hsv(220, 40, v));
+        if (v > 180) fpx(x + vis_steer_pan + 1, y, vis_hsv(220, 40, v / 2));
+    }
+}
+static void vis_scene_ellipse(int cx, int cy, int rx, int ry, uint16_t c)
+{
+    for (int dy = -ry; dy <= ry; dy++) {
+        int w = rx * (ry - (dy < 0 ? -dy : dy)) / (ry > 0 ? ry : 1);
+        frect(cx - w, cy + dy, 2 * w + 1, 1, c);
+    }
+}
+
+/* --- WAREHOUSE RAIN --- */
+static void vis_render_warehouse(float env, int beat)
+{
+    (void)beat;
+    uint32_t tick = r36s_beat_tick();
+    int playing = ps_playing();
+    float energy = vis_scene_begin(1.0f);
+    int pan = vis_steer_pan;
+    int vpx = 320 + pan, vpy = 190;
+    vis_scene_gradient(255, 120, 10, 255, 22);
+    /* back wall + converging side columns */
+    frect(140 + pan, 90, 360, 250, vis_hsv(255, 90, 26));
+    for (int i = 0; i < 4; i++) {
+        int bx = 40 + i * 30, tx = 150 + i * 22;
+        int px[4] = { bx + pan, bx + 26 + pan, tx + 16 + pan, tx + pan };
+        int py[4] = { 40, 40, 100, 340 };
+        vis_polyfill(px, py, 4, vis_hsv(255, 80, 16 + i * 3));
+        int bx2 = 640 - bx - 26, tx2 = 640 - tx - 16;
+        int qx[4] = { bx2 + pan, bx2 + 26 + pan, tx2 + 16 + pan, tx2 + pan };
+        vis_polyfill(qx, py, 4, vis_hsv(255, 80, 16 + i * 3));
+    }
+    /* sodium glow pool centre-back */
+    vis_disc(vpx, 300, 70, vis_hsv(32, 210, 26 + (int)(energy * 30.0f)));
+    vis_disc(vpx, 300, 38, vis_hsv(32, 200, 44 + (int)(energy * 40.0f)));
+    /* skylight beams */
+    for (int b = 0; b < 3; b++) {
+        int tx = 190 + b * 120 + pan;
+        int px[4] = { tx, tx + 44, tx + 96, tx - 30 };
+        int py[4] = { 0, 0, 330, 330 };
+        vis_polyfill(px, py, 4, vis_hsv(210, 60, 20 + (int)(vis_bar[b * 4] * 26.0f)));
+    }
+    /* floor */
+    frect(0, 340, 640, 140, vis_hsv(255, 100, 14));
+    for (int r = 0; r < 6; r++) {
+        int y = 352 + r * r * 3 + r * 8;
+        if (y < 478) vis_line(0, y, 640, y, vis_hsv(255, 80, 24));
+    }
+    vis_line(60 + pan, 480, vpx, vpy, vis_hsv(255, 80, 20));
+    vis_line(580 + pan, 480, vpx, vpy, vis_hsv(255, 80, 20));
+    vis_dancer_stage(env, energy, tick, playing);
+    /* rain inside: ~90 slanted streaks, respawning by frame LCG */
+    for (int i = 0; i < 90; i++) {
+        uint32_t s = 12345u + (uint32_t)i * 977u;
+        s = s * 1664525u + 1013904223u; int x = (int)((s >> 8) % 640u);
+        s = s * 1664525u + 1013904223u; int sp = 9 + (int)((s >> 8) % 8u);
+        int y = (int)(((uint32_t)i * 53u + (uint32_t)vis_dancer_frame * (uint32_t)sp) % 470u);
+        vis_line(x + pan, y, x - 4 + pan, y + 14, vis_hsv(210, 50, 90 + (i % 5) * 22));
+    }
+    /* puddle shimmer: dash rows brightening with the bass bands */
+    for (int r = 0; r < 8; r++) {
+        int y = 372 + r * 13;
+        int v = 30 + (int)(vis_bar[r % 4] * 150.0f);
+        for (int d = 0; d < 10; d++) {
+            int x = ((d * 67 + r * 29 + vis_dancer_frame) % 620) + pan;
+            frect(x, y, 16, 2, vis_hsv(32, 150, v));
+        }
+    }
+    /* beat strobe on phrase cuts (glitch state is the cut marker) */
+    if (vis_dancer_glitch > 0 && energy > 0.35f)
+        frect(0, 0, 640, 60, vis_hsv(210, 30, 60 + (int)(energy * 60.0f)));
+}
+
+/* --- CAMPFIRE (legacy CAMP note: night, stars, moon, pines, tent, fire) --- */
+static void vis_render_campfire(float env, int beat)
+{
+    (void)beat;
+    uint32_t tick = r36s_beat_tick();
+    int playing = ps_playing();
+    float energy = vis_scene_begin(0.7f);
+    int pan = vis_steer_pan;
     float level = vis_level();
-    vis_sunset_init_once();
-    vis_sunset_frame++;
-
-    /* --- sky: purple top -> pink mid -> orange horizon --- */
-    for (int y0 = 0; y0 < 300; y0 += 6) {
-        float t = (float)y0 / 300.0f;
-        int h, v;
-        if (t < 0.5f) {
-            h = (int)(275.0f + 110.0f * t);       /* 275 -> 330 */
-            v = (int)(70.0f + 160.0f * t);        /* 70 -> 150 */
-        } else {
-            h = (int)(330.0f + 120.0f * (t - 0.5f)); /* 330 -> 390 (=30) */
-            v = (int)(150.0f + 210.0f * (t - 0.5f)); /* 150 -> 255 */
-        }
-        int s = (int)(180.0f - 60.0f * t);        /* 180 -> 120 */
-        frect(0, y0, 640, 6, vis_hsv(h, s, v));
-    }
-    /* --- horizon band under the hills (bright orange, so the
-     * silhouette ridges read against it) --- */
-    frect(0, 300, 640, 180, vis_hsv(30, 120, 255));
-
-    /* --- sun: low on the horizon, size/glow follow the level --- */
-    {
-        int R = 50 + (int)(level * 16.0f);
-        int scx = 300, scy = 290;
-        vis_disc(scx, scy, R + 34, vis_hsv(30, 100, 170 + (int)(level * 60.0f)));
-        vis_disc(scx, scy, R, vis_hsv(38, 200, 255));
-        /* rays: extend and brighten on the beat */
-        int ray_v = 200 + (int)(env * 55.0f);
-        int r1 = R + 16 + (int)(env * 30.0f);
-        for (int k = 0; k < 12; k++) {
-            float a = 2.0f * (float)M_PI * (float)k / 12.0f
-                    + vis_sunset_frame * 0.002f;
-            int x0 = scx + (int)((R + 6) * cosf(a));
-            int y0 = scy + (int)((R + 6) * sinf(a));
-            int x1 = scx + (int)(r1 * cosf(a));
-            int y1 = scy + (int)(r1 * sinf(a));
-            vis_line(x0, y0, x1, y1, vis_hsv(40, 200, ray_v));
-        }
-    }
-
-    /* --- clouds: one per band, glow + width follow its band --- */
-    for (int i = 0; i < 24; i++) {
-        float band = vis_bar[i];
-        vis_sunset_cloud_x[i] += 0.10f + level * 0.35f;
-        if (vis_sunset_cloud_x[i] > 700.0f) vis_sunset_cloud_x[i] = -70.0f;
-        int cx = (int)vis_sunset_cloud_x[i], cy = vis_sunset_cloud_y[i];
-        int rx = (int)(vis_sunset_cloud_rx[i] * (0.7f + 0.5f * band));
-        int gv = 80 + (int)(band * 175.0f);
-        /* purple underside first (a thin sliver at the bottom),
-         * then the warm lit belly over it */
-        vis_sunset_ellipse(cx, cy + 5, rx * 4 / 5, 4,
-                           vis_hsv(280, 120, 90 + (int)(band * 60.0f)));
-        vis_sunset_ellipse(cx, cy, rx, 8, vis_hsv(20, 150, gv));
-    }
-
-    /* --- hill ridges: dark silhouettes --- */
-    {
-        for (int ridge = 0; ridge < 2; ridge++) {
-            int base_h = ridge == 0 ? 90 : 130;
-            const int *pk = ridge == 0 ? vis_sunset_far_pk : vis_sunset_near_pk;
-            uint16_t c = vis_hsv(ridge == 0 ? 280 : 285, ridge == 0 ? 150 : 170,
-                                 ridge == 0 ? 32 : 18);
-            int prev_x = 0, prev_y = 480;
-            for (int i = 0; i < 8; i++) {
-                int x = i * 80 + 40;
-                int y = 480 - base_h * pk[i] / 110;
-                int xs[4] = { prev_x, x, x, prev_x };
-                int ys[4] = { prev_y, y, 480, 480 };
-                vis_polyfill(xs, ys, 4, c);
-                prev_x = x; prev_y = y;
+    vis_scene_gradient(235, 160, 8, 235, 18);
+    vis_scene_stars(70, 200, 777u);
+    vis_disc(556 + pan, 58, 20, vis_hsv(45, 60, 150));   /* moon */
+    vis_disc(549 + pan, 52, 17, vis_hsv(235, 120, 10));
+    frect(0, 300, 640, 180, vis_hsv(130, 120, 12));      /* grass */
+    /* pine silhouettes both sides */
+    for (int side = 0; side < 2; side++) {
+        for (int tr = 0; tr < 3; tr++) {
+            int cx = side ? (586 - tr * 34 + pan) : (54 + tr * 34 + pan);
+            int base = 330 + tr * 18, h = 130 - tr * 16;
+            for (int lvl = 0; lvl < 3; lvl++) {
+                int w = 34 - lvl * 8, y = base - h + lvl * (h / 3);
+                int px[3] = { cx - w, cx + w, cx };
+                int py[3] = { y + h / 3 + 12, y + h / 3 + 12, y };
+                vis_polyfill(px, py, 3, vis_hsv(140, 140, 9));
             }
-            int xs[4] = { prev_x, 640, 640, prev_x };
-            int ys[4] = { prev_y, 480, 480, 480 };
-            vis_polyfill(xs, ys, 4, c);
+            frect(cx - 2, base, 4, 18, vis_hsv(30, 120, 10));
         }
     }
-
-    /* --- lone tree on the near hill --- */
+    /* tent silhouette left of centre, warm window */
     {
-        int tx = 480, ty = vis_sunset_hill_y(tx);
-        uint16_t dk = vis_hsv(280, 150, 12);
-        vis_line(tx, ty, tx, ty - 26, dk);
-        vis_line(tx - 8, ty - 18, tx + 6, ty - 30, dk);
-        vis_disc(tx - 2, ty - 34, 12, dk);
-        vis_disc(tx + 8, ty - 28, 9, dk);
-        vis_disc(tx - 10, ty - 26, 8, dk);
+        int px[3] = { 120 + pan, 260 + pan, 190 + pan };
+        int py[3] = { 348, 348, 262 };
+        vis_polyfill(px, py, 3, vis_hsv(260, 100, 16));
+        frect(172 + pan, 306, 34, 42, vis_hsv(35, 220, 60 + (int)(level * 130.0f)));
     }
+    /* campfire centre-back: stone ring, logs, one tongue per band 0..5 */
+    vis_disc(320 + pan, 402, 46, vis_hsv(35, 200, 22 + (int)(level * 40.0f)));
+    for (int b = 0; b < 6; b++) {
+        int fx = 320 + pan + (b - 3) * 9 + 4;
+        int fh = 22 + (int)(vis_bar[b] * 62.0f) + (int)(env * 22.0f);
+        int px[3] = { fx - 8, fx + 8, fx + ((b & 1) ? 3 : -3) };
+        int py[3] = { 404, 404, 404 - fh };
+        vis_polyfill(px, py, 3, vis_hsv(18 + b * 5, 230, 90 + (int)(vis_bar[b] * 140.0f)));
+    }
+    for (int st = 0; st < 9; st++) {
+        int sx = 282 + pan + st * 10;
+        vis_disc(sx, 410 + ((st & 1) ? 5 : 0), 5, vis_hsv(0, 0, 52));
+    }
+    vis_line(292 + pan, 414, 348 + pan, 402, vis_hsv(28, 180, 44));
+    vis_line(292 + pan, 402, 348 + pan, 414, vis_hsv(28, 180, 44));
+    vis_dancer_stage(env, energy, tick, playing);
+    /* embers rising + fireflies at the edges */
+    for (int i = 0; i < 22; i++) {
+        uint32_t s = 555u + (uint32_t)i * 331u;
+        s = s * 1664525u + 1013904223u; int drift = (int)((s >> 8) % 41u) - 20;
+        int y = 400 - (int)(((uint32_t)i * 37u + (uint32_t)vis_dancer_frame * 2u) % 170u);
+        int x = 320 + pan + drift + (int)(sinf((float)(vis_dancer_frame + i * 7) * 0.05f) * 8.0f);
+        fpx(x, y, vis_hsv(28, 230, 90 + (i % 4) * 36));
+    }
+    for (int i = 0; i < 12; i++) {
+        int x = (i < 6 ? 20 + i * 14 : 520 + (i - 6) * 16) + pan;
+        int y = 300 + (int)(sinf((float)(vis_dancer_frame + i * 23) * 0.03f) * 22.0f);
+        vis_disc(x, y, 2, vis_hsv(70, 200, 40 + (int)(level * 130.0f)));
+    }
+}
 
-    /* --- birds: activity follows the level --- */
+/* --- DESERT ROADSIDE --- */
+static void vis_render_desert(float env, int beat)
+{
+    (void)beat;
+    uint32_t tick = r36s_beat_tick();
+    int playing = ps_playing();
+    float energy = vis_scene_begin(0.5f);
+    int pan = vis_steer_pan;
+    vis_scene_gradient(250, 170, 7, 250, 16);
+    vis_scene_stars(110, 240, 31337u);
+    /* milky-way band */
+    for (int i = 0; i < 46; i++) {
+        int x = 60 + i * 12 + pan, y = 30 + i * 3;
+        vis_disc(x, y, 7, vis_hsv(230, 50, 22));
+        vis_disc(x + 5, y + 4, 5, vis_hsv(230, 40, 30));
+    }
+    /* horizon glow + mesas */
+    frect(0, 252, 640, 10, vis_hsv(28, 170, 34 + (int)(energy * 26.0f)));
+    frect(0, 262, 640, 218, vis_hsv(28, 130, 13));
     {
-        int nbirds = 2 + (int)(level * 8.0f);
-        if (nbirds > VIS_SUNSET_MAXBIRDS) nbirds = VIS_SUNSET_MAXBIRDS;
-        uint16_t bk = vis_hsv(280, 150, 15);
-        for (int i = 0; i < nbirds; i++) {
-            vis_sunset_bird_x[i] += vis_sunset_bird_sp[i] + (int)(level * 2.0f);
-            if (vis_sunset_bird_x[i] > 660) {
-                vis_sunset_bird_x[i] = -20;
-                vis_sunset_bird_y[i] = 40 + (int)(vis_sunset_rand() % 180);
-            }
-            int bx = vis_sunset_bird_x[i], by = vis_sunset_bird_y[i];
-            int w = (int)(sinf(vis_sunset_frame * 0.25f
-                               + vis_sunset_bird_ph[i] * 0.01f) * 4.0f);
-            vis_line(bx - 8, by - w, bx, by, bk);
-            vis_line(bx, by, bx + 8, by - w, bk);
+        int px[4] = { 20 + pan, 190 + pan, 170 + pan, 50 + pan };
+        int py[4] = { 262, 262, 224, 224 };
+        vis_polyfill(px, py, 4, vis_hsv(260, 90, 11));
+        int qx[4] = { 470 + pan, 630 + pan, 606 + pan, 496 + pan };
+        int qy[4] = { 262, 262, 232, 232 };
+        vis_polyfill(qx, qy, 4, vis_hsv(260, 90, 10));
+    }
+    /* one slow blinking light on the horizon */
+    if ((vis_dancer_frame / 45) % 2 == 0)
+        vis_disc(520 + pan, 256, 3, vis_hsv(0, 230, 200));
+    /* road-sign silhouette */
+    frect(96 + pan, 316, 4, 66, vis_hsv(0, 0, 30));
+    {
+        int px[4] = { 76 + pan, 124 + pan, 136 + pan, 88 + pan };
+        int py[4] = { 316, 316, 292, 292 };
+        vis_polyfill(px, py, 4, vis_hsv(0, 0, 36));
+    }
+    /* perspective road to the vanishing point */
+    {
+        int vpx = 320 + pan, vpy = 262;
+        int px[4] = { 150, 490, vpx + 14, vpx - 14 };
+        int py[4] = { 480, 480, vpy, vpy };
+        vis_polyfill(px, py, 4, vis_hsv(250, 40, 20));
+        vis_line(150, 480, vpx - 14, vpy, vis_hsv(45, 120, 90));
+        vis_line(490, 480, vpx + 14, vpy, vis_hsv(45, 120, 90));
+        /* receding centre dashes moving with the beat */
+        float frac = (float)(tick % 24u) / 24.0f;
+        for (int k = 0; k < 7; k++) {
+            float d = ((float)k + frac) / 7.0f;
+            int y = vpy + (int)((480 - vpy) * d * d);
+            int w = 2 + (int)(22.0f * d);
+            frect(vpx - w / 2, y, w, 3 + (int)(6.0f * d), vis_hsv(45, 160, 70 + (int)(d * 110.0f)));
+        }
+    }
+    vis_dancer_stage(env, energy, tick, playing);
+    /* dust motes in the headlight-less dark */
+    for (int i = 0; i < 16; i++) {
+        int x = (int)(((uint32_t)i * 89u + (uint32_t)vis_dancer_frame) % 640u) + pan;
+        int y = 280 + (i * 23) % 170;
+        fpx(x, y, vis_hsv(35, 90, 46));
+    }
+}
+
+/* --- LIGHT CATHEDRAL --- */
+static void vis_render_cathedral(float env, int beat)
+{
+    (void)beat;
+    uint32_t tick = r36s_beat_tick();
+    int playing = ps_playing();
+    float energy = vis_scene_begin(1.0f);
+    int pan = vis_steer_pan;
+    vis_scene_gradient(255, 80, 4, 255, 9);
+    frect(0, 380, 640, 100, vis_hsv(255, 70, 12));
+    for (int r = 0; r < 5; r++) vis_line(0, 388 + r * 20, 640, 388 + r * 20, vis_hsv(255, 60, 18));
+    vis_dancer_stage(env, energy, tick, playing);
+    /* beams AFTER the stage would wash the actors; the spec's layer
+     * order is backdrop -> stage -> light layer, and the beams ARE
+     * the light layer: drawn as narrow bright cores + pools. */
+    for (int b = 0; b < 6; b++) {
+        float sway = sinf((float)vis_dancer_frame * 0.008f + (float)b * 1.1f) * 22.0f;
+        int tx = 70 + b * 100 + pan, bx = tx + (int)sway + (320 - tx) / 6;
+        int v = 26 + (int)(vis_bar[b * 3] * 150.0f) + (int)(vis_bar[b * 3 + 1] * 60.0f);
+        if (v > 235) v = 235;
+        int px[4] = { tx - 7, tx + 7, bx + 24, bx - 24 };
+        int py[4] = { 0, 0, 384, 384 };
+        vis_polyfill(px, py, 4, vis_hsv(45 + b * 8, 90, v / 3));
+        vis_line(tx, 0, bx, 384, vis_hsv(45 + b * 8, 70, v));
+        vis_scene_ellipse(bx, 392, 30, 6, vis_hsv(45 + b * 8, 90, v / 2));
+    }
+    /* one slow bright over-pass sweep every few phrases */
+    {
+        int phrase = (int)((tick / 24u) / 16u);
+        if (phrase % 4 == 3) {
+            int sx = (int)(((tick / 24u) % 64u) * 10u);
+            frect(sx - 30, 0, 60, 480, vis_hsv(45, 40, 18));
+            vis_line(sx, 0, sx - 40, 480, vis_hsv(45, 30, 90));
         }
     }
 }
 
+/* --- SEAFRONT PIER --- */
+static void vis_render_pier(float env, int beat)
+{
+    (void)beat;
+    uint32_t tick = r36s_beat_tick();
+    int playing = ps_playing();
+    float energy = vis_scene_begin(0.35f);
+    int pan = vis_steer_pan;
+    float level = vis_level();
+    /* dusk sky to horizon at ~55% */
+    for (int i = 0; i < 9; i++)
+        frect(0, i * 30, 640, 30, vis_hsv(268 - i * 4, 150, 34 - i * 2));
+    vis_disc(512 + pan, 74, 17, vis_hsv(45, 70, 165));   /* moon */
+    frect(0, 264, 640, 100, vis_hsv(230, 120, 20));      /* sea */
+    /* moon reflection sparkle dashes, brightness from bands */
+    for (int i = 0; i < 42; i++) {
+        uint32_t s = 999u + (uint32_t)i * 613u;
+        s = s * 1664525u + 1013904223u; int dx = (int)((s >> 8) % 61u) - 30;
+        int y = 272 + (i * 7) % 88;
+        int v = 34 + (int)(vis_bar[i % 24] * 150.0f);
+        frect(512 + pan + dx + (int)(sinf((float)(vis_dancer_frame + i * 9) * 0.06f) * 4.0f), y, 12, 2, vis_hsv(45, 80, v));
+    }
+    /* lighthouse beam sweeping slowly, far left */
+    {
+        float a = sinf((float)vis_dancer_frame * 0.006f);
+        int ex = 40 + pan + (int)(a * 120.0f) + 120;
+        vis_line(40 + pan, 240, ex, 218, vis_hsv(48, 60, 70));
+        frect(34 + pan, 238, 12, 26, vis_hsv(0, 0, 44));
+    }
+    /* plank deck foreground */
+    frect(0, 364, 640, 116, vis_hsv(28, 110, 22));
+    for (int r = 0; r < 6; r++) {
+        int y = 372 + r * 18;
+        vis_line(0, y, 640, y, vis_hsv(28, 100, 12));
+        for (int j = 0; j < 8; j++) frect(j * 82 + (r & 1) * 30 + pan, y, 3, 14, vis_hsv(28, 100, 14));
+    }
+    /* railing posts in perspective */
+    for (int i = 0; i < 7; i++) {
+        int x = 20 + i * 100 + pan;
+        frect(x, 306, 5, 62, vis_hsv(28, 90, 30));
+    }
+    vis_line(0, 312, 640, 312, vis_hsv(28, 90, 34));
+    vis_dancer_stage(env, energy, tick, playing);
+    /* festoon lights swaying between the posts, bright with level */
+    for (int seg = 0; seg < 6; seg++) {
+        int x0 = 22 + seg * 100 + pan, x1 = x0 + 100;
+        for (int s2 = 0; s2 <= 10; s2++) {
+            float tt = (float)s2 / 10.0f;
+            int x = x0 + (int)((x1 - x0) * tt);
+            int y = 314 + (int)(sinf(tt * 3.14159f) * 16.0f)
+                  + (int)(sinf((float)vis_dancer_frame * 0.02f + (float)seg) * 2.0f);
+            if (s2 % 2 == 0)
+                vis_disc(x, y + 3, 3, vis_hsv(38, 190, 70 + (int)(level * 160.0f)));
+            else
+                fpx(x, y, vis_hsv(38, 120, 60));
+        }
+    }
+}
+
+/* --- DANCING CATS: their own renderer, two traced cats --- */
+static void vis_render_cats(float env, int beat)
+{
+    (void)beat;
+    uint32_t tick = r36s_beat_tick();
+    int playing = ps_playing();
+    float energy = vis_scene_begin(0.8f);
+    int pan = vis_steer_pan;
+    float level = vis_level();
+    vis_scene_gradient(262, 130, 9, 262, 17);
+    vis_scene_stars(36, 150, 2024u);
+    frect(0, VIS_DANCER_FLOOR, 640, 480 - VIS_DANCER_FLOOR, vis_hsv(258, 140, 16));
+    vis_line(0, VIS_DANCER_FLOOR, 640, VIS_DANCER_FLOOR, vis_hsv(255, 120, 44 + (int)(env * 50.0f)));
+    /* string of small lights */
+    for (int seg = 0; seg < 8; seg++) {
+        int x0 = seg * 80 + pan;
+        for (int s2 = 0; s2 <= 8; s2++) {
+            float tt = (float)s2 / 8.0f;
+            int x = x0 + (int)(80.0f * tt);
+            int y = 52 + (int)(sinf(tt * 3.14159f) * 12.0f);
+            if (s2 % 2 == 0) vis_disc(x, y + 3, 2, vis_hsv(40, 180, 60 + (int)(level * 150.0f)));
+        }
+    }
+    vis_steer_zoom = idle_active ? (1.0f + 0.18f * (-vis_steer_ly)) : 1.0f;
+    {
+        int phrase = (int)((tick / 24u) / 16u);
+        float bounce = env * (3.0f + 7.0f * energy);
+        float S = 0.95f * (idle_active && vis_steer_ly != 0.0f ? vis_steer_zoom : 1.0f);
+        const uint8_t *dl = catl_loops[phrase % CATL_NLOOPS].data;
+        int nl = catl_loops[phrase % CATL_NLOOPS].frames;
+        const uint8_t *dr = catr_loops[phrase % CATR_NLOOPS].data;
+        int nr = catr_loops[phrase % CATR_NLOOPS].frames;
+        vis_dancer_calc(0, dl, nl, tick, playing, 235.0f + pan, S, bounce, 0.0f, 0);
+        vis_dancer_calc(1, dr, nr, tick, playing, 405.0f + pan, S, bounce, 0.0f, 12);
+        vis_meld_apply(2, NULL, energy);   /* the cats receive the meld too */
+        uint16_t rim = r36s_vis_part_col(vis_dancer_part, 120 + (int)(env * 120.0f));
+        vis_dancer_paint(vd_ix[0], vd_iy[0], vis_dancer_trt, env, rim, 235 + pan);
+        vis_dancer_paint(vd_ix[1], vd_iy[1], vis_dancer_trt, env, rim, 405 + pan);
+        vd_inst_n = 2;
+        if (vis_dancer_glitch > 0) vis_dancer_glitch--;
+    }
+}
+
+/* ================================================================
+ * wf11: WARP FACTOR 11 — the recreated visual engine (Ian,
+ * 2026-12-17/18). A SECOND, separate instance of the vendored
+ * core, at 640x480 internal resolution (Ian's ruling: "this is
+ * an audio app, not necessarily a video app"); the present path
+ * upscales it to the panel like every frame. The architectural
+ * heart: the dancers are drawn INTO the engine's own frame
+ * BEFORE the zoom/feedback pass runs — the goom_set_inject_cb
+ * hook (patches/wf11-goom-inject.patch) fires inside goom_update
+ * on p1, the very buffer the zoom filter is about to read — so
+ * the field itself stretches, smears and dissolves the company.
+ * This is NOT the GOOMSTAGE composite (field behind, cast in
+ * front): here there is no "in front" — the cast is IN the
+ * river. The cast picture is the shared stage's own output
+ * (vis_dancer_stage, on the GOOMSTAGE scheduler state), captured
+ * into a scratch each frame and injected on the next update: a
+ * one-frame pipeline, so the company you see in the field is
+ * always being pulled apart by the current a frame later.
+ * Cost discipline (the Goom law, tightened for 640x480):
+ * half-rate updates, an update over 20 ms skips the next, and
+ * an EMA cost cap that sheds update rate (/2 -> /4 -> /8)
+ * before any frame is dropped; the audio path is never touched.
+ * The user-facing name is WARP FACTOR 11 everywhere; the core's
+ * own name survives only in its LGPL attribution (goom/COPYING).
+ * ================================================================ */
+#define VIS_WF11_W 640
+#define VIS_WF11_H 480
+static PluginInfo *vis_wf11;
+static uint32_t vis_wf11_buf[VIS_WF11_W * VIS_WF11_H];
+static uint16_t vis_wf11_cast[VIS_WF11_W * VIS_WF11_H];
+static int vis_wf11_ready, vis_wf11_skip, vis_wf11_div = 2, vis_wf11_tick;
+static uint32_t vis_wf11_us, vis_wf11_overruns;
+static float vis_wf11_ema_ms;
+static int vis_wf11_hot;   /* consecutive hot updates at this divider */
+
+static void vis_wf11_inject(Pixel *buf, int w, int h, void *data)
+{
+    (void)data;
+    if (w != VIS_WF11_W || h != VIS_WF11_H) return;
+    for (int i = 0; i < VIS_WF11_W * VIS_WF11_H; i++) {
+        uint16_t c = vis_wf11_cast[i];
+        if (!c) continue;
+        buf[i].val = (((uint32_t)(c >> 11) & 31u) << 19)
+                   | (((uint32_t)(c >> 5) & 63u) << 10)
+                   | (((uint32_t)c & 31u) << 3);
+    }
+}
+
+static void vis_wf11_step(void)
+{
+    if (!vis_wf11_ready) {
+        vis_wf11 = goom_init(VIS_WF11_W, VIS_WF11_H);
+        if (vis_wf11) {
+            goom_set_screenbuffer(vis_wf11, vis_wf11_buf);
+            goom_set_inject_cb(vis_wf11, vis_wf11_inject, NULL);
+        }
+        vis_wf11_ready = 1;
+        logmsg("vis: WARP FACTOR 11 init %s (640x480 internal, dancers in the field)\n",
+               vis_wf11 ? "ok" : "FAILED");
+    }
+    if (!vis_wf11) return;
+    vis_wf11_tick++;
+    if (vis_wf11_skip) { vis_wf11_skip = 0; return; }
+    if (vis_wf11_tick % vis_wf11_div) return;
+    gint16 data[2][512];
+    for (int i = 0; i < 512; i++) {
+        int idx = (vis_wave_wr - 512 + i) & (VIS_WAVE_N - 1);
+        data[0][i] = vis_wave_l[idx];
+        data[1][i] = vis_wave_r[idx];
+    }
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    goom_update(vis_wf11, data, 0, 15.0f);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    vis_wf11_us = (uint32_t)((t1.tv_sec - t0.tv_sec) * 1000000u
+                             + (uint32_t)((t1.tv_nsec - t0.tv_nsec) / 1000));
+    float ms = (float)vis_wf11_us / 1000.0f;
+    vis_wf11_ema_ms = vis_wf11_ema_ms > 0.0f
+        ? vis_wf11_ema_ms * 0.8f + ms * 0.2f : ms;
+    if (vis_wf11_us > 20000u) { vis_wf11_skip = 1; vis_wf11_overruns++; }
+    if (vis_wf11_ema_ms > 14.0f && vis_wf11_div < 8) {
+        if (++vis_wf11_hot >= 30) {
+            vis_wf11_div *= 2;
+            vis_wf11_hot = 0;
+            logmsg("vis: WF11 cost cap — update rate /%d (ema %.1f ms)\n",
+                   vis_wf11_div, vis_wf11_ema_ms);
+        }
+    } else vis_wf11_hot = 0;
+}
+
+static void vis_render_wf11(float env, int beat)
+{
+    /* the GOOMSTAGE scheduler preamble — the state is shared, so
+     * flipping between the stages never restarts the show */
+    uint32_t tick = r36s_beat_tick();
+    int beatcount = (int)(tick / 24u);
+    float level = vis_level();
+    int playing = ps_playing();
+    vis_dancer_frame++;
+    {
+        float tgt_e = playing ? level * 1.9f : 0.07f;
+        if (tgt_e > 1.0f) tgt_e = 1.0f;
+        vis_dancer_energy += (tgt_e - vis_dancer_energy) * 0.05f;
+    }
+    {
+        int chap = -1;
+        r36s_expect("chapter", &chap);
+        if (vis_dancer_last_chapter < 0) vis_dancer_last_chapter = chap;
+        else if (chap != vis_dancer_last_chapter) {
+            vis_dancer_last_chapter = chap;
+            vis_dancer_glitch_start();
+        }
+    }
+    if (beat && playing) {
+        int bar = beatcount / 4;
+        if (vis_dancer_last_bar < 0) vis_dancer_last_bar = bar;
+        if (bar != vis_dancer_last_bar) {
+            vis_dancer_last_bar = bar;
+            if (bar % 4 == 0) vis_dancer_phrase_cut();
+        }
+        if (vis_dancer_energy > 0.8f && (vis_dancer_rand() % 100u) < 6u)
+            vis_dancer_glitch_start();
+    }
+
+    vis_wf11_step();
+    if (!vis_wf11) return;
+    /* present the field 1:1 into the frame */
+    for (int i = 0; i < VIS_WF11_W * VIS_WF11_H; i++) {
+        uint32_t px = vis_wf11_buf[i];
+        frame640[i] = (uint16_t)((((px >> 19) & 0x1Fu) << 11)
+                               | (((px >> 10) & 0x3Fu) << 5)
+                               | ((px >> 3) & 0x1Fu));
+    }
+    if (!idle_active)
+        frect(0, 0, 640, 26, r36s_vis_part_col(1, 14));
+    /* capture the company for the next inject: the shared stage
+     * drawn alone on black (the house frame_scratch save/restore),
+     * so what enters the field is the cast and only the cast */
+    memcpy(frame_scratch, frame640, sizeof frame640);
+    memset(frame640, 0, sizeof frame640);
+    vis_meld_level = 0.8f;
+    vis_dancer_stage(env, vis_dancer_energy, tick, playing);
+    memcpy(vis_wf11_cast, frame640, sizeof vis_wf11_cast);
+    memcpy(frame640, frame_scratch, sizeof frame640);
+}
 static void render_vis(void)
 {
-    /* background: a darkened part colour — the tint drifts with the
-     * music, like the firmware screen. */
+    /* background: the stock darkened part colour, the tint
+     * drifting with the music (max2frames: the VIS plate is
+     * retired with all the plates — modes that paint their own
+     * field cover this fill, as they always did). */
     frect(0, 0, 640, 480, r36s_vis_part_col(1, 14));
     uint32_t tick = r36s_beat_tick();
     float env = 0.0f;
     int beat = vis_beat_update(tick, &env);   /* v19: the seven (env, beat) modes take it */
     if (!ps_playing()) env = 0.0f;
-    /* FFT first: the bars feed SPECTRUM and also PLANETS/ORGANIC. */
+    /* FFT first: the bars feed CLUB's lasers (SPECTRUM itself is
+     * deleted — the FFT machinery stays for the survivors). */
     if (vis_fft_dirty) {
         float in[VIS_FFT_N], mag[VIS_FFT_N / 2];
         for (int n = 0; n < VIS_FFT_N; n++) {
@@ -6513,63 +7691,40 @@ static void render_vis(void)
      * which fills the whole frame and draws its own HUD strips, so
      * the title row below is drawn AFTER the picture, on the strips). */
     switch (vis_mode) {
-    case VIS_SPECTRUM: vis_render_spectrum(); break;
-    case VIS_SCOPE: vis_render_scope(); break;
-    case VIS_PLASMA: vis_render_plasma(env); break;
-    case VIS_VECTOR: vis_render_vector(); break;
-    case VIS_PLANETS: vis_render_planets(env); break;
-    case VIS_ORGANIC: vis_render_organic(env); break;
-    case VIS_TUNNEL: vis_render_tunnel(env); break;
-    case VIS_STARFIELD: vis_render_starfield(env); break;
-    case VIS_KALEIDOSCOPE: vis_render_kaleidoscope(env); break;
-    case VIS_FIRE: vis_render_fire(env); break;
-    case VIS_RADIAL: vis_render_radial(env); break;
-    case VIS_WAVE: vis_render_wave(env); break;
-    case VIS_GOOM: vis_render_goom(); break;
-    case VIS_SYNTHWAVE: vis_render_synthwave(env); break;
-    case VIS_RADAR: vis_render_radar(env, beat); break;
-    case VIS_INVADERS: vis_render_invaders(env, beat); break;
-    case VIS_MAZE: vis_render_maze(env, beat); break;
-    case VIS_VECTCUBE: vis_render_vectcube(env); break;
-    case VIS_HELIX: vis_render_helix(env); break;
-    case VIS_VORTEX: vis_render_vortex(env); break;
-    case VIS_LISSAJOUS: vis_render_lissajous(env); break;
-    case VIS_WARP: vis_render_warp(env); break;
-    case VIS_WAVEFORM: vis_render_waveform(env, beat); break;
-    case VIS_MILKDROP: vis_render_milkdrop(env, beat); break;
-    case VIS_MATRIX: vis_render_matrix(env, beat); break;
-    case VIS_CONWAY: vis_render_conway(env, beat); break;
-    case VIS_FOREST: vis_render_forest(env, beat); break;
-    case VIS_LAKE: vis_render_lake(env, beat); break;
-    case VIS_SKY: vis_render_sky(env, beat); break;
-    case VIS_BEACH: vis_render_beach(env, beat); break;
-    case VIS_DESERT: vis_render_desert(env, beat); break;
+    case VIS_DANCER: vis_render_dancer(env, beat); break;
     case VIS_CLUB: vis_render_club(env, beat); break;
-    case VIS_CAMP: vis_render_camp(env, beat); break;
-    case VIS_FARM: vis_render_farm(env, beat); break;
-    case VIS_CITY: vis_render_city(env, beat); break;
-    case VIS_OCEAN: vis_render_ocean(env, beat); break;
-    case VIS_MOUNTAINS: vis_render_mountains(env, beat); break;
-    case VIS_SPACE: vis_render_space(env, beat); break;
-    case VIS_RAIN: vis_render_rain(env, beat); break;
-    case VIS_SUNSET: vis_render_sunset(env, beat); break;
+    case VIS_GOOMSTAGE: vis_render_goomstage(env, beat); break;
+    case VIS_DANCEFLOOR: vis_render_dancefloor(env, beat); break;
+    case VIS_WAREHOUSE: vis_render_warehouse(env, beat); break;
+    case VIS_CAMPFIRE: vis_render_campfire(env, beat); break;
+    case VIS_DESERT: vis_render_desert(env, beat); break;
+    case VIS_CATHEDRAL: vis_render_cathedral(env, beat); break;
+    case VIS_PIER: vis_render_pier(env, beat); break;
+    case VIS_CATS: vis_render_cats(env, beat); break;
+    case VIS_WF11: vis_render_wf11(env, beat); break;
     }
     /* --- title row: VIS + mode name + the world name in the
      * firmware's rainbow, beat count at the right. Drawn after the
-     * picture (v17: GOOM's HUD strips would erase it otherwise). */
-    ftext(8, 6, 2, C_TEXT, "VIS");
-    {
-        int mx = 8 + ftext_w("VIS", 2) + 8;
-        ftext(mx, 6, 2, r36s_vis_part_col(vis_mode % 6, 255), vis_mode_names[vis_mode]);
-        const char *w = ps_world_name(ps_world_now());
-        int x = mx + ftext_w(vis_mode_names[vis_mode], 2) + 16;
-        for (int i = 0; w[i]; i++, x += 8)
-            ftext(x, 6, 2, r36s_vis_world_col(i), (char[]){ w[i], 0 });
-    }
-    {
-        char beat[24];
-        snprintf(beat, sizeof beat, "BEAT %u", (unsigned)(tick / 24u));
-        ftext(640 - 8 - ftext_w(beat, 2), 6, 2, C_DIMT, beat);
+     * picture (v17: GOOM's HUD strips would erase it otherwise).
+     * v27: hidden while the idle screensaver is active — the idle
+     * VIS is the pure picture, no text at all. */
+    if (!idle_active) {
+        ftext(8, 6, 2, C_TEXT, "VIS");
+        {
+            int mx = 8 + ftext_w("VIS", 2) + 8;
+            ftext(mx, 6, 2, C_DIMT, page_pos_text());   /* v29d: the page-cycle position (never while idle — this whole row is idle-gated) */
+            mx += ftext_w(page_pos_text(), 2) + 8;
+            ftext(mx, 6, 2, r36s_vis_part_col(vis_mode % 6, 255), vis_mode_names[vis_mode]);
+            const char *w = ps_world_name(ps_world_now());
+            int x = mx + ftext_w(vis_mode_names[vis_mode], 2) + 16;
+            for (int i = 0; w[i]; i++, x += 8)
+                ftext(x, 6, 2, r36s_vis_world_col(i), (char[]){ w[i], 0 });
+        }
+        {
+            char beat[24];
+            snprintf(beat, sizeof beat, "BEAT %u", (unsigned)(tick / 24u));
+            ftext(640 - 8 - ftext_w(beat, 2), 6, 2, C_DIMT, beat);
+        }
     }
     /* --- beat pulse: the frame border, bright on the beat and
      * falling away through it (u*u, the firmware's own shape). The
@@ -6578,8 +7733,9 @@ static void render_vis(void)
      * (the KICK part's colour), so the beat flash reads as a deep red
      * glow against the mode pictures. The 4/2/1-px steps and the
      * u*u envelope are unchanged; dim565() takes the faintest step
-     * to 0x4000. */
-    {
+     * to 0x4000. v27: hidden while the idle screensaver is active —
+     * the idle VIS is pure picture, no border either. */
+    if (!idle_active) {
         uint16_t rc = VIS_BEAT_BORDER_COL;
         if (env > 0.6f) {
             fborder(4, 4, 632, 472, 4, rc);
@@ -6589,8 +7745,10 @@ static void render_vis(void)
             fborder(4, 4, 632, 472, 1, dim565(rc));
         }
     }
-    /* --- info block: BPM, AUTO PLAY, selected knob (red, as v13). */
-    {
+    /* --- info block: BPM, AUTO PLAY, selected knob (red, as v13).
+     * v27: hidden while the idle screensaver is active, like the
+     * title row — the idle VIS is the pure picture, no info text. */
+    if (!idle_active) {
         char buf[32];
         int au_on = 0;
         r36s_expect("autoplay", &au_on);
@@ -6605,24 +7763,35 @@ static void render_vis(void)
             battery_text(bb, sizeof bb);
             if (bb[0]) { ftext(px, 372, 2, C_TEXT, bb); px += ftext_w(bb, 2) + 16; }
             play_ind_draw(px, 372, 2);
+            /* v24: the genre, right of the play indicator. */
+            /* v32: the genre follows the indicator's word, which
+             * now starts at px + 12*sc (the tiny dancer's slot). */
+            genre_status_draw(px + 24 + ftext_w("PLAYING", 2) + 16, 372, 2);
         }
-        ftext(8, 392, 2, au_on ? C_LATCH : 0xF800u, au_on ? "AUTO PLAY ON" : "AUTO PLAY OFF");
-        {
-            const char *kname = r36s_knob_name(knob_sel);
-            char kb[16];
-            snprintf(kb, sizeof kb, "KNOB K%d ", knob_sel + 1);
-            ftext(8, 412, 2, C_DIMT, kb);
-            if (kname && kname[0])
-                ftext(8 + ftext_w(kb, 2), 412, 2, 0xF800u, kname);
-        }
-        ftext(8, 448, 1, C_DIMT, "D-PAD PAGE   L2/R2 KNOB   L-STICK PUNCH   R-STICK KNOB   A MODE   R3 ECHO");
+        /* v29e: AUTO PLAY + the hook moved above the BPM line —
+         * the unified knob strip owns y 390/418 now (below), and
+         * the old KNOB K# line is gone: the strip IS that line,
+         * in the frame's own geometry. */
+        ftext(8, 352, 2, au_on ? C_LATCH : 0xF800u, au_on ? "AUTO PLAY ON" : "AUTO PLAY OFF");
+        /* v26: the selected hook, right of the AUTO PLAY state. v35: size 2, on the line (was size 1 centred on it). */
+        hook_status_draw(8 + ftext_w(au_on ? "AUTO PLAY ON" : "AUTO PLAY OFF", 2) + 16, 352, 2, 0);
+        /* v35: the hint line doubles — split in two at size 2
+         * (the single line is 84 chars, too wide for 2x). */
+        ftext(8, 438, 2, C_DIMT, "D-PAD PAGE   L2/R2 KNOB   L-STICK NAV   R-STICK KNOB");   /* v38 (F6): the stick navigates now */
+        ftext(8, 456, 2, C_DIMT, "A MODE   B CYCLE   R3 ECHO");
+        /* v29e: the frame — the lower knob strip, with CYCLE in
+         * its fifth cell (drawn last, over the picture). */
+        el_knob_strip();
     }
 }
 /* ------------------------------------------------------- WARP splash (v15) --- */
-/* The startup splash — the loader says WARP, not Rhino Tiger. The
+/* The startup splash — the loader says WARP. The
  * splash is the WARP logo (warp-logo-indy-640x480.png: a glowing
  * cyan wireframe globe, its grid warped like spacetime, orbit
- * rings, bold WARP across the centre, pure black background). It
+ * rings, bold WARP across the centre, pure black background). v28:
+ * two orange taglines — "Open Source evolving sauce" in bold orange
+ * under WARP, and "made for free to free you" in orange along the
+ * bottom (the wording settled on 2026-12-07). It
  * is converted at build time to generated/warp_splash.h
  * (tools/gen_splash.py; bundled, like the font header) — a flat
  * 640x480 RGB565 array, the framebuffer's own format, so this file
@@ -6637,7 +7806,14 @@ static void render_vis(void)
  * exactly when it always did. The classic Warp Records globe
  * (warp-logo.png, 222x222) was the fallback if Indy's logo could
  * not be converted cleanly; it converted fine, so it is not used.
- */
+ *
+ * v32 (theming v2): the splash wears the theme's colours — the
+ * bitmap's luminance remapped through the live palette steps
+ * (r36s_theme_pal 0..4, then white). NEON (theme 0) keeps the
+ * original artwork byte for byte. The remap is built once per
+ * theme into a cached copy, so the per-frame cost stays a memcpy;
+ * the theme is read live, so a stored non-NEON theme colours the
+ * splash from the first frame the settings are in. */
 #include "generated/warp_splash.h"
 
 static int warp_splash_on(void)
@@ -6646,9 +7822,45 @@ static int warp_splash_on(void)
     r36s_expect("held", &held);
     return held;
 }
+
+static uint16_t splash_duo[640 * 480];
+static int splash_duo_theme = -1;
+
+static void splash_duotone_build(int t)
+{
+    splash_duo_theme = t;
+    if (t == 0) {   /* NEON: the original artwork, untouched */
+        memcpy(splash_duo, warp_splash, sizeof splash_duo);
+        return;
+    }
+    static const uint8_t pos[6] = { 0, 64, 128, 176, 216, 255 };
+    uint16_t stops[6];
+    for (int i = 0; i < 5; i++) stops[i] = r36s_theme_pal(i);
+    stops[5] = 0xFFFFu;
+    uint16_t lut[256];
+    for (int v = 0; v < 256; v++) {
+        int s = 0;
+        while (s < 4 && v > pos[s + 1]) s++;
+        int span = pos[s + 1] - pos[s];
+        int f = span ? (v - pos[s]) * 256 / span : 0;
+        uint16_t a = stops[s], b = stops[s + 1];
+        int ar = ((a >> 11) & 31) * 8, ag = ((a >> 5) & 63) * 4, ab = (a & 31) * 8;
+        int br = ((b >> 11) & 31) * 8, bg = ((b >> 5) & 63) * 4, bb = (b & 31) * 8;
+        int r = ar + (br - ar) * f / 256, g = ag + (bg - ag) * f / 256, bl = ab + (bb - ab) * f / 256;
+        lut[v] = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (bl >> 3));
+    }
+    for (int i = 0; i < 640 * 480; i++) {
+        uint16_t p = warp_splash[i];
+        int r = ((p >> 11) & 31) * 8, g = ((p >> 5) & 63) * 4, b = (p & 31) * 8;
+        splash_duo[i] = lut[(r * 77 + g * 150 + b * 29) >> 8];
+    }
+}
+
 static void render_warp_splash(void)
 {
-    memcpy(frame640, warp_splash, sizeof warp_splash);
+    int t = r36s_theme();
+    if (t != splash_duo_theme) splash_duotone_build(t);
+    memcpy(frame640, splash_duo, sizeof splash_duo);
 }
 /* --- DX7 voices (v22, part 3): the six alive voices from the
  * Richard_DX9 SysEx bank, parsed from the 32-voice bulk dump
@@ -6804,6 +8016,25 @@ static const uint8_t *dx7_algo_flags(int algo)
  *    own phase, scaled by fb/7 * 0.5 cycle. --- */
 #define DX7_MAXVOICE 8
 #define DX7_LEVEL 0.07f        /* per-voice peak (velocity 80) — same as the lush voice */
+/* v29: per-voice make-up gains (DX7_LEVEL per voice). The six
+ * patches left the factory at very different levels (DX9.10 was
+ * ~11 dB under LUSH in the full mix). Two-stage measurement
+ * (RELEASE-v29.md has the tables): full-mix headless renders on
+ * FLIM at the follow root (31) set the first pass and proved
+ * DX9.14 at x1.52 sits exactly on LUSH; a standalone driver
+ * playing the real FLIM pattern through this file's renderer
+ * then equalised every voice's raw bus RMS to DX9.14's, which
+ * is the table below. Applied to the note's peak in
+ * dx7_note_on, so velocity behaviour is unchanged, just
+ * scaled. Index order = dx7_voices[] order. */
+static const float dx7_voice_gain[6] = {
+    7.22f,   /* DX9.10 */
+    2.22f,   /* DX9.18 */
+    3.37f,   /* DX9.2 */
+    4.52f,   /* DX9.8 */
+    4.50f,   /* DX9.9 */
+    1.52f,   /* DX9.14: the anchor (full-mix proof: level with LUSH) */
+};
 #define DX7_REL_FADE_S 1.5f    /* release fade (see the note above) */
 #define DX7_SIN_N 1024
 static float dx7_sin_tab[DX7_SIN_N];
@@ -6916,7 +8147,7 @@ static void dx7_note_on(int voice_idx, int note, int vel, uint32_t off_tick)
     n->rel_time = 0.0f;
     n->lfo_freq = 0.05f * powf(800.0f, (float)def->lfo_spd / 99.0f);
     n->lfo_dly_s = (float)def->lfo_dly / 99.0f * 4.0f;
-    n->peak = DX7_LEVEL * (float)(vel < 1 ? 1 : vel > 127 ? 127 : vel) / 80.0f;
+    n->peak = DX7_LEVEL * dx7_voice_gain[voice_idx] * (float)(vel < 1 ? 1 : vel > 127 ? 127 : vel) / 80.0f;   /* v29: the per-voice make-up gain (see dx7_voice_gain) */
     n->pan = (float)(((note * 7) % 5) - 2) * 0.12f;
     for (int o = 0; o < 6; o++) {
         const dx7_op_def_t *d = &def->op[o];
@@ -7101,16 +8332,26 @@ static void dx7_render(float *out_l, float *out_r)
  * hooks sounded awful while the full-speed ones sounded right. The
  * v15 player played every hook at half-time (one hook quarter = 2
  * engine beats, effective 68 BPM) — that was a bad call, and it is
- * gone: hook ticks now map 1:1 onto the engine's 136 BPM grid, so
+ * gone: hook ticks now map 1:1 onto the engine's beat grid, so
  * the 8-bar hook spans 8 engine bars. In ticks: the engine has 24
  * ticks per beat, the hook 480 per quarter, so one engine beat is
  * 480 hook-ticks and one engine tick is 20 hook-ticks. Fast motifs
  * (Thunderstruck's 16ths, Chop Suey's chugs) play fast — at their
  * real speed; nothing is slowed down. The scheduler is driven by
  * rendered frames (not wall time), so the hook stays locked to the
- * engine's audible output: it advances HOOK_TICKS_PER_FRAME per
+ * engine's audible output: it advances hook_tpf() ticks per
  * rendered frame, only while the engine is playing (ps_playing);
  * pausing releases the voices instead of cutting them.
+ *
+ * LIVE TEMPO (v38, audit F1) — hook_tpf() reads the LIVE global
+ * BPM (ps_bpm(), clamped 50..250), exactly as the MACRO track's
+ * macro_tpf() always has. The v17..v37 scheduler hardcoded 136 in
+ * HOOK_TICKS_PER_FRAME, so at any other global tempo the hook
+ * looped at 136 against the backing — the one tempo rule ("all
+ * tempos, all hooks, all genres, at the global bpm — only the
+ * user adjusts the global bpm") violated by the hook player. A
+ * tempo change mid-hook moves only the rate: hook_pos is a tick
+ * cursor, so nothing restarts, re-pitches or glitches.
  *
  * THE DATA — hooks/flim_core.h and hooks/heliosphan_core.h, copied
  * verbatim from the PERF1 kit (Developer/artist-seeds/WARP/*), plus
@@ -7121,7 +8362,7 @@ static void dx7_render(float *out_l, float *out_r)
  * engine already has its own kick/perc, and the hook's drum notes
  * are MIDI drum pitches, not melody). To add another hook later,
  * drop its *_core.h in src/hooks/ and add one row to hook_defs[]
- * below — see hooks/README.md for the format. 24 hooks in total
+ * below — see hooks/README.md for the format. 25 hooks in total
  * (FLIM + HELIOSPHAN + 22), so the page is a scrollable list.
  *
  * THE PAGE — HOOKS is a host-owned page in the SELECT cycle, one
@@ -7130,7 +8371,7 @@ static void dx7_render(float *out_l, float *out_r)
  * back to VIS, any firmware page change (R3 to ECHO, ...) closes
  * it. D-pad U/D on the page cycles the hook OFF -> FLIM ->
  * HELIOSPHAN -> ... -> THUNDERSTRUCK -> OFF (D-pad U/D anywhere
- * else still drives the PRESET encoder). With 24 hooks the page is
+ * else still drives the PRESET encoder). With 25 hooks the page is
  * a scrollable list: 8 rows visible, the selected one in red, the
  * window follows the selection, and a "ROWS a-b OF 25" readout plus
  * ^/v markers show where the window sits. The selected hook loops
@@ -7149,7 +8390,7 @@ static void dx7_render(float *out_l, float *out_r)
  * v18 — ROTATION: when AUTO PLAY is running and the engine moves to
  * a new chapter, the host picks a random hook from the 24 (never the
  * same twice in a row; the order varies between runs) and switches
- * to it; a ROTATE toggle on the HOOKS page (default ON, A toggles
+ * to it; a ROTATE toggle on the HOOKS page (default OFF, A toggles
  * it) controls it, and a manual pick while ROTATE is on plays until
  * the next chapter change. LUSH, DREAMY VOICE: the hook synth is
  * revoiced — three slightly detuned oscillators per note (chorus-like
@@ -7186,6 +8427,7 @@ static void dx7_render(float *out_l, float *out_r)
 #include "hooks/fire_woman_core.h"
 #include "hooks/back_in_black_core.h"
 #include "hooks/thunderstruck_core.h"
+#include "hooks/blue_monday_core.h"   /* v35: hook 25 — cut in hooks-genx (BLUE-MONDAY.md) */
 
 /* --- the hook table: one row per hook. Adding a hook = one row.
  * Order: the v15 pair first, then by artist (Muse, The Cure,
@@ -7202,49 +8444,56 @@ enum { HOOK_OFF, HOOK_FLIM, HOOK_HELIOSPHAN,
        HOOK_CHOP_SUEY, HOOK_TOXICITY,
        HOOK_KILLING_IN_THE_NAME, HOOK_BULLS_ON_PARADE,
        HOOK_SHE_SELLS_SANCTUARY, HOOK_FIRE_WOMAN,
-       HOOK_BACK_IN_BLACK, HOOK_THUNDERSTRUCK, HOOK_N };
+       HOOK_BACK_IN_BLACK, HOOK_THUNDERSTRUCK, HOOK_BLUE_MONDAY, HOOK_N };
 typedef struct {
     const char *name;     /* page + script name */
     const char *artist;   /* page detail line */
     const artist_seed_event_t *ev;
     int n;
+    float trim;           /* v24: mix lift — bus multiplier normalising this hook to -7 dB vs the engine (mix_proposal.md §1) */
+    int follow_root;      /* v24: key-following — engine root while this hook is selected (minor: tonic; major: relative minor tonic; key_table.md) */
+    const char *key;      /* v24: the hook's key as analysed from its array, for the HOOKS status line ("G MIN", "A MAJ") */
 } hook_def_t;
-#define HOOK_ROW(nm, art, arr) { nm, art, arr, (int)(sizeof arr / sizeof arr[0]) }
+#define HOOK_ROW(nm, art, arr, tr, fr, ky) { nm, art, arr, (int)(sizeof arr / sizeof arr[0]), tr, fr, ky }
 static const hook_def_t hook_defs[HOOK_N] = {
-    { "OFF", "", NULL, 0 },
-    HOOK_ROW("FLIM", "Aphex Twin", flim_core),
-    HOOK_ROW("HELIOSPHAN", "Aphex Twin", heliosphan_core),
-    HOOK_ROW("ASSASSIN", "Muse", assassin_core),
-    HOOK_ROW("SUPREMACY", "Muse", supremacy_core),
-    HOOK_ROW("UPRISING", "Muse", uprising_core),
-    HOOK_ROW("SUPERMASSIVE", "Muse", supermassive_core),
-    HOOK_ROW("CLOSE TO ME", "The Cure", close_to_me_core),
-    HOOK_ROW("FRIDAY", "The Cure", friday_core),
-    HOOK_ROW("ALONE WITH YOU", "Deadmau5", alone_with_you_core),
-    HOOK_ROW("EVERYTHING YOU ARE", "Deadmau5", everything_you_are_core),
-    HOOK_ROW("STROBE", "Deadmau5", strobe_core),
-    HOOK_ROW("SUMMER", "Mogwai", summer_core),
-    HOOK_ROW("TWO RIGHTS", "Mogwai", two_rights_core),
-    HOOK_ROW("AVRIL 14TH", "Aphex Twin", avril_14th_core),
-    HOOK_ROW("1979", "Smashing Pumpkins", nineteen_seventy_nine_core),
-    HOOK_ROW("TONIGHT TONIGHT", "Smashing Pumpkins", tonight_tonight_core),
-    HOOK_ROW("CHOP SUEY!", "System of a Down", chop_suey_core),
-    HOOK_ROW("TOXICITY", "System of a Down", toxicity_core),
-    HOOK_ROW("KILLING IN THE NAME", "Rage Against the Machine", killing_in_the_name_core),
-    HOOK_ROW("BULLS ON PARADE", "Rage Against the Machine", bulls_on_parade_core),
-    HOOK_ROW("SHE SELLS SANCTUARY", "The Cult", she_sells_sanctuary_core),
-    HOOK_ROW("FIRE WOMAN", "The Cult", fire_woman_core),
-    HOOK_ROW("BACK IN BLACK", "AC/DC", back_in_black_core),
-    HOOK_ROW("THUNDERSTRUCK", "AC/DC", thunderstruck_core),
+    { "OFF", "", NULL, 0, 1.0f, 0, "" },
+    HOOK_ROW("FLIM", "Aphex Twin", flim_core, 1.88f, 31, "G MIN"),
+    HOOK_ROW("HELIOSPHAN", "Aphex Twin", heliosphan_core, 0.79f, 24, "EB MAJ"),
+    HOOK_ROW("ASSASSIN", "Muse", assassin_core, 1.55f, 31, "G MIN"),
+    HOOK_ROW("SUPREMACY", "Muse", supremacy_core, 1.57f, 33, "A MIN"),
+    HOOK_ROW("UPRISING", "Muse", uprising_core, 1.49f, 26, "D MIN"),
+    HOOK_ROW("SUPERMASSIVE", "Muse", supermassive_core, 1.41f, 28, "E MIN"),
+    HOOK_ROW("CLOSE TO ME", "The Cure", close_to_me_core, 1.78f, 32, "B MAJ"),
+    HOOK_ROW("FRIDAY", "The Cure", friday_core, 1.50f, 30, "A MAJ"),
+    HOOK_ROW("ALONE WITH YOU", "Deadmau5", alone_with_you_core, 0.85f, 27, "EB MIN"),
+    HOOK_ROW("EVERYTHING YOU ARE", "Deadmau5", everything_you_are_core, 1.73f, 28, "G MAJ"),
+    HOOK_ROW("STROBE", "Deadmau5", strobe_core, 1.80f, 32, "AB MIN"),
+    HOOK_ROW("SUMMER", "Mogwai", summer_core, 1.21f, 30, "A MAJ"),
+    HOOK_ROW("TWO RIGHTS", "Mogwai", two_rights_core, 1.35f, 30, "A MAJ"),
+    HOOK_ROW("AVRIL 14TH", "Aphex Twin", avril_14th_core, 1.71f, 29, "F MIN"),
+    HOOK_ROW("1979", "Smashing Pumpkins", nineteen_seventy_nine_core, 1.29f, 24, "EB MAJ"),
+    HOOK_ROW("TONIGHT TONIGHT", "Smashing Pumpkins", tonight_tonight_core, 1.71f, 27, "EB MIN"),
+    HOOK_ROW("CHOP SUEY!", "System of a Down", chop_suey_core, 1.25f, 31, "G MIN"),
+    HOOK_ROW("TOXICITY", "System of a Down", toxicity_core, 0.95f, 24, "C MIN"),
+    HOOK_ROW("KILLING IN THE NAME", "Rage Against the Machine", killing_in_the_name_core, 1.43f, 35, "D MAJ"),
+    HOOK_ROW("BULLS ON PARADE", "Rage Against the Machine", bulls_on_parade_core, 1.11f, 29, "F MIN"),
+    HOOK_ROW("SHE SELLS SANCTUARY", "The Cult", she_sells_sanctuary_core, 2.39f, 35, "D MAJ"),
+    HOOK_ROW("FIRE WOMAN", "The Cult", fire_woman_core, 1.77f, 28, "G MAJ"),
+    HOOK_ROW("BACK IN BLACK", "AC/DC", back_in_black_core, 2.09f, 35, "D MAJ"),
+    HOOK_ROW("THUNDERSTRUCK", "AC/DC", thunderstruck_core, 1.38f, 32, "B MAJ"),
+    /* v35: BLUE MONDAY — trim measured by the mix pass
+     * (mix_proposal.md §1): E 0.2077, M 0.2252, H 0.0869 at
+     * trim 1.0 -> 1.07 puts the hook at -7 dB vs the engine. */
+    HOOK_ROW("BLUE MONDAY", "New Order", blue_monday_core, 1.07f, 26, "D MIN"),
 };
 static const char *hook_name(int h) { return hook_defs[h].name; }
 static const char *hook_artist(int h) { return hook_defs[h].artist; }
-/* pitched (non-drum) events in a hook — what the page shows. */
+/* pitched (non-drum) events in a hook. max2frames: the HOOKS
+ * page that displayed this count is gone, but the accessor is
+ * hook-table machinery (the suite's table-sanity checks read
+ * it), so it stays with the table. */
 static int hook_pitched_count(int h)
 {
-    /* v17: 25 rows — the old `{ -1, -1, -1 }` initializer only
-     * covered the first three and left the rest at 0 (which reads
-     * as "already computed, zero pitched"). Initialise lazily. */
     static int cache[HOOK_N];
     static int cache_ready;
     if (!cache_ready) {
@@ -7261,11 +8510,22 @@ static int hook_pitched_count(int h)
     return cache[h];
 }
 
-/* --- full speed (v17): one engine beat (136 BPM) is 480 hook-ticks. --- */
+/* --- full speed (v17): one engine beat is 480 hook-ticks.
+ * v38 (audit F1): the rate is LIVE — hook_tpf() is the v25
+ * brief's hook_tpf(), the pattern macro_tpf() has always used:
+ * 480 ticks per beat at the global BPM, clamped to the tempo
+ * knob's own 50..250 range. At 136 it is exactly the old
+ * HOOK_TICKS_PER_FRAME constant, so a 136 render is unchanged. --- */
 #define HOOK_PPQ 480u
 #define HOOK_LOOP_TICKS 15360u      /* 8 bars * 4 quarters * 480 */
 #define HOOK_BAR_TICKS 1920u        /* one bar of the hook */
-#define HOOK_TICKS_PER_FRAME (480.0f * 136.0f / (44100.0f * 60.0f))
+static float hook_tpf(void)   /* hook ticks per rendered frame, at the live tempo */
+{
+    int bpm = ps_bpm();
+    if (bpm < 50) bpm = 50;
+    if (bpm > 250) bpm = 250;
+    return 480.0f * (float)bpm / (44100.0f * 60.0f);
+}
 #define HOOK_VOICE_LEVEL 0.07f     /* per-voice peak (velocity 80) — v18: lowered from 0.18 (v17) so the hooks sit under the backing; measured on the native build, 30 s: the loudest hook (FLIM) peaks 0.519 at 0.18, i.e. -2 dB vs the engine's 0.654 peak — the hooks dominated. At 0.07 with the revoiced 3-oscillator voice the FLIM peak is ~0.23, ~-9 dB below the engine's peak, and THUNDERSTRUCK ~-12 dB (see the v18 proof). */
 #define HOOK_MAXVOICE 8
 /* v22: the hook VOICE selector — 0 = the lush default, 1..6 = the
@@ -7322,7 +8582,7 @@ typedef struct {
 static hook_voice_t hook_voices[HOOK_MAXVOICE];
 #define HOOK_ATK_SAMPS 2646u   /* 60 ms attack — notes bloom, no stab */
 #define HOOK_REL_SAMPS 26460u  /* 600 ms release — notes blur into each other */
-#define HOOK_HARM2 0.08f       /* 2nd harmonic level (was 0.40) — flute-pure */
+#define HOOK_HARM2 0.15f       /* v24: 2nd harmonic level (was 0.08) — body on a small speaker */
 #define HOOK_DETUNE 0.35f      /* detuned layers, each 0.35 of the centre */
 #define HOOK_VIB_RATE 5.0f     /* vibrato, Hz */
 #define HOOK_VIB_DEPTH 0.003f  /* vibrato depth, fraction of the step (~5 cents) */
@@ -7440,8 +8700,10 @@ static void hook_phaser_process(float in_l, float in_r, float *out_l, float *out
         xl = yl; xr = yr;
     }
     hook_ph_last[0] = xl; hook_ph_last[1] = xr;
-    *out_l = in_l * 0.5f + xl * 0.5f;
-    *out_r = in_r * 0.5f + xr * 0.5f;
+    /* v24: wet/dry 25/75 (was 50/50) — the drifting notches stop
+     * eating the fundamental, so the hook stops sounding distant. */
+    *out_l = in_l * 0.75f + xl * 0.25f;
+    *out_r = in_r * 0.75f + xr * 0.25f;
 }
 
 /* --- the VOICE selector (v22): which voice the hooks play with.
@@ -7463,10 +8725,33 @@ static void hook_dx7_set(int v)
     if (v >= HOOK_DX7_NVOICES) v = HOOK_DX7_NVOICES - 1;
     if (v == hook_dx7_voice) return;
     hook_dx7_voice = v;
+    ps_hook_voice(v);   /* v26: mirror to the firmware, so the MIX HOOK track's K3 shows the voice picked here */
     hook_all_release();
     hook_phaser_reset();
     logmsg("hook: VOICE %s\n", hook_dx7_names[v]);
     live_dirty = 1;
+}
+
+/* v26: the firmware's ps_hook_voice_name — the MIX HOOK track's K3
+ * readout shows the voice name, and the names live here (the
+ * firmware calls it like the plat_* functions). */
+const char *ps_hook_voice_name(int v)
+{
+    if (v < 0) v = 0;
+    if (v >= HOOK_DX7_NVOICES) v = HOOK_DX7_NVOICES - 1;
+    return hook_dx7_names[v];
+}
+
+/* v26: the MIX HOOK track's VOICE knob (K3) turns the firmware's
+ * voice index; the host applies it here, once a frame, next to
+ * hooks_poll() in both main loops. The HOOKS page L1/R1 selector and
+ * this knob share one voice: hook_dx7_set() mirrors its change back
+ * to the firmware, so the two never disagree. */
+static void hooks_voice_poll(void)
+{
+    int v = ps_hook_voice_now();
+    if (v != hook_dx7_voice)
+        hook_dx7_set(v);
 }
 
 /* --- the scheduler: position in hook-ticks, driven by rendered frames. --- */
@@ -7483,7 +8768,7 @@ static void hook_reset_pos(void)
     hook_bar = 1;
 }
 /* --- the list: 8 rows visible, the window follows the selection. --- */
-#define HOOKS_ROWS_VISIBLE 8
+#define HOOKS_ROWS_VISIBLE 7   /* v29e: 7, not 8 — the unified knob strip owns the bottom band; the whole info block below moved up one row */
 static int hooks_scroll;   /* top visible row (0..HOOK_N-8) */
 static void hooks_scroll_to_sel(void)
 {
@@ -7495,10 +8780,82 @@ static void hooks_scroll_to_sel(void)
     if (hooks_scroll < 0) hooks_scroll = 0;
     if (hooks_scroll > max_scroll) hooks_scroll = max_scroll;
 }
+/* --- key-following (v24): when a hook is selected the engine's
+ * root follows the hook's key (minor: tonic; major: relative minor
+ * tonic — the engine is Phrygian-only, so a major hook's backing is
+ * Phrygian on the relative minor; musically sound, not a true
+ * major-key backing). The follow is an auto_root override via
+ * ps_auto_root() — it never touches AUTO PLAY's stage slot. On
+ * deselect the saved root is restored. hook_follow_poll() (below,
+ * called next to hooks_poll()/hooks_rotate_poll() in both main
+ * loops) re-asserts the follow after every chapter change, within
+ * one frame. A user ROOT-knob turn is respected for 32 bars (the
+ * firmware's own AU_HOLD): hook_follow_root_hold() is called from
+ * panel_enc() whenever a knob named "ROOT" is turned, and while
+ * ps_bar() < hook_follow_hold_bar the poll only watches — it still
+ * tracks the release root, so deselecting during the hold restores
+ * the user's root. Two deliberate deviations from the prep pack's
+ * literal pseudocode: (1) the poll is NOT gated on hooks_active —
+ * the follow's scope is "a hook is selected" (hook_mix sounds
+ * whenever one is, and hooks_poll already ends the selection on a
+ * page change), so the follow also holds for a script-selected hook;
+ * (2) the poll tracks the release root whenever the root moves,
+ * including during the hold — otherwise the design's own promise
+ * ("the release root saved during the hold is the user's root")
+ * would not hold. Selecting a hook clears a stale hold: a knob turn
+ * made before the selection must not suppress the follow the user
+ * has just asked for. --- */
+static int hook_follow_root;          /* follow root for the selected hook, 0 = none */
+static int hook_follow_release_root;  /* root to restore on deselect */
+static int hook_follow_hold_bar;      /* bar until which a user ROOT turn is respected */
+static float hook_trim_live = 1.0f;   /* v24: the selected hook's trim (kept across its release tail) */
+static int hook_clamp_hits;           /* v24: int16 clamp engagements since the last hook select (should stay 0) */
+static int hook_clamp_logged;         /* the first clamp hit is logged once per selection */
+static void hook_follow_poll(void)
+{
+    if (hook_sel == HOOK_OFF || !hook_follow_root) return;
+    int now = ps_root();
+    if (now == hook_follow_root) return;
+    /* the root moved — a chapter change, or the user's ROOT knob.
+     * Save what moved it first, so the release always restores the
+     * current root, not the stale one from select time. */
+    hook_follow_release_root = now;
+    if (ps_bar() < hook_follow_hold_bar) return;   /* the user's root stands for 32 bars */
+    ps_auto_root(hook_follow_root);
+    {
+        int chap = -1;
+        r36s_expect("chapter", &chap);
+        logmsg("hook: FOLLOW re-assert root %d (was %d) bar %d chapter %d\n",
+               hook_follow_root, hook_follow_release_root, ps_bar(), chap);
+    }
+}
+/* v24: called from panel_enc() (assemble_host.py rep) whenever a
+ * K1..K4 turn arrives: if the turned knob is named "ROOT" (the
+ * GROOVE page's K2) and a follow is active, the user's root stands
+ * for 32 bars. */
+static void hook_follow_root_hold(int k)
+{
+    const char *name = r36s_knob_name(k);
+    if (!hook_follow_root) return;
+    if (name && !strcmp(name, "ROOT")) {
+        hook_follow_hold_bar = ps_bar() + 32;
+        logmsg("hook: FOLLOW hold: ROOT knob turned, user root stands until bar %d\n",
+               hook_follow_hold_bar);
+    }
+}
 static void hook_select(int sel)
 {
     if (sel < 0 || sel >= HOOK_N) return;
     if (sel == hook_sel) return;
+    if (sel == HOOK_OFF && hook_follow_root) {
+        /* v24: release the follow — the engine goes back to exactly
+         * what it was playing in (the current chapter's root, the
+         * world's root, or the user's ROOT-knob value). */
+        ps_auto_root(hook_follow_release_root);
+        logmsg("hook: FOLLOW off, root back to %d\n", hook_follow_release_root);
+        hook_follow_root = 0;
+        hook_follow_hold_bar = 0;
+    }
     hook_sel = sel;
     hooks_scroll_to_sel();
     hook_all_release();   /* the old hook's notes end cleanly, never hang */
@@ -7506,28 +8863,43 @@ static void hook_select(int sel)
     hook_reset_pos();
     if (sel == HOOK_OFF)
         logmsg("hook: OFF (all notes off)\n");
-    else
+    else {
+        /* v24: apply the follow — save the sounding root first, then
+         * move the engine to the hook's follow root (next audio
+         * block). A hold left over from a knob turn before this
+         * selection is cleared: the follow just asked for wins. */
+        hook_follow_hold_bar = 0;
+        hook_follow_release_root = ps_root();
+        hook_follow_root = hook_defs[sel].follow_root;
+        hook_trim_live = hook_defs[sel].trim;
+        hook_clamp_hits = 0;
+        hook_clamp_logged = 0;
+        ps_auto_root(hook_follow_root);
+        logmsg("hook: FOLLOW %s key %s root %d (was %d)\n",
+               hook_name(sel), hook_defs[sel].key, hook_follow_root, hook_follow_release_root);
         logmsg("hook: selected %s (looping, full speed, 8 bars = 8 engine bars)\n", hook_name(sel));
+    }
 }
 /* --- rotation (v18): when AUTO PLAY is running and the engine moves
  * to a new chapter, the host picks a random hook from the 24 and
- * switches to it. The pool is the 24 hooks (OFF is never picked —
+ * switches to it. The pool is the 25 hooks (OFF is never picked —
  * every chapter gets a hook); the same hook is never picked twice
  * in a row; the order varies between runs (the RNG is seeded from
  * wall time + pid + the chapter count — the AUTO PLAY seed is not
  * exposed to the host, and time+pid already varies every run). A
- * ROTATE toggle on the HOOKS page (default ON, A toggles it)
+ * ROTATE toggle on the HOOKS page (default OFF, A toggles it)
  * controls it: when ROTATE is OFF, manual selection works exactly
  * as in v17; when AUTO PLAY is off, rotation does nothing. A manual
  * pick while ROTATE is on plays until the next chapter change (it
- * does not turn ROTATE off). Rotation only acts while the HOOKS page
- * is open — the hook only sounds on the HOOKS page, and a pick made
- * while the user is on another page would start a hook behind their
- * back. The chapter is the engine's AUTO PLAY chapter (au.cur, via
- * r36s_expect "chapter"); hooks_rotate_poll() is called next to
- * hooks_poll() in both main loops, and hook_select() switches the
- * hook cleanly (old voices released, phaser reset) at the boundary. */
-static int hooks_rotate = 1;            /* ROTATE toggle, default ON */
+ * does not turn ROTATE off). Rotation acts on any page (v26): the
+ * hook is a track now, not a page effect — it keeps sounding
+ * wherever the user is, and through the 60 s idle screensaver, so a
+ * pick made on another page is heard, not hidden. The chapter is the
+ * engine's AUTO PLAY chapter (au.cur, via r36s_expect "chapter");
+ * hooks_rotate_poll() is called next to hooks_poll() in both main
+ * loops, and hook_select() switches the hook cleanly (old voices
+ * released, phaser reset) at the boundary. */
+static int hooks_rotate = 0;            /* ROTATE toggle, default OFF (v25: no hook starts by itself) */
 static int hooks_rotate_auto = 0;       /* the current hook was picked by rotation */
 static int hooks_last_chapter = -1;     /* au.cur at the last poll (-1 = unset) */
 static uint32_t hooks_rng;              /* xorshift32 state (0 = unseeded) */
@@ -7556,7 +8928,6 @@ static int hooks_rotate_pick(void)   /* a random hook 1..HOOK_N-1, never the cur
 static void hooks_rotate_poll(void)
 {
     if (!hooks_rotate) return;
-    if (!hooks_active) { hooks_last_chapter = -1; return; }   /* page closed: re-arm */
     int au_on = 0, chap = -1;
     r36s_expect("autoplay", &au_on);
     if (!au_on) { hooks_last_chapter = -1; return; }
@@ -7608,17 +8979,25 @@ static void hook_mix(int16_t *pcm, uint32_t frames)
         /* paused (or the logo): no new notes, no advance — but let
          * sounding voices release instead of cutting them dead. */
         hook_all_release();
-        if (!hook_voices_active() && !dx7_active()) return;
+        if (!hook_voices_active() && !dx7_active()) { ps_hook_meter(0.0f); return; }
     } else if (hook_sel == HOOK_OFF && !hook_voices_active() && !dx7_active()) {
+        ps_hook_meter(0.0f);   /* v26: nothing sounding — the HOOK strip's meter falls to silence */
         return;
     }
+    /* v26: the MIX HOOK track's level/mute — a host gain on the summed
+     * hook bus, after the per-hook trim. 100 = the v25 mix; 0 or muted
+     * silences the bus, but the hook keeps looping underneath, so
+     * unmuting resumes in place. Read once a block. */
+    float hook_gain = ps_hook_mute_now() ? 0.0f : (float)ps_hook_level_now() / 100.0f;
+    float hook_peak = 0.0f;   /* the bus as mixed (post-gain), for the HOOK strip's meter */
     /* events in this block's span, with sample offsets. Note-ons come
      * from the cursor (the arrays are in tick order); note-offs from
      * the sounding voices' gate ends. At most a handful per block. */
     typedef struct { int at; int note; int vel; uint32_t off; int on; } lev_t;
     lev_t evs[16];
     int nev = 0;
-    float span = (float)frames * HOOK_TICKS_PER_FRAME;
+    float tpf = hook_tpf();   /* v38 (F1): the live global tempo, read once a block */
+    float span = (float)frames * tpf;
     float pos_end = hook_pos + span;
     /* v22: release the DX7 voices whose gate ended in this block
      * (block granularity — the 1.5 s release fade makes the few ms
@@ -7629,7 +9008,7 @@ static void hook_mix(int16_t *pcm, uint32_t frames)
         while (hook_cursor < d->n && (float)d->ev[hook_cursor].tick < pos_end) {
             const artist_seed_event_t *e = &d->ev[hook_cursor++];
             if (e->role == 4) continue;   /* drums: the engine has its own */
-            int at = (int)(((float)e->tick - hook_pos) / HOOK_TICKS_PER_FRAME + 0.5f);
+            int at = (int)(((float)e->tick - hook_pos) / tpf + 0.5f);
             if (at < 0) at = 0;
             if (at >= (int)frames) at = (int)frames - 1;
             if (nev < 16)
@@ -7640,7 +9019,7 @@ static void hook_mix(int16_t *pcm, uint32_t frames)
         hook_voice_t *v = &hook_voices[i];
         if (v->state != HOOK_V_ON) continue;
         if ((float)v->off_tick < pos_end) {
-            int at = (int)(((float)v->off_tick - hook_pos) / HOOK_TICKS_PER_FRAME + 0.5f);
+            int at = (int)(((float)v->off_tick - hook_pos) / tpf + 0.5f);
             if (at < 0) at = 0;
             if (at >= (int)frames) at = (int)frames - 1;
             if (nev < 16)
@@ -7707,13 +9086,36 @@ static void hook_mix(int16_t *pcm, uint32_t frames)
         hook_phaser_process(l, r, &pl, &pr);
         /* v22: the DX7 voice renders AFTER the phaser (it bypasses
          * it — the raw patch) and is added to the same PCM. When
-         * no DX7 voice is sounding this adds nothing. */
+         * no DX7 voice is sounding this adds nothing. v24: the
+         * summed bus (phaser + DX7) is multiplied by the selected
+         * hook's trim (one point, both voices identically), then a
+         * piecewise soft clip (threshold 0.9) guards the headroom.
+         * v26: the MIX HOOK track's gain rides the bus after the trim. */
         float dl = 0.0f, dr = 0.0f;
         dx7_render(&dl, &dr);
-        int32_t sl = (int32_t)pcm[2 * s] + (int32_t)((pl + dl) * 32767.0f);
-        int32_t sr = (int32_t)pcm[2 * s + 1] + (int32_t)((pr + dr) * 32767.0f);
-        if (sl > 32767) sl = 32767; else if (sl < -32768) sl = -32768;
-        if (sr > 32767) sr = 32767; else if (sr < -32768) sr = -32768;
+        float ml = (float)pcm[2 * s] / 32768.0f + (pl + dl) * hook_trim_live * hook_gain;
+        float mr = (float)pcm[2 * s + 1] / 32768.0f + (pr + dr) * hook_trim_live * hook_gain;
+        {
+            float pk = fabsf((pl + dl) * hook_trim_live * hook_gain);
+            float pk2 = fabsf((pr + dr) * hook_trim_live * hook_gain);
+            if (pk2 > pk) pk = pk2;
+            if (pk > hook_peak) hook_peak = pk;
+        }
+        if (ml > 0.9f) ml = 0.9f + (ml - 0.9f) * 0.2f;
+        else if (ml < -0.9f) ml = -0.9f + (ml + 0.9f) * 0.2f;
+        if (mr > 0.9f) mr = 0.9f + (mr - 0.9f) * 0.2f;
+        else if (mr < -0.9f) mr = -0.9f + (mr + 0.9f) * 0.2f;
+        int32_t sl = (int32_t)(ml * 32767.0f);
+        int32_t sr = (int32_t)(mr * 32767.0f);
+        if (sl > 32767) { sl = 32767; hook_clamp_hits++; }
+        else if (sl < -32768) { sl = -32768; hook_clamp_hits++; }
+        if (sr > 32767) { sr = 32767; hook_clamp_hits++; }
+        else if (sr < -32768) { sr = -32768; hook_clamp_hits++; }
+        if (hook_clamp_hits && !hook_clamp_logged) {
+            hook_clamp_logged = 1;
+            logmsg("hook: CLIP clamp engaged on %s (soft-clip ceiling exceeded)\n",
+                   hook_sel >= 0 && hook_sel < HOOK_N ? hook_name(hook_sel) : "?");
+        }
         pcm[2 * s] = (int16_t)sl;
         pcm[2 * s + 1] = (int16_t)sr;
     }
@@ -7722,6 +9124,7 @@ static void hook_mix(int16_t *pcm, uint32_t frames)
         else hook_voice_release(evs[ei].note);
         ei++;
     }
+    ps_hook_meter(hook_peak);   /* v26: the HOOK strip's meter, this block's peak (draw_mix decays it) */
     if (ps_playing()) {
         hook_pos += span;
         if (hook_pos >= (float)HOOK_LOOP_TICKS) {
@@ -7744,65 +9147,179 @@ static void hook_mix(int16_t *pcm, uint32_t frames)
 }
 
 /* --- navigation: HOOKS sits one SELECT step past VIS (GLOBAL -> VIS
- * -> HOOKS -> CALIB, v19). SELECT right from VIS opens HOOKS,
- * right from HOOKS opens CALIB, SELECT left goes back one step,
- * right at the end does nothing, and any firmware page change
- * closes the open host page (hooks_poll / calib_poll, after every
- * app_frame). Leaving HOOKS stops the hook (hook_select(OFF)) —
- * the hook plays only while the HOOKS page is open. --- */
-static int hooks_active = 0;   /* also tentatively declared before render_frame() */
-static int hooks_enter_page;
+ * -> HOOKS -> CALIB -> MACRO -> DICE -> GENRE -> CONTROLS, the last
+ * two v24/v29d). SELECT right from VIS opens HOOKS, right from
+ * HOOKS opens CALIB, right from CALIB opens MACRO, right from MACRO
+ * opens DICE, right from DICE goes to GENRE (part 3, via
+ * dice_select_enc), right from GENRE opens CONTROLS (v29d);
+ * SELECT left goes back one step. v29d: the cycle WRAPS — right
+ * from CONTROLS jumps back to MAIN and left from MAIN jumps to
+ * CONTROLS, so the pages loop round instead of stopping at the
+ * ends — and any firmware page change closes the open host page
+ * (hooks_poll / calib_poll / macro_poll / dice_poll / genre_poll, after every
+ * app_frame). Leaving HOOKS no longer stops the hook (v26): the hook
+ * is a track now, like the MACRO track — it keeps playing when its
+ * page closes, and stops only on OFF, a deselect, or the HOOK track's
+ * K4 mute. Leaving GENRE does not un-apply the genre.
+ * genre_open/genre_close are defined in part_genre.c (spliced in
+ * after part_hooks.c); genre_active is declared in the assembled
+ * host's forward-decl block. --- */
+static void genre_open(void);
+static void genre_close(void);
+/* max2: the TESSERACT page (part_tess.c, below) */
+static int tess_active;
+static void tess_open(void);
+static int tess_select_enc(int d);
+/* wf11: the OSCILLOSCOPE page (part_scope.c, below) */
+static int scope_active;
+static void scope_open(void);
+static int scope_select_enc(int d);
+static int hooks_active = 0;   /* also tentatively declared before render_frame(); max2frames: never set now — the HOOKS page is gone, the flag remains for the parts that test it (they all read 0, as on any other page) */
+/* v29d: set by the MAIN -> CONTROLS wrap; hooks_poll opens CONTROLS
+ * once the injected SELECT turns have landed the firmware on
+ * GLOBAL (controls_open records the page it opens from, so it must
+ * not run before the app_frame that consumes the turns). */
+static int wrap_pending_controls;
 static int hostpage_select_enc(int d)
 {
-    if (calib_active) {
+    if (controls_active) {
+        /* v29d: CONTROLS is the last page of the cycle. Left goes
+         * back a step (wf11: to OSCILLOSCOPE, the page before it);
+         * right WRAPS round to MAIN — the injected turns run the
+         * firmware backwards to MAIN in one frame (page_go
+         * clamps at MAIN, which is the target). */
         if (d < 0) {
-            calib_close();
-            hooks_active = 1;
-            hooks_enter_page = r36s_page_now();
+            controls_close();
+            scope_open();
             live_dirty = 1;
-            logmsg("hooks: CALIB page off (back to HOOKS)\n");
-        }
-        return 1;   /* at the end of the cycle: right does nothing */
-    }
-    if (hooks_active) {
-        if (d < 0) {
-            hooks_active = 0;
-            vis_active = 1;
-            hook_select(HOOK_OFF);
-            live_dirty = 1;
-            logmsg("hooks: HOOKS page off (back to VIS)\n");
         } else if (d > 0) {
-            hooks_active = 0;
-            calib_open();
+            controls_close();
+            panel_enc(E_SELECT, -(r36s_page_count() - 1));
+            live_dirty = 1;
+            logmsg("nav: CONTROLS page off (wraps round to MAIN)\n");
+        }
+        return 1;
+    }
+    if (dice_active) return dice_select_enc(d);   /* v24-p1 */
+    if (macro_active) return macro_select_enc(d);   /* v24-p1 */
+    if (tess_active) return tess_select_enc(d);   /* max2: TESSERACT */
+    if (scope_active) return scope_select_enc(d);   /* wf11: OSCILLOSCOPE */
+    if (genre_active) {
+        if (d < 0) {
+            genre_close();
+            dice_open();
+            live_dirty = 1;
+        } else if (d > 0) {
+            /* v29d: right from GENRE opened CONTROLS; max2: the
+             * TESSERACT sits between them now. */
+            genre_close();
+            tess_open();
             live_dirty = 1;
         }
         return 1;
+    }
+    if (calib_active) {
+        if (d < 0) {
+            /* max2frames: left from CALIB goes back to VIS — the
+             * HOOKS page that sat between them is gone. */
+            calib_close();
+            vis_active = 1;
+            live_dirty = 1;
+            logmsg("hooks: CALIB page off (back to VIS)\n");
+        } else if (d > 0) {
+            /* v24-p1: right from CALIB opens MACRO (one SELECT
+             * past CALIB; CALIB stays at 19 D-pad rights from a
+             * fresh launch, MACRO is 20, DICE 21, GENRE 22). */
+            calib_close();
+            macro_open();
+            live_dirty = 1;
+        }
+        return 1;   /* consumed: CALIB handles both directions now */
     }
     if (vis_active) {
         if (d > 0) {
             int held = 0;
             r36s_expect("held", &held);
             if (held) return 0;
+            /* max2frames: right from VIS opens CALIB — the HOOKS
+             * page that sat between them is gone. */
             vis_active = 0;
-            hooks_active = 1;
-            hooks_enter_page = r36s_page_now();
+            calib_open();
             live_dirty = 1;
-            logmsg("hooks: HOOKS page on (SELECT right past VIS)\n");
+            logmsg("hooks: CALIB page on (SELECT right past VIS)\n");
             return 1;
         }
         return vis_select_enc(d);   /* left from VIS: VIS closes itself */
+    }
+    /* v29d: left from MAIN wraps round to CONTROLS, the last page
+     * of the cycle: inject the turns that carry the firmware to
+     * GLOBAL (page_go lands exactly there) and let hooks_poll open
+     * CONTROLS once it has landed. During the logo hold the turn
+     * belongs to the firmware, as in vis_select_enc. */
+    if (d < 0 && r36s_page_now() == 0) {
+        int held = 0;
+        r36s_expect("held", &held);
+        if (!held) {
+            panel_enc(E_SELECT, r36s_page_count() - 1);
+            wrap_pending_controls = 1;
+            live_dirty = 1;
+            logmsg("nav: MAIN wraps round to CONTROLS\n");
+            return 1;
+        }
     }
     return vis_select_enc(d);
 }
 static void hooks_poll(void)
 {
-    if (!hooks_active) return;
-    if (r36s_page_now() != hooks_enter_page) {
-        hooks_active = 0;
-        hook_select(HOOK_OFF);
-        live_dirty = 1;
-        logmsg("hooks: HOOKS page off (firmware page changed to %s)\n", r36s_page_name());
+    /* v29d: complete the MAIN -> CONTROLS wrap (see
+     * wrap_pending_controls above): the app_frame just run consumed
+     * the injected turns, so the firmware is on GLOBAL now. */
+    if (wrap_pending_controls) {
+        wrap_pending_controls = 0;
+        if (r36s_page_now() == r36s_page_count() - 1) controls_open();
     }
+    /* max2frames: hooks_poll's old second half watched the
+     * HOOKS page's firmware page; the page is gone, and the
+     * wrap completion above is the function's whole job now. */
+}
+/* --- v29d: the page-cycle position. The SELECT cycle is a loop of
+ * 24: the 17 firmware pages first (MAIN = 0 .. GLOBAL = 16 — the
+ * index IS the firmware page), then the host pages in cycle order:
+ * VIS 17, HOOKS 18, CALIB 19, MACRO 20, DICE 21, GENRE 22,
+ * CONTROLS 23. The number counts SELECT rights from MAIN — the way
+ * the pages are actually reached — and shows as "n/24" next to the
+ * page name: in the host pages' title rows (page_pos_text) and, on
+ * firmware pages, in the live panel (page_pos_draw, called from
+ * render_frame).
+ * max2: the loop was 25 — the TESSERACT sits between GENRE and
+ * CONTROLS. max2frames: the loop is 24 — the HOOKS page is out
+ * (VIS 17, CALIB 18, MACRO 19, DICE 20, GENRE 21, TESSERACT 22,
+ * CONTROLS 23), and the indicator reads "n/24". --- */
+static int page_cycle_index(void)
+{
+    if (controls_active) return 24;
+    if (scope_active) return 23;
+    if (tess_active) return 22;
+    if (genre_active) return 21;
+    if (dice_active) return 20;
+    if (macro_active) return 19;
+    if (calib_active) return 18;
+    if (vis_active) return 17;
+    return r36s_page_now();
+}
+static int page_cycle_total(void) { return r36s_page_count() + 8; }   /* wf11: +1 for OSCILLOSCOPE (the loop is 25) */
+static const char *page_pos_text(void)
+{
+    static char b[16];
+    snprintf(b, sizeof b, "%d/%d", page_cycle_index(), page_cycle_total());
+    return b;
+}
+/* the firmware-page form: "<PAGE NAME> n/24" for the live panel. */
+static void page_pos_draw(int x, int y, int sc)
+{
+    char buf[40];
+    snprintf(buf, sizeof buf, "%s %s", r36s_page_name(), page_pos_text());
+    ftext(x, y, sc, C_DIMT, buf);
 }
 /* D-pad U/D on the HOOKS page cycles the hook; anywhere else it
  * still drives the PRESET encoder. Returns 1 when consumed. */
@@ -7826,113 +9343,3359 @@ static int hooks_voice_enc(int d)
     hook_dx7_set(v);
     return 1;
 }
-/* --- the page itself: a scrollable list of the 24 hooks (OFF at the
- * top), the selected one in red, the loop status, and the shared
- * chrome (world, BPM, AUTO PLAY, selected knob in red — v13's
- * knob-select works here too: the left stick drives the selected
- * knob on HOOKS whatever the GRID/MACRO mode is, like VIS). --- */
-static void render_hooks(void)
+/* v35: L1/R1 on the MIX page with the HOOK strip selected cycle
+ * the hook VOICE too — the same control the HOOKS page gives
+ * them. The HOOK strip is not a firmware part, so the ALGO
+ * encoder dead-ended there (the app answers "no algo": Ian hit
+ * the dead buttons on the device, 2026-12-09). The host knows
+ * the strip is selected through r36s_expect("mix_hook").
+ * Returns 1 when consumed. */
+static int mix_hook_voice_enc(int d)
 {
-    frect(0, 0, 640, 480, r36s_vis_part_col(1, 14));
-    ftext(8, 6, 2, C_TEXT, "HOOKS");
+    int mh = 0;
+    if (hooks_active) return 0;   /* the HOOKS page's own handler ran first */
+    r36s_expect("mix_hook", &mh);
+    if (!mh) return 0;
+    int v = hook_dx7_voice + d;
+    if (v < 0) v = HOOK_DX7_NVOICES - 1;
+    if (v >= HOOK_DX7_NVOICES) v = 0;
+    hook_dx7_set(v);
+    logmsg("mix: HOOK strip — L1/R1 cycled the hook voice to %s\n", hook_dx7_names[v]);
+    return 1;
+}
+/* v26: the selected hook's name, for the status lines off the HOOKS
+ * page — the firmware live panel and the host pages' info blocks.
+ * Draws nothing when no hook is selected (silence is the state).
+ * maxw caps the text's pixel width (0 = no limit) — the live panel's
+ * column is narrow, so a long name truncates there and reads whole
+ * on the wider host pages. The "HOOK " prefix and the " MUTED"
+ * suffix, when muted, are never cut — only the name shortens. */
+static void hook_status_draw(int x, int y, int sc, int maxw)
+{
+    if (hook_sel == HOOK_OFF) return;
+    char nm2[32], buf[48];
+    int muted = ps_hook_mute_now();
+    snprintf(nm2, sizeof nm2, "%s", hook_name(hook_sel));
+    if (maxw > 0) {
+        char probe[48];
+        while (strlen(nm2) > 1) {
+            if (muted) snprintf(probe, sizeof probe, "HOOK %s MUTED", nm2);
+            else snprintf(probe, sizeof probe, "HOOK %s", nm2);
+            if (ftext_w(probe, sc) <= maxw) break;
+            nm2[strlen(nm2) - 1] = 0;
+        }
+    }
+    if (muted)
+        snprintf(buf, sizeof buf, "HOOK %s MUTED", nm2);
+    else
+        snprintf(buf, sizeof buf, "HOOK %s", nm2);
+    ftext(x, y, sc, muted ? C_DIMT : C_TEXT, buf);
+}
+
+/* --- max2frames: THE HOOKS PAGE IS GONE (Amendment 1, the
+ * designer's word 2026-12-14). The page — its list, its ROTATE
+ * readout, its render — is removed from the ring entirely
+ * (24 pages now, not 25). Everything the page FRONTED stays:
+ * the hook synth, the scheduler, key-following, ROTATE itself
+ * and the MIX page's HOOK strip (level / voice / mute) are all
+ * untouched below and above this note. What the removal means,
+ * plainly: hook SELECTION and the ROTATE toggle had their only
+ * on-device home on this page, and this build gives them no
+ * replacement home — a hook is chosen by the script/headless
+ * route or by ROTATE's chapter picks, and its level, voice and
+ * mute are still worked from the MIX strip. --- */
+/* ------------------------------------------- MACRO track + DICE (v24-p1) --- */
+/* The MACRO track: a generative 16-step melodic line over the
+ * firmware backing, voiced by a macro-oscillator DSP (two
+ * Voices, so engine changes crossfade instead of cutting), plus
+ * the MACRO and DICE pages and the 3D dice that randomises the
+ * track's engine/config. DESIGN.md §4-§7 in the MACRO prep pack.
+ *
+ * THE DSP HAS LANDED (v29). The vendored macro-oscillator DSP
+ * (part_macro.cpp + macro_dsp/) is the track's voice — see
+ * MACRO_DSP_NOTES.md for the landing record, the SixOp overlap
+ * verdict, the sweet-spot table and the measurements. The
+ * from-scratch sine stub that stood in until v28 is deleted.
+ *
+ * PAGE ORDER (coordinator decision, shared with the genre
+ * worker): GLOBAL -> VIS -> HOOKS -> CALIB -> MACRO -> DICE ->
+ * GENRE. The chain is by active-flag (hostpage_select_enc in
+ * part_hooks.c), never by numeric page index: CALIB stays at 19
+ * D-pad rights from a fresh launch, MACRO 20, DICE 21, GENRE 22.
+ * GENRE is part 3's page — this part does NOT implement it. The
+ * hook is a weak symbol: if part 3 defines genre_select_enc(),
+ * a SELECT right from DICE calls it; without part 3 the symbol
+ * is NULL and right does nothing. Part 3's genre_select_enc
+ * should call dice_open() on a left turn back (declared below,
+ * same TU).
+ *
+ * CLOCK: the sequencer runs on the hook-tick clock (480 ticks
+ * per quarter, hook_tpf()'s formula) evaluated at the
+ * LIVE tempo (ps_bpm()), so the track stays on the engine's grid
+ * at any tempo 50..250; the hooks' player read the same live
+ * tempo from v38 (it hardcoded 136 before — audit F1). A bar
+ * is 1920 ticks, a 16th step 120 ticks; the crossfade is 2 beats
+ * = 960 ticks. All of it advances only while the engine plays
+ * (ps_playing) — pausing freezes the sequencer and the fades,
+ * and the voices decay instead of cutting.
+ *
+ * ROOT: the sequencer's root is the firmware's own effective
+ * root, ps_root() (world root + GROOVE knob + AUTO PLAY stage
+ * override — psy.c:1077), read live per bar, plus 24 semitones
+ * (two octaves over the bass). The scale is minor pentatonic
+ * {0,3,5,7,10} over two octaves — a subset of the firmware
+ * line's Phrygian scale (line.c: PHRYGIAN), so the track can
+ * never clash with the line. The world roots themselves live in
+ * the firmware's world table (psy.c: W[].root: 29, 28, 30, 31,
+ * 28, 29, 30, 31) and are read through ps_root(), never copied
+ * here.
+ *
+ * DENSITY follows the engine's macros (ps_get): Energy (K1) and
+ * Detail (K2), read fresh per bar.
+ *
+ * MIX: macro_mix() runs after hook_mix() and before gain_apply
+ * in both main loops (part_main.c), like the hooks. LEVEL 50
+ * maps to 0.16 (v29: doubled from the stub's 0.08 after the
+ * re-measurement the v24 note below asked for — with the real
+ * DSP the median engine sits ~-10.8 dB under the backing at
+ * the default; see macro_level()).
+ *
+ * The track is OFF at boot (a plain headless run is
+ * bit-identical to v23). It turns ON the first time the MACRO
+ * page opens (fading in over 2 beats), and keeps playing when
+ * the user leaves the MACRO/DICE pages — it is a track, not a
+ * page effect. TRACK off fades out over 2 beats, never cuts.
+ * The idle screensaver parks the overlay on VIS but never stops
+ * the track (part_idle.c).
+ */
+#include "macro_voice.h"
+
+/* --- the subset (DESIGN.md §4; the tables live here, in C, so
+ * the C++ DSP backend shares them) --- */
+static const int macro_sub_engine[MACRO_NENGINES] = { 0, 4, 8, 9, 13, 14, 19, 5, 20, 3, 12, 1 };
+static const char *const macro_sub_name[MACRO_NENGINES] = {
+    "VA-VCF", "SIXOP BANK 2", "VIRTUAL ANALOG", "WAVESHAPING",
+    "WAVETABLE", "CHORD", "STRING", "WAVE TERRAIN",
+    "MODAL", "SIXOP BANK 1", "ADDITIVE", "PHASE DISTORTION",
+};
+static const char *const macro_sub_short[MACRO_NENGINES] = {
+    "VA-VCF", "SIXOP", "VA", "WAVESHAPE",
+    "WAVETABLE", "CHORD", "STRING", "TERRAIN",
+    "MODAL", "SIXOP 1", "ADDITIVE", "PHASE DIST",
+};
+/* aux mix per subset index (ENGINES.md §c): 1 = mix out+aux, 0 = out only.
+ * v29 additions measured: MODAL's aux is a faint variant (0.11x out) -> 0;
+ * SIXOP BANK 1's aux is identical to out -> 0; ADDITIVE's aux is a real
+ * second signal (the harmonic split, 1.06x) -> 1; PHASE DISTORTION's too
+ * (0.94x) -> 1. */
+static const int macro_sub_auxmix[MACRO_NENGINES] = { 1, 0, 1, 1, 0, 0, 0, 1, 0, 0, 1, 1 };
+/* per-engine dice ranges (sweet spots — macro_voice.h documents why). */
+static const macro_ranges_t macro_sub_ranges[MACRO_NENGINES] = {
+    { 0.20f, 0.80f, 0.15f, 0.60f, 0.20f, 0.80f, 0.30f, 0.70f },  /* 0 VA-VCF */
+    { 0.20f, 0.80f, 0.05f, 0.95f, 0.20f, 0.80f, 0.30f, 0.70f },  /* 4 SixOp bank 2 */
+    { 0.20f, 0.80f, 0.05f, 0.60f, 0.20f, 0.80f, 0.30f, 0.70f },  /* 8 Virtual Analog */
+    { 0.15f, 0.75f, 0.20f, 0.80f, 0.20f, 0.80f, 0.30f, 0.70f },  /* 9 Waveshaping */
+    { 0.15f, 0.85f, 0.15f, 0.85f, 0.15f, 0.85f, 0.30f, 0.70f },  /* 13 Wavetable */
+    { 0.10f, 0.90f, 0.10f, 0.90f, 0.10f, 0.90f, 0.30f, 0.70f },  /* 14 Chord */
+    { 0.20f, 0.80f, 0.20f, 0.80f, 0.58f, 0.88f, 0.30f, 0.70f },  /* 19 String — v35: MORPH (damping) floor raised 0.20 -> 0.58 per the MACRO audit (see RELEASE-v35.md): the old zone's low-MORPH draws measured RMS 0.03-0.06 / centroid 520-720 Hz against a pack at 0.11-0.64 / 1500-3900 Hz — the note damped away inside the step. At MORPH 59-87 the engine measures 0.08-0.24, in the pack. */
+    { 0.15f, 0.85f, 0.15f, 0.85f, 0.15f, 0.85f, 0.30f, 0.70f },  /* 5 Wave Terrain */
+    { 0.20f, 0.80f, 0.20f, 0.80f, 0.20f, 0.80f, 0.30f, 0.70f },  /* 20 Modal (v29) */
+    { 0.20f, 0.80f, 0.05f, 0.95f, 0.20f, 0.80f, 0.30f, 0.70f },  /* 3 SixOp bank 1 (v29) */
+    { 0.15f, 0.85f, 0.15f, 0.85f, 0.15f, 0.85f, 0.30f, 0.70f },  /* 12 Additive (v29) */
+    { 0.20f, 0.80f, 0.15f, 0.60f, 0.20f, 0.80f, 0.30f, 0.70f },  /* 1 Phase Distortion (v29) */
+};
+int macro_engine_index(int sub)
+{
+    if (sub < 0) sub = 0;
+    if (sub >= MACRO_NENGINES) sub = MACRO_NENGINES - 1;
+    return macro_sub_engine[sub];
+}
+const char *macro_engine_name(int sub)
+{
+    if (sub < 0) sub = 0;
+    if (sub >= MACRO_NENGINES) sub = MACRO_NENGINES - 1;
+    return macro_sub_name[sub];
+}
+const char *macro_engine_short(int sub)
+{
+    if (sub < 0) sub = 0;
+    if (sub >= MACRO_NENGINES) sub = MACRO_NENGINES - 1;
+    return macro_sub_short[sub];
+}
+int macro_voice_aux_mix(int sub)
+{
+    if (sub < 0) sub = 0;
+    if (sub >= MACRO_NENGINES) sub = MACRO_NENGINES - 1;
+    return macro_sub_auxmix[sub];
+}
+const macro_ranges_t *macro_engine_ranges(int sub)
+{
+    if (sub < 0) sub = 0;
+    if (sub >= MACRO_NENGINES) sub = MACRO_NENGINES - 1;
+    return &macro_sub_ranges[sub];
+}
+
+/* --- the track's RNG (xorshift32, like the hook rotation's):
+ * seeded from wall time + pid on first use, reseeded by the
+ * dice face and the chapter on every re-roll. --- */
+static uint32_t macro_rng;
+static void macro_rng_seed(uint32_t salt)
+{
+    if (!macro_rng)
+        macro_rng = (uint32_t)(time(NULL) ^ (uint32_t)(getpid() << 16) ^ 0x9E3779B9u);
+    macro_rng ^= salt * 2654435761u;
+    if (!macro_rng) macro_rng = 0x1234567u;
+}
+static uint32_t macro_rand(void)
+{
+    uint32_t x = macro_rng;
+    if (!x) { macro_rng_seed(0); x = macro_rng; }
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    macro_rng = x;
+    return x;
+}
+/* v28: a FULL reseed of the track RNG from a single value (the
+ * scripted roll:N path): the state after the reseed depends only
+ * on the value, so a second identical-face run reproduces the
+ * roll. The multiplier differs from macro_rng_seed's salt, so the
+ * settle's salt (face * 2654435761) still leaves the state
+ * face-dependent. (macro_rng_seed only SALTS the running stream —
+ * the live path keeps that, so the same face at different times
+ * still draws different engines.) */
+static void macro_rng_reseed(uint32_t s)
+{
+    macro_rng = 0x9E3779B9u ^ (s * 2246822519u);
+    if (!macro_rng) macro_rng = 0x1234567u;
+}
+static float macro_rand01(void)
+{
+    return (float)(macro_rand() >> 8) * (1.0f / 16777216.0f);
+}
+
+/* --- the voice backend (v29): the real macro-oscillator DSP,
+ * vendored under macro_dsp/ and wrapped by part_macro.cpp behind
+ * macro_voice.h. The from-scratch sine stub that stood here until
+ * v28 was deleted when the DSP landed (the go-ahead was given
+ * in plain words on 2026-12-08)
+ * — build.sh now always builds the real backend, unit tests
+ * included. Credit: "Macro-oscillator DSP by Emilie Gillet
+ * (MIT licence)". --- */
+
+/* --- forward declarations (defined below, used above) --- */
+static void macro_gen_pattern(void);
+static void macro_dice_apply(int face);
+/* v28: the DICE full re-roll — genre_select lives in part_genre.c
+ * (later in this TU); au_dice_reseed in the patched auto.h (the
+ * au_genre_apply precedent in part_genre.c). */
+static void genre_select(int sel);
+static void genre_select_draw(int sel);   /* v38 (F7): the dice path's select — the one that may draw engines */
+int genre_current(void);      /* v36: part_genre.c — the selected genre (0 = OFF) */
+int genre_locked_now(void);   /* v36: part_genre.c — GENRE-LOCK binding right now */
+void au_dice_reseed(uint32_t s);
+
+/* --- the track -------------------------------------------------- */
+/* Parameters (the MACRO page, L2/R2 cycle order): TRACK, ENGINE,
+ * RANGE, TIMBRE, HARMONICS, MORPH, DECAY, LEVEL, APPLY. Values
+ * 0..100; the voice takes 0..1. LEVEL 50 -> 0.16 (see the file
+ * header). v35: OCTAVE (-1/0/+1, stored as itself) transposed
+ * the whole line — the hook-followed root included, since the
+ * shift lands where the note is sounded. v39: the slot is
+ * renamed RANGE and widened to ±8 (17 positions, octaves as
+ * before — RANGE +1 is the old OCTAVE +1), on Ian's instruction.
+ * Session-only, like every MACRO parameter; the dice/chapter
+ * draws never touch it. APPLY is not a value at all: it is the page's global
+ * action — adjusting it pushes the page's ENGINE out to all
+ * six tracks' K5 bank selection in one go (the performer's
+ * own engine change, so it persists and crossfades exactly
+ * like a K5 turn; genre and dice still never touch it). */
+enum { MACRO_P_TRACK, MACRO_P_ENGINE, MACRO_P_RANGE, MACRO_P_TIMBRE, MACRO_P_HARM,
+       MACRO_P_MORPH, MACRO_P_DECAY, MACRO_P_LEVEL, MACRO_P_APPLY, MACRO_P_N };
+static const char *const macro_p_names[MACRO_P_N] = {
+    "TRACK", "ENGINE", "RANGE", "TIMBRE", "HARMONICS", "MORPH", "DECAY", "LEVEL", "APPLY",
+};
+static int macro_p[MACRO_P_N] = { 0, 0, 0, 50, 50, 50, 50, 50, 0 };
+static int macro_p_sel;              /* selected parameter, 0..8 */
+static int macro_apply_bar = -100;   /* v35: the bar APPLY last fired on (the SENT flash) */
+static int macro_opened_once;        /* the page has opened once (TRACK auto-on) */
+
+#define MACRO_XF_TICKS 960.0f        /* 2 beats, in hook ticks */
+#define MACRO_BAR_TICKS 1920.0f      /* one bar */
+#define MACRO_STEP_TICKS 120.0f      /* one 16th step */
+#define MACRO_NSTEPS 16
+#define MACRO_PENT_N 5
+static const int macro_pent[MACRO_PENT_N] = { 0, 3, 5, 7, 10 };   /* minor pentatonic */
+
+static macro_voice_t *macro_v[2];
+static int macro_v_live[2];          /* slot is sounding (retired = 0, not rendered) */
+static int macro_v_active;           /* slot holding the current voice (gain 1 when idle) */
+static int macro_v_engine[2];        /* engine (subset index) loaded on each slot — the aux rule is per-voice, not per-param: during a crossfade the two slots run different engines */
+/* crossfade: slot macro_xf_out has gain cos(theta), the other
+ * sin(theta); theta runs theta0 -> PI/2 over macro_xf_len ticks
+ * (2 beats, except a DICE full re-roll: 4 bars, v28). */
+static int macro_xf_active;
+static float macro_xf_pos;           /* ticks into the fade */
+static float macro_xf_len;           /* ticks the fade runs (v28: 960 = 2 beats, 7680 = 4 bars) */
+static float macro_xf_theta;         /* current angle */
+static float macro_xf_theta0;        /* angle at fade start */
+static int macro_xf_out;             /* slot whose gain is cos(theta) */
+/* TRACK bus fade (on/off): the whole track scales by macro_bus,
+ * 0..1, animated over 2 beats. Separate from the voice
+ * crossfade so a TRACK change composes with a fade in progress. */
+static float macro_bus;              /* current bus gain */
+static int macro_bus_active;
+static float macro_bus_pos;          /* ticks into the bus fade */
+static float macro_bus_from;         /* gain at fade start */
+static int macro_bus_to;             /* 0 = fading out, 1 = fading in */
+
+/* v28: the DICE full re-roll's 4-bar mix-in (dice_full_reroll,
+ * below): LINE and EVENTS are held out at the settle and come
+ * back by wall time — EVENTS after 2 bars, LINE after the full 4
+ * — released by dice_tick. */
+static int dice_fade_active;         /* a full-roll 4-bar mix-in is running */
+static int dice_fade_out_line;       /* LINE is out for this roll (the roll set it) */
+static int dice_fade_out_events;     /* EVENTS is out for this roll (the roll set it) */
+static uint32_t dice_fade_start_ms;  /* settle time (now_ms) */
+static uint32_t dice_fade_bar_ms;    /* one bar in ms at the roll's tempo */
+
+/* sequencer state (hook-tick clock, live tempo). */
+static float macro_tick_pos;         /* ticks into the bar, 0..1920 */
+static float macro_next_step;        /* tick of the next step boundary (0 = the bar start) */
+static int macro_step;               /* the step whose note plays next, 0..15 */
+static int macro_pat_deg[MACRO_NSTEPS];
+static int macro_pat_gate[MACRO_NSTEPS];
+static int macro_pat_vel[MACRO_NSTEPS];
+static float macro_density;          /* sounding probability this bar */
+static int macro_cur_note = 64;      /* current MIDI note (for the page + fresh voices) */
+static int macro_cur_root = 30;      /* the root that note was drawn from (ps_root() moves — AUTO PLAY sets it for a drop's bar — so the page shows the note's root, not the root now) */
+static int macro_cur_vel = 80;
+/* v35: the note as actually sounded — macro_cur_note shifted by
+ * the RANGE parameter (v39: renamed from OCTAVE, span ±8). At
+ * RANGE 0 this is macro_cur_note itself, so the default render
+ * is untouched. */
+/* wf12 s3: the Plaits voice sings IN KEY. Every note the voice
+ * is generated passes through the quantiser and is quantised to the world's
+ * current scale and root: the minor pentatonic on the generated
+ * root (ps_root_gen) — a subset of the line's Phrygian scale, so
+ * a quantised note can never clash with the band. The pattern is
+ * pentatonic by construction today, so the quantiser is the
+ * enforcement point (identity on today's notes, a snap to the
+ * nearest scale degree for anything off-scale). It applies on
+ * EVERY model — the model rotation is unchanged — and RANGE
+ * stays a pure octave transposer downstream of it (an octave
+ * shift preserves pitch class, so a quantised note is in scale
+ * at every RANGE stop). */
+static int macro_quantise_note_root(int note, int root)
+{
+    static const int8_t pent[12] = { 1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 0 };   /* 0 3 5 7 10 */
+    int pc = ((note - root) % 12 + 12) % 12;
+    if (pent[pc]) return note;
+    for (int d = 1; d <= 6; d++) {
+        if (pent[(pc + 12 - d) % 12]) return note - d;   /* ties snap down */
+        if (pent[(pc + d) % 12]) return note + d;
+    }
+    return note;
+}
+static int macro_quantise_note(int note) { return macro_quantise_note_root(note, ps_root_gen()); }
+static int macro_note_sounded(void) { return macro_cur_note + 12 * macro_p[MACRO_P_RANGE]; }
+
+/* wf12 s3: the models in plain language, and what HARMONICS /
+ * TIMBRE / MORPH do in each — translated from the DSP's own
+ * documentation (plaits-prep/ENGINES.md, the port's read of the
+ * vendored engines; the phase-distortion MORPH is its pulse
+ * width, read from the engine source). Indexed by SUBSET index,
+ * like macro_sub_name. Short forms, for the page's MODEL panel. */
+typedef struct { const char *plain, *harm, *timb, *morph; } macro_model_info_t;
+static const macro_model_info_t macro_model_info[MACRO_NENGINES] = {
+    { "VIRTUAL ANALOG + FILTER", "RESONANCE", "FILTER CUTOFF", "SHAPE + SUB" },        /* 0 VA-VCF */
+    { "6-OP FM - PADS + ORGANS", "PATCH (32)", "BRIGHTNESS", "ENVELOPE" },             /* 4 SixOp bank 2 */
+    { "VIRTUAL ANALOG", "DETUNE", "PW + SYNC", "WAVE SHAPE" },                         /* 8 Virtual Analog */
+    { "WAVESHAPING + FOLDER", "WAVE SHAPE", "FOLDER GAIN", "PULSE WIDTH" },            /* 9 Waveshaping */
+    { "WAVETABLE CUBE", "CUBE Z", "CUBE X", "CUBE Y" },                                /* 13 Wavetable */
+    { "CHORD VOICE", "CHORD TYPE", "INVERSION", "DIVIDE/WAVE MIX" },                   /* 14 Chord */
+    { "PLUCKED STRING", "STRUCTURE", "BRIGHTNESS", "DAMPING" },                        /* 19 String */
+    { "WAVE TERRAIN", "TERRAIN MORPH", "PATH RADIUS", "PATH OFFSET" },                 /* 5 Wave Terrain */
+    { "MODAL RESONATOR", "STIFFNESS", "BRIGHTNESS", "DAMPING" },                       /* 20 Modal */
+    { "6-OP FM - BASS + LEADS", "PATCH (32)", "BRIGHTNESS", "ENVELOPE" },              /* 3 SixOp bank 1 */
+    { "ADDITIVE SPECTRUM", "SPECTRAL BUMPS", "CENTROID", "SPECTRAL SLOPE" },           /* 12 Additive */
+    { "PHASE DISTORTION", "MOD RATIO", "DISTORTION", "PULSE WIDTH" },                  /* 1 Phase Distortion */
+};
+const macro_model_info_t *macro_model_info_for(int sub)
+{
+    if (sub < 0) sub = 0;
+    if (sub >= MACRO_NENGINES) sub = MACRO_NENGINES - 1;
+    return &macro_model_info[sub];
+}
+static int macro_bar;                /* bars played (for the page) */
+
+/* the last dice roll (the DICE page shows it). */
+static int macro_last_face;          /* 0 = no roll yet */
+static int macro_last_sub;           /* engine the last roll picked */
+static int macro_rolling;            /* a roll is in flight (not yet settled) */
+
+/* --- forward declarations for the GENRE hook (part 3) --- */
+static void dice_open(void);
+extern int genre_select_enc(int d) __attribute__((weak));
+
+/* v35: the sample bank's sting request (part_samples.c, same TU). */
+extern void samples_request_sting(void);
+
+static float macro_tpf(void)   /* hook ticks per rendered frame, at the live tempo */
+{
+    int bpm = ps_bpm();
+    if (bpm < 50) bpm = 50;
+    if (bpm > 250) bpm = 250;
+    return 480.0f * (float)bpm / (44100.0f * 60.0f);
+}
+static float macro_level(void)   /* the track mix level, 0..0.32 (50 -> 0.16) */
+{
+    /* v29: the scale doubled from the stub's 0.16. Re-measured
+     * with the real DSP (headless, LEVEL 50, per-engine renders
+     * against the backing): at the stub's scale the median
+     * engine sat -16.8 dB under the backing — too shy for a
+     * lead line. At 0.32 the median sits ~-10.8 dB under, the
+     * loud engines (VA, WAVE TERRAIN, PHASE DISTORTION) ~-4.8,
+     * the quiet ones (STRING, by decay not by peak) ~-23 RMS
+     * with healthy peaks. LEVEL's default stays 50. */
+    return 0.32f * (float)macro_p[MACRO_P_LEVEL] / 100.0f;
+}
+static int macro_track_on(void) { return macro_p[MACRO_P_TRACK] != 0; }
+static void macro_ensure_voices(void)
+{
+    if (!macro_v[0]) macro_v[0] = macro_voice_new();
+    if (!macro_v[1]) macro_v[1] = macro_voice_new();
+}
+static void macro_apply_params_to_voice(macro_voice_t *v)
+{
+    if (!v) return;
+    macro_voice_params(v,
+                       (float)macro_p[MACRO_P_TIMBRE] / 100.0f,
+                       (float)macro_p[MACRO_P_HARM] / 100.0f,
+                       (float)macro_p[MACRO_P_MORPH] / 100.0f,
+                       (float)macro_p[MACRO_P_DECAY] / 100.0f);
+}
+/* the current crossfade gains (before the bus and LEVEL). */
+static float macro_slot_gain(int slot)
+{
+    if (!macro_v_live[slot]) return 0.0f;
+    if (!macro_xf_active) return slot == macro_v_active ? 1.0f : 0.0f;
+    return slot == macro_xf_out ? cosf(macro_xf_theta) : sinf(macro_xf_theta);
+}
+/* Start a crossfade to a new engine (subset index), over len
+ * ticks. The new engine loads on the QUIETER slot; if that is the
+ * slot currently fading out, the roles swap and theta is re-based
+ * (theta' = PI/2 - theta) so neither gain jumps. If it is the
+ * slot fading in, the fade simply continues from its current
+ * position with the new engine on it. Either way the fade
+ * completes within len ticks of the change. len is 2 beats for a
+ * chapter re-roll; a DICE full re-roll takes 4 bars (v28). */
+static void macro_start_engine_change_len(int sub, float len)
+{
+    macro_ensure_voices();
+    if (!macro_v[0] || !macro_v[1]) return;
+    float g0 = macro_slot_gain(0), g1 = macro_slot_gain(1);
+    int load = (g0 <= g1) ? 0 : 1;
+    int other = 1 - load;
+    macro_voice_engine(macro_v[load], sub);
+    macro_v_engine[load] = sub;
+    macro_apply_params_to_voice(macro_v[load]);
+    macro_voice_note(macro_v[load], (float)macro_note_sounded(), (float)macro_cur_vel / 100.0f);
+    if (load == macro_xf_out) {
+        /* the outgoing slot is reloaded: swap roles, re-base theta. */
+        macro_xf_theta0 = (float)M_PI_2 - macro_xf_theta;
+        macro_xf_out = other;
+    } else {
+        /* keep theta: the fade continues from its current position. */
+        macro_xf_theta0 = macro_xf_theta;
+    }
+    macro_xf_theta = macro_xf_theta0;
+    macro_xf_pos = 0.0f;
+    macro_xf_len = len > 0.0f ? len : MACRO_XF_TICKS;
+    macro_xf_active = 1;
+    macro_v_live[load] = 1;
+    macro_v_live[other] = 1;
+    macro_v_active = load;   /* the new voice owns the track when the fade ends */
+    logmsg("macro: ENGINE %s (crossfade %.0f beats)\n", macro_engine_name(sub), (double)(macro_xf_len / 480.0f));
+    live_dirty = 1;
+}
+static void macro_start_engine_change(int sub) { macro_start_engine_change_len(sub, MACRO_XF_TICKS); }
+/* TRACK on/off: a bus fade over 2 beats (never a cut). Turning
+ * on with no live voice loads the current engine first. */
+static void macro_track_set(int on)
+{
+    macro_p[MACRO_P_TRACK] = on ? 1 : 0;
+    macro_bus_from = macro_bus;
+    macro_bus_to = on ? 1 : 0;
+    macro_bus_pos = 0.0f;
+    macro_bus_active = 1;
+    if (on) {
+        macro_ensure_voices();
+        macro_gen_pattern();   /* fresh pattern for the (re)start */
+        if (!macro_v_live[0] && !macro_v_live[1] && macro_v[0]) {
+            macro_voice_engine(macro_v[0], macro_p[MACRO_P_ENGINE]);
+            macro_v_engine[0] = macro_p[MACRO_P_ENGINE];
+            macro_apply_params_to_voice(macro_v[0]);
+            macro_voice_note(macro_v[0], (float)macro_note_sounded(), (float)macro_cur_vel / 100.0f);
+            macro_v_live[0] = 1;
+            macro_v_active = 0;
+            macro_xf_out = 0;
+            macro_xf_theta = 0.0f;
+            macro_xf_active = 0;
+        }
+        logmsg("macro: TRACK ON (fade in 2 beats)\n");
+    } else {
+        logmsg("macro: TRACK OFF (fade out 2 beats)\n");
+    }
+    live_dirty = 1;
+}
+/* --- the pattern: one bar, regenerated at each bar start from
+ * the running RNG (so it evolves bar to bar) with the density
+ * read fresh from the engine's Energy/Detail macros. --- */
+static void macro_gen_pattern(void)
+{
+    int energy = ps_get(P_ENERGY);   /* 0..100 */
+    int detail = ps_get(P_DETAIL);
+    float d = 0.45f + 0.30f * (float)(energy - 50) / 50.0f
+                  + 0.25f * (float)(detail - 50) / 50.0f;
+    if (d < 0.15f) d = 0.15f;
+    if (d > 0.90f) d = 0.90f;
+    macro_density = d;
+    int deg = 4;   /* middle of the 2-octave pentatonic walk */
+    for (int i = 0; i < MACRO_NSTEPS; i++) {
+        deg += (int)(macro_rand() % 5u) - 2;
+        if (deg < 0) deg = 0;
+        if (deg > 9) deg = 9;
+        macro_pat_deg[i] = deg;
+        macro_pat_gate[i] = (i == 0) ? 1 : (macro_rand01() < d ? 1 : 0);
+        macro_pat_vel[i] = (i % 4 == 0) ? 100 : 70 + (int)(macro_rand() % 21u);
+    }
+}
+static int macro_pat_note(int step)   /* MIDI note for a step (root + 24, pentatonic) */
+{
+    int root = ps_root_gen() + 24;   /* max2frames: the generated root — a dice-rolled state sounds two octaves down here too */
+    int deg = macro_pat_deg[step];
+    return macro_quantise_note(root + (deg / MACRO_PENT_N) * 12 + macro_pent[deg % MACRO_PENT_N]);   /* wf12 s3: in key, on every model */
+}
+/* --- the dice draw: face N seeds the RNG; the engine is drawn
+ * uniform from the subset and the config from the engine's
+ * sweet-spot ranges. len is the crossfade length (2 beats for a
+ * chapter re-roll; a DICE full re-roll takes 4 bars, v28). --- */
+static void macro_dice_apply_len(int face, float len)
+{
+    macro_rng_seed((uint32_t)face);
+    int sub = (int)(macro_rand() % (uint32_t)MACRO_NENGINES);
+    const macro_ranges_t *r = macro_engine_ranges(sub);
+    macro_p[MACRO_P_ENGINE] = sub;
+    macro_p[MACRO_P_TIMBRE] = (int)(100.0f * (r->timbre_lo + macro_rand01() * (r->timbre_hi - r->timbre_lo)) + 0.5f);
+    macro_p[MACRO_P_HARM] = (int)(100.0f * (r->harm_lo + macro_rand01() * (r->harm_hi - r->harm_lo)) + 0.5f);
+    macro_p[MACRO_P_MORPH] = (int)(100.0f * (r->morph_lo + macro_rand01() * (r->morph_hi - r->morph_lo)) + 0.5f);
+    macro_p[MACRO_P_DECAY] = (int)(100.0f * (r->decay_lo + macro_rand01() * (r->decay_hi - r->decay_lo)) + 0.5f);
+    macro_last_face = face;
+    macro_last_sub = sub;
+    macro_rolling = 0;
+    logmsg("macro: DICE face %d -> ENGINE %s TIMBRE %d HARM %d MORPH %d DECAY %d\n",
+           face, macro_engine_name(sub),
+           macro_p[MACRO_P_TIMBRE], macro_p[MACRO_P_HARM],
+           macro_p[MACRO_P_MORPH], macro_p[MACRO_P_DECAY]);
+    if (macro_track_on())
+        macro_start_engine_change_len(sub, len);
+    else
+        macro_apply_params_to_voice(macro_v[macro_v_active]);
+    live_dirty = 1;
+}
+static void macro_dice_apply(int face) { macro_dice_apply_len(face, MACRO_XF_TICKS); }
+
+/* v28: the DICE full re-roll — A on DICE re-rolls EVERYTHING, not
+ * just the MACRO engine/config. Called when the tumbling cube
+ * settles (dice_tick), with the face that was rolled:
+ *   1. the MACRO engine/config, drawn from the face's RNG stream
+ *      (macro_dice_apply_len), crossfading over FOUR BARS
+ *      (4 * MACRO_BAR_TICKS) instead of 2 beats;
+ *   2. the genre, via genre_select_draw — v36: with GENRE-LOCK on and
+ *      a genre selected, the roll stays inside the locked genre;
+ *      with the lock off, a random genre (1..60, drawn from the
+ *      same stream, so an identical-face run reproduces the roll).
+ *      The genre brings the new world, root, macros, line style
+ *      and part types, its rhythm grammar, AND (v36) a fresh
+ *      palette draw of every track's ENGINE — the dice now
+ *      re-rolls voices as well as rhythms, inside the genre's
+ *      constraints; the v30 dice/engine isolation rule is dead.
+ *      v38 (audit F7): the draw rides THIS path only — a hand pick
+ *      on the GENRE page (plain genre_select) preserves the
+ *      performer's engines; the dice is a regeneration, a pick
+ *      is not. The genre never touches the tempo (the v25 global
+ *      BPM rule), and neither does the roll;
+ *   3. a fresh seed (drawn from the same stream) via
+ *      au_dice_reseed — the next plan and the hand's motif draw
+ *      from it;
+ *   4. the psy tracks mix in by degrees over the same 4 bars:
+ *      LINE and EVENTS are held out (ps_out) at the settle and
+ *      come back — EVENTS after 2 bars, LINE after the full 4
+ *      (the hd_intro shape: the new material arrives in stages,
+ *      the groove never stops);
+ *   5. (max2frames) the roll's register: ps_roll_oct(-24) — the
+ *      material the roll generates sounds two octaves below the
+ *      same state reached by hand, for as long as the rolled
+ *      state stands. A hand genre pick clears it (genre_select);
+ *      the next full roll sets it again. Chapter re-rolls (the
+ *      MACRO engine/config only) neither set nor clear it.
+ * A selected hook keeps playing through the roll (nothing here
+ * touches the hook state); key-following re-asserts for the new
+ * root through hook_follow_poll, as on a chapter change. */
+static int dice_arm_mask = 0x3F;   /* max2: all six armed (the store block below persists it) */
+static void dice_sides_save(void);   /* max2: defined with the store, below */
+/* max2: the per-track ARM toggles' parameter ownership — the
+ * P_ parameters that belong to each part (psy.h's enum groups
+ * them; LINE owns its second voice's and the riff's too). A
+ * re-roll's genre apply resets and rewrites these; an unarmed
+ * track's are snapshotted before the roll and restored after,
+ * with its engine and its part type, so the track keeps
+ * playing untouched while the armed tracks regenerate. The
+ * shared world (world, root, macros, grammar, echo) is not a
+ * track and still moves — the roll is a new world; the toggles
+ * choose whose SOUND is re-cast in it. The MACRO track's own
+ * engine/config re-roll is the dice's other half and is not
+ * one of the six toggles. */
+static const int8_t dice_arm_pars[] = {
+    /* KICK */ P_KICK_LEVEL, P_KICK_TUNE, P_KICK_DRIVE, P_KICK_PUNCH, P_KICK_DECAY,
+    /* BASS */ P_BASS_LEVEL, P_BASS_BITE, P_BASS_LEN, P_BASS_DRIVE, P_BASS_DECAY,
+    /* PERC */ P_PERC_LEVEL, P_HATS, P_HAT_TONE, P_CLAP, P_PERC_OPEN, P_PERC_SEND,
+    /* LINE */ P_LINE_LEVEL, P_LINE_DENSITY, P_LINE_LEN, P_LINE_MUTATE,
+               P_LINE_RANGE, P_LINE_SLIDE, P_LINE_BITE, P_LINE_DECAY,
+               P_LINE_SEND, P_LINE_DRIVE,
+               P_LB_MODE, P_LB_LEVEL, P_LB_OCT, P_LB_DENSITY,
+               P_LB_TONE, P_LB_DECAY, P_LB_MOD, P_LB_DRIVE,
+               P_RF_DENSITY, P_RF_MUTATE, P_RF_JUMP, P_RF_HOLD,
+    /* EVENTS */ P_EV_LEVEL, P_EV_DENSITY, P_EV_RUNS, P_EV_ECHO, P_EV_PITCH, P_EV_SPREAD,
+    /* ATMOS */ P_ATMOS_LEVEL, P_ATMOS_COLOUR, P_ATMOS_AIR, P_ATMOS_WASH, P_ATMOS_MOTION, P_ATMOS_DEPTH,
+};
+static const uint8_t dice_arm_par_off[NPART + 1] = { 0, 5, 10, 16, 38, 44, 50 };
+static int dice_arm_sel;   /* the DICE page's selected track row */
+static const int dice_arm_rows[6] = { PART_KICK, PART_BASS, PART_PERC,
+                                      PART_EVENTS, PART_ATMOS, PART_LINE };
+static const char *const dice_arm_names[6] = { "KICK", "BASS", "PERC",
+                                               "EVENTS", "ATMOS", "LINE" };
+static int dice_arm_enc(int d)
+{
+    if (!dice_active) return 0;
+    dice_arm_sel = (dice_arm_sel + (d > 0 ? 1 : -1) + 6) % 6;
+    live_dirty = 1;
+    return 1;
+}
+static void dice_arm_toggle(void)
+{
+    if (!dice_active) return;
+    int part = dice_arm_rows[dice_arm_sel];
+    dice_arm_mask ^= (1 << part);
+    dice_sides_save();   /* the record carries sides + mask together */
+    logmsg("dice: %s %s (arm mask 0x%02x)\n", dice_arm_names[dice_arm_sel],
+           (dice_arm_mask & (1 << part)) ? "ARMED" : "HELD", dice_arm_mask & 0x3F);
+    live_dirty = 1;
+}
+static void dice_full_reroll(int face)
+{
+    int g, seed, bpm;
+    /* max2: snapshot the unarmed tracks (engine, type, their
+     * parameters) before the roll re-casts the world */
+    int armed = dice_arm_mask & 0x3F;
+    int snap_eng[NPART], snap_type[NPART], snap_par[50];
+    for (int p = 0; p < NPART; p++) {
+        if (armed & (1 << p)) continue;
+        snap_eng[p] = ps_track_engine_now(p);
+        snap_type[p] = ps_type_now(p);
+        for (int i = dice_arm_par_off[p]; i < dice_arm_par_off[p + 1]; i++)
+            snap_par[i] = ps_get(dice_arm_pars[i]);
+    }
+    macro_dice_apply_len(face, 4.0f * MACRO_BAR_TICKS);
+    g = genre_locked_now() ? genre_current() : 1 + (int)(macro_rand() % 60u);   /* v36: the lock binds the roll to its genre */
+    seed = (int)macro_rand();
+    genre_select_draw(g);   /* v38 (F7): the dice draws engines; a hand pick does not */
+    /* max2: restore the unarmed tracks untouched */
+    for (int p = 0; p < NPART; p++) {
+        if (armed & (1 << p)) continue;
+        ps_track_engine(p, snap_eng[p]);
+        ps_type(p, snap_type[p]);
+        for (int i = dice_arm_par_off[p]; i < dice_arm_par_off[p + 1]; i++)
+            ps_set(dice_arm_pars[i], snap_par[i]);
+    }
+    if (armed != 0x3F)
+        logmsg("dice: arm mask 0x%02x — held tracks restored untouched\n", armed);
+    samples_request_sting();   /* v35: the dice settled on a fresh world — the sting may fire (spec: once in a while, never on schedule; it only sounds if an EVENTS sampler takes it) */
+    /* max2frames: the roll's register — everything this roll
+     * generates sounds two octaves below the same state reached
+     * by hand. Set AFTER genre_select_draw (whose genre_select
+     * clears it, as any hand pick does), so the rolled state
+     * carries it until the next roll (which sets it again) or a
+     * hand genre pick (which clears it). The hooks are not
+     * touched: ps_root() carries no offset, and a playing hook
+     * keeps its key. */
+    ps_roll_oct(-24);
+    au_dice_reseed((uint32_t)seed);
+    /* the 4-bar mix-in: the new world takes at the next bar
+     * (ps_world stages it); LINE and EVENTS sit out until the
+     * new material is in — EVENTS returns after 2 bars, LINE
+     * after the full 4 (dice_tick releases them). max2: a held
+     * LINE or EVENTS does not sit out — it never left. */
+    bpm = ps_bpm();
+    dice_fade_bar_ms = (uint32_t)(240000u / (uint32_t)(bpm > 0 ? bpm : 136));
+    dice_fade_start_ms = now_ms;
+    if (armed & (1 << PART_LINE)) { ps_out(PART_LINE, 1); dice_fade_out_line = 1; }
+    if (armed & (1 << PART_EVENTS)) { ps_out(PART_EVENTS, 1); dice_fade_out_events = 1; }
+    dice_fade_active = 1;
+    logmsg("dice: FULL ROLL face %d -> genre %d (4-bar mix-in, seed %d, register -2 octaves)\n", face, g, seed);
+    live_dirty = 1;
+}
+/* --- chapter re-roll: a new AUTO PLAY chapter re-rolls the
+ * engine/config with the same 2-beat crossfade, so the track
+ * evolves with the chapters. Only while the track is on; the
+ * chapter is remembered while it is off, so no stale re-roll
+ * fires when it comes back on. --- */
+static int macro_last_chapter = -1;
+static void macro_chapter_poll(void)
+{
+    int au_on = 0, chap = -1;
+    r36s_expect("autoplay", &au_on);
+    if (!au_on) { macro_last_chapter = -1; return; }
+    r36s_expect("chapter", &chap);
+    if (chap < 0) return;
+    if (macro_last_chapter < 0) { macro_last_chapter = chap; return; }
+    if (chap != macro_last_chapter) {
+        macro_last_chapter = chap;
+        if (macro_track_on()) {
+            /* a chapter re-roll is a dice draw without the dice:
+             * the chapter seeds it, the face is the chapter mod 6. */
+            int face = (chap % 6) + 1;
+            logmsg("macro: chapter %d — re-roll (face %d)\n", chap, face);
+            macro_dice_apply(face);
+        }
+    }
+}
+/* --- one block of track audio, mixed into pcm (interleaved
+ * stereo s16). Called after hook_mix(), before gain_apply, in
+ * both main loops. A no-op when the track is silent and nothing
+ * is fading — so a plain run is bit-identical to v23. --- */
+static float macro_tmp_out[2][APP_BLOCK];
+static float macro_tmp_aux[2][APP_BLOCK];
+/* v33: the MACRO bus meter (see r36s.h). macro_mix() calls
+ * ps_macro_meter() once per block with the bus's peak contribution
+ * (post-LEVEL, pre-clamp), or 0 when the bus is silent — the HOOK
+ * meter's contract exactly (psy.c's ps_hook_meter). The value is
+ * held, not decayed, here; the VIS cast smooths it. Read-only tap:
+ * the mix itself is untouched, so the audio stays bit-identical. */
+static float macro_meter_hold;
+void ps_macro_meter(float peak) { macro_meter_hold = peak < 0.0f ? 0.0f : peak > 1.0f ? 1.0f : peak; }
+float ps_macro_meter_now(void) { return macro_meter_hold; }
+static void macro_mix(int16_t *pcm, uint32_t frames)
+{
+    if (macro_bus <= 0.0f && !macro_bus_active && !macro_xf_active) { ps_macro_meter(0.0f); return; }
+    if (!ps_playing()) {
+        /* paused: no new notes, no advance — but render the live
+         * voices so their envelopes decay instead of cutting. */
+        float lvl = macro_level();
+        float mpk = 0.0f;
+        for (int slot = 0; slot < 2; slot++) {
+            if (!macro_v_live[slot]) continue;
+            float g = macro_slot_gain(slot) * macro_bus * lvl;
+            if (g <= 0.0f) continue;
+            macro_voice_trigger(macro_v[slot], -1);
+            macro_voice_render(macro_v[slot], macro_tmp_out[slot], macro_tmp_aux[slot], frames);
+            int mix_aux = macro_voice_aux_mix(macro_v_engine[slot]);
+            for (uint32_t s = 0; s < frames; s++) {
+                float sig = macro_tmp_out[slot][s] + (mix_aux ? macro_tmp_aux[slot][s] : 0.0f);
+                float c = sig * g; if (c < 0.0f) c = -c; if (c > mpk) mpk = c;
+                int32_t sl = (int32_t)pcm[2 * s] + (int32_t)(sig * g * 32767.0f);
+                int32_t sr = (int32_t)pcm[2 * s + 1] + (int32_t)(sig * g * 32767.0f);
+                if (sl > 32767) sl = 32767; else if (sl < -32768) sl = -32768;
+                if (sr > 32767) sr = 32767; else if (sr < -32768) sr = -32768;
+                pcm[2 * s] = (int16_t)sl;
+                pcm[2 * s + 1] = (int16_t)sr;
+            }
+        }
+        ps_macro_meter(mpk);
+        return;
+    }
+    float tpf = macro_tpf();
+    float span = (float)frames * tpf;
+    float pos_end = macro_tick_pos + span;
+    /* a step boundary in this block? At most one: a step is 120
+     * ticks and a block spans ~6 ticks at 136 BPM (~12 at 250).
+     * The note for the current step fires at its boundary, then
+     * the step advances (step 0 fires at the bar start, tick 0). */
+    int trig_at = -1;
+    if (macro_next_step < pos_end) {
+        trig_at = (int)((macro_next_step - macro_tick_pos) / tpf + 0.5f);
+        if (trig_at < 0) trig_at = 0;
+        if (trig_at >= (int)frames) trig_at = (int)frames - 1;
+        if (macro_pat_gate[macro_step]) {
+            macro_cur_note = macro_pat_note(macro_step);
+            macro_cur_root = ps_root_gen();   /* the root this note was drawn from (see macro_cur_root); max2frames: the generated root, roll offset included */
+            macro_cur_vel = macro_pat_vel[macro_step];
+            for (int slot = 0; slot < 2; slot++)
+                if (macro_v_live[slot])
+                    macro_voice_note(macro_v[slot], (float)macro_note_sounded(),
+                                     (float)macro_cur_vel / 100.0f);
+        } else {
+            trig_at = -1;   /* a rest step: no trigger this block */
+        }
+        macro_step++;
+        if (macro_step >= MACRO_NSTEPS) {
+            macro_step = 0;
+            macro_bar++;
+            macro_gen_pattern();
+        }
+        macro_next_step += MACRO_STEP_TICKS;
+    }
+    /* advance the clock (bar-relative, so the float never loses
+     * sub-tick precision over a long run). */
+    macro_tick_pos = pos_end;
+    if (macro_tick_pos >= MACRO_BAR_TICKS) {
+        macro_tick_pos -= MACRO_BAR_TICKS;
+        macro_next_step -= MACRO_BAR_TICKS;
+    }
+    /* advance the fades (musical time: hook ticks). */
+    if (macro_xf_active) {
+        macro_xf_pos += span;
+        float u = macro_xf_pos / (macro_xf_len > 0.0f ? macro_xf_len : MACRO_XF_TICKS);
+        if (u >= 1.0f) {
+            macro_xf_theta = (float)M_PI_2;
+            macro_xf_active = 0;
+            /* the outgoing slot is retired at exactly 0 — never
+             * left rendering (a SixOp drone would never silence
+             * itself otherwise). */
+            macro_v_live[macro_xf_out] = 0;
+            macro_xf_out = macro_v_active;
+            macro_xf_theta = 0.0f;
+        } else {
+            macro_xf_theta = macro_xf_theta0 + ((float)M_PI_2 - macro_xf_theta0) * u;
+        }
+    }
+    if (macro_bus_active) {
+        macro_bus_pos += span;
+        float u = macro_bus_pos / MACRO_XF_TICKS;
+        if (u >= 1.0f) {
+            macro_bus = (float)macro_bus_to;
+            macro_bus_active = 0;
+            if (macro_bus_to == 0) {
+                macro_v_live[0] = 0;
+                macro_v_live[1] = 0;
+            }
+        } else if (macro_bus_to == 1) {
+            macro_bus = macro_bus_from + (1.0f - macro_bus_from) * sinf((float)M_PI_2 * u);
+        } else {
+            macro_bus = macro_bus_from * cosf((float)M_PI_2 * u);
+        }
+    }
+    /* render the live voices and mix them (crossfade gains, then
+     * the bus, then LEVEL — LEVEL never disturbs a fade). */
+    float lvl = macro_level();
+    float mpk = 0.0f;
+    for (int slot = 0; slot < 2; slot++) {
+        if (!macro_v_live[slot]) continue;
+        float g = macro_slot_gain(slot) * macro_bus * lvl;
+        if (g <= 0.0f) continue;
+        macro_voice_trigger(macro_v[slot], trig_at);
+        macro_voice_render(macro_v[slot], macro_tmp_out[slot], macro_tmp_aux[slot], frames);
+        int mix_aux = macro_voice_aux_mix(macro_v_engine[slot]);
+        for (uint32_t s = 0; s < frames; s++) {
+            float sig = macro_tmp_out[slot][s] + (mix_aux ? macro_tmp_aux[slot][s] : 0.0f);
+            float c = sig * g; if (c < 0.0f) c = -c; if (c > mpk) mpk = c;
+            int32_t sl = (int32_t)pcm[2 * s] + (int32_t)(sig * g * 32767.0f);
+            int32_t sr = (int32_t)pcm[2 * s + 1] + (int32_t)(sig * g * 32767.0f);
+            if (sl > 32767) sl = 32767; else if (sl < -32768) sl = -32768;
+            if (sr > 32767) sr = 32767; else if (sr < -32768) sr = -32768;
+            pcm[2 * s] = (int16_t)sl;
+            pcm[2 * s + 1] = (int16_t)sr;
+        }
+    }
+    ps_macro_meter(mpk);
+}
+
+/* ================================================================
+ * v29e: DICE SIDES — how many faces the die has: 4, 6, 8, 12 or
+ * 20 (tetrahedron, the cube as always, octahedron,
+ * dodecahedron, icosahedron). The landed face still seeds the
+ * one re-roll stream (macro_dice_apply_len / dice_full_reroll
+ * are face-agnostic), so N faces = N distinct seeds/fates:
+ * fewer sides, coarser worlds that repeat sooner; more sides,
+ * finer. Default 6 — the cube, its behaviour bit-identical to
+ * v29d. The setting persists in warp.store4 (OBJ_DICE, added by
+ * patches/dice-sides.patch in the idle-timeout patch's pattern);
+ * a v29d install has no store4, so it boots at 6 — migration is
+ * the absence of a file. The control lives in the DICE page's
+ * lower strip, K1 slot: L2/R2 select the knob as always and the
+ * right stick turns it (dice_sides_adjust has first refusal on
+ * the stick there, the macro_param_adjust pattern).
+ * ================================================================ */
+#define DICE_SIDES_N 5
+static const int dice_sides_tab[DICE_SIDES_N] = { 4, 6, 8, 12, 20 };
+static int dice_sides_idx = 1;   /* 6 — the cube */
+static int dice_sides_now(void) { return dice_sides_tab[dice_sides_idx]; }
+/* max2: the DICE ARM mask — which tracks a full re-roll may
+ * touch (bit per part, PART_KICK..PART_ATMOS). All six armed is
+ * the v39 behaviour. It rides in warp.store4 beside the SIDES
+ * index, in bytes the v29e record left reserved: the mask byte,
+ * then a magic byte (0xA5) marking that the mask is real. A v39
+ * store has zeros there — no magic — and loads as all-armed,
+ * exactly v39's behaviour; v39 reading a max2 store sees the
+ * same 4-byte record and the same idx (its unpack never looked
+ * at the reserved bytes), so the file stays compatible both
+ * ways. (dice_arm_mask itself is defined above, with the
+ * re-roll it governs.) */
+#define DICE_STORE_MAGIC 0xA5
+typedef struct { uint8_t idx, mask, magic, reserved; } dice_sides_store_t;
+/* max2tess: the record's reserved byte carries the TESSERACT
+ * page's form selection (part_tess.c: form index + 1, so 0 —
+ * every pre-max2tess record — reads as "unset"). The shadow
+ * below is the byte's live value: dice_sides_boot loads it,
+ * dice_sides_store_pack writes it back unchanged, and
+ * part_tess.c updates it (and re-saves through dice_sides_save)
+ * when the form changes, so neither writer erases the other. */
+static uint8_t dice_store_reserved_shadow = 0;
+static int dice_sides_store_pack(uint8_t idx, dice_sides_store_t *st)
+{
+    if (!st || idx >= DICE_SIDES_N) return -1;
+    st->idx = idx;
+    st->mask = (uint8_t)(dice_arm_mask & 0x3F);
+    st->magic = DICE_STORE_MAGIC;
+    st->reserved = dice_store_reserved_shadow;
+    return 0;
+}
+static int dice_sides_store_unpack(const dice_sides_store_t *st, size_t n, int *idx)
+{
+    if (!st || n != sizeof(dice_sides_store_t) || st->idx >= DICE_SIDES_N) return -1;
+    if (idx) *idx = st->idx;
+    return 0;
+}
+/* the mask a stored record carries: the stored mask when the
+ * magic says max2 wrote it, else all-armed (a v39 record) */
+static int dice_store_mask(const dice_sides_store_t *st)
+{
+    return st->magic == DICE_STORE_MAGIC ? (st->mask & 0x3F) : 0x3F;
+}
+static void dice_sides_save(void)
+{
+    dice_sides_store_t st;
+    if (dice_sides_store_pack((uint8_t)dice_sides_idx, &st) != 0) return;
+    if (plat_store_save(OBJ_DICE, &st, sizeof st) == 0)
+        logmsg("dice: saved sides %d, arm mask 0x%02x\n",
+               dice_sides_now(), dice_arm_mask & 0x3F);
+}
+static void dice_sides_boot(void)
+{
+    dice_sides_store_t st;
+    int n = plat_store_load(OBJ_DICE, &st, sizeof st);
+    if (n != (int)sizeof st) return;
+    int idx = 1;
+    if (dice_sides_store_unpack(&st, (size_t)n, &idx) != 0) return;
+    dice_sides_idx = idx;
+    dice_arm_mask = dice_store_mask(&st);
+    dice_store_reserved_shadow = st.reserved;   /* max2tess: the TESSERACT form byte rides along */
+    logmsg("dice: restored sides %d, arm mask 0x%02x\n",
+           dice_sides_now(), dice_arm_mask & 0x3F);
+}
+static void dice_sides_set_idx(int i)
+{
+    if (i < 0) i = 0;
+    if (i >= DICE_SIDES_N) i = DICE_SIDES_N - 1;
+    if (i == dice_sides_idx) return;
+    dice_sides_idx = i;
+    dice_sides_save();
+    logmsg("dice: SIDES %d\n", dice_sides_now());
+    live_dirty = 1;
+}
+/* The stick's first refusal on the DICE page, K1 selected only:
+ * step SIDES (wrapping, like the other cyclic knobs). */
+static int dice_sides_adjust(int d)
+{
+    if (!dice_active || knob_sel != 0) return 0;
+    int i = dice_sides_idx + (d > 0 ? 1 : -1);
+    if (i < 0) i += DICE_SIDES_N;
+    if (i >= DICE_SIDES_N) i -= DICE_SIDES_N;
+    dice_sides_set_idx(i);
+    return 1;
+}
+/* The script's "sides:N" (the headless proof, kind 39): set
+ * SIDES by its value (4/6/8/12/20); anything else is ignored. */
+static void dice_sides_script(int v)
+{
+    for (int i = 0; i < DICE_SIDES_N; i++)
+        if (dice_sides_tab[i] == v) { dice_sides_set_idx(i); return; }
+    logmsg("dice: script sides %d ignored (not 4/6/8/12/20)\n", v);
+}
+/* v29e: the DICE and MACRO pages' cells in the unified lower
+ * strip (knob_strip_draw, part_vis.c). Returns 1 when the cell
+ * is this file's: on DICE, K1 is SIDES (the stick sets it —
+ * dice_sides_adjust); on MACRO, the four cells are a window
+ * onto the seven parameters, the selected one in view and
+ * marked selected, because the MACRO page's stick flow IS its
+ * param flow. Everywhere else the strip shows the underlying
+ * page's (GLOBAL's) real knobs. */
+static int host_strip_cell(int k, const char **nm, char *val, int valn, int *sel)
+{
+    if (dice_active && k == 0) {
+        *nm = "SIDES";
+        snprintf(val, (size_t)valn, "%d", dice_sides_now());
+        *sel = (knob_sel == 0);
+        return 1;
+    }
+    /* DSv1: the THEME knob is retired — on GLOBAL (and on every
+     * host page, which overlays GLOBAL) the K2 strip cell reads
+     * as the one look instead of a theme name. The knob still
+     * turns the stored index; every index now maps to the same
+     * palette (part_theme.c), so the cell tells the truth. */
+    if (!macro_active && !dice_active && k == 1 &&
+        r36s_page_now() == r36s_page_count() - 1) {
+        *nm = "LOOK";
+        snprintf(val, (size_t)valn, "ONE");
+        *sel = (knob_sel == 1);
+        return 1;
+    }
+    if (macro_active) {
+        static char nbuf[16];
+        int ws = macro_p_sel - 1;
+        if (ws < 0) ws = 0;
+        if (ws > MACRO_P_N - 4) ws = MACRO_P_N - 4;
+        int p = ws + k;
+        snprintf(nbuf, sizeof nbuf, "%s", macro_p_names[p]);
+        *nm = nbuf;
+        if (p == MACRO_P_TRACK) snprintf(val, (size_t)valn, "%s", macro_track_on() ? "ON" : "OFF");
+        else if (p == MACRO_P_ENGINE) snprintf(val, (size_t)valn, "%s", macro_engine_short(macro_p[p]));
+        else if (p == MACRO_P_RANGE) { if (macro_p[p] == 0) snprintf(val, (size_t)valn, "0"); else snprintf(val, (size_t)valn, "%+d", macro_p[p]); }
+        else if (p == MACRO_P_APPLY) snprintf(val, (size_t)valn, "%s", (macro_bar - macro_apply_bar) < 4 ? "SENT" : "SEND");
+        else snprintf(val, (size_t)valn, "%d", macro_p[p]);
+        *sel = (p == macro_p_sel);
+        return 1;
+    }
+    return 0;
+}
+
+/* --- the dice (DESIGN.md §6; renderer from the MACRO prep pack's dice/) --- */
+/* A solid 3D dice for the DICE page: a cube with pips 1-6, tumbling
+ * slowly when idle (beat-driven, like VECTCUBE), and on A tumbling
+ * fast and chaotically, decelerating, then settling with one face
+ * up and level. The face seeds the engine/config draw (the sound
+ * change lands when the dice settles, with the crossfade).
+ *
+ * Reused from the port, no new renderer invented: the 8 vertices
+ * + 12 edges and the rotation order + projection of VECTCUBE
+ * (part_vis.c), the plasma stamp (vis_pball_stamp), vis_line /
+ * vis_disc / vis_polyfill, frame640, and the part hues
+ * (r36s_vis_part_col). Pips are plain white discs (vis_disc),
+ * not plasma balls — a pip must be countable at a glance.
+ * Plasma stays on the edges (VECTCUBE's look).
+ *
+ * Orientation is a 3x3 matrix, not Euler angles — the matrix form
+ * is what lets a roll ease onto a chosen face. States: IDLE
+ * (slow tumble) -> ROLL (fast chaotic tumble, then decelerate)
+ * -> SETTLE (ease onto the target face, 25 frames) -> HOLD
+ * (still, showing the result). A-press -> settled ~2.7 s
+ * (56 frames roll + 25 settle at 30 fps).
+ *
+ * The settle aims the face's normal 35 deg toward the viewer,
+ * yawed 0.5 rad — the settled face reads as a proper
+ * parallelogram, not an edge-on sliver. Expected settle
+ * alignment is therefore 0.918, not 1.0 (see
+ * dice_settle_align_expected). The settle is exact by
+ * construction (the final frame snaps R = T); the unit test
+ * checks all six faces land, 48/48 in the prep harness.
+ *
+ * Two deliberate differences from the prep harness (see its
+ * README's "harness-only differences"): the face comes from the
+ * host RNG (macro_roll_dice), not the harness seed, and the
+ * state machine advances on a 30 fps tick (dice_tick, called
+ * from the page polls) instead of inside the render — so a roll
+ * started from the MACRO page still settles and applies its
+ * sound change even though the dice is not on screen. */
+#define DICE_EDGES 1   /* plasma wireframe, VECTCUBE-style */
+#define DICE_FACES 2   /* solid face fills */
+#define DICE_PIPS  4   /* white pip discs on the faces */
+#define DICE_FULL  (DICE_EDGES | DICE_FACES | DICE_PIPS)
+
+static const float dice_v[8][3] = {
+    { -1, -1, -1 }, { 1, -1, -1 }, { 1, 1, -1 }, { -1, 1, -1 },
+    { -1, -1, 1 }, { 1, -1, 1 }, { 1, 1, 1 }, { -1, 1, 1 },
+};
+static const int dice_e[12][2] = {
+    { 0, 1 }, { 1, 2 }, { 2, 3 }, { 3, 0 },
+    { 4, 5 }, { 5, 6 }, { 6, 7 }, { 7, 4 },
+    { 0, 4 }, { 1, 5 }, { 2, 6 }, { 3, 7 },
+};
+/* faces: value, outward normal n, pip axes u/v (u x v = n), pip
+ * offsets in face-local units. Opposite faces sum to 7, as on a
+ * real die: 1(+Z)/6(-Z), 2(+Y)/5(-Y), 3(+X)/4(-X). */
+struct dice_face {
+    int value;
+    float n[3], u[3], v[3];
+    int npips;
+    float pip[6][2];
+};
+static const struct dice_face dice_face_tab[6] = {
+    { 1, { 0, 0, 1 }, { 1, 0, 0 }, { 0, 1, 0 }, 1,
+      { { 0, 0 } } },
+    { 2, { 0, 1, 0 }, { 1, 0, 0 }, { 0, 0, -1 }, 2,
+      { { -0.45f, -0.45f }, { 0.45f, 0.45f } } },
+    { 3, { 1, 0, 0 }, { 0, 0, -1 }, { 0, 1, 0 }, 3,
+      { { -0.45f, -0.45f }, { 0, 0 }, { 0.45f, 0.45f } } },
+    { 4, { -1, 0, 0 }, { 0, 0, 1 }, { 0, 1, 0 }, 4,
+      { { -0.45f, -0.45f }, { 0.45f, -0.45f },
+        { -0.45f, 0.45f }, { 0.45f, 0.45f } } },
+    { 5, { 0, -1, 0 }, { 1, 0, 0 }, { 0, 0, 1 }, 5,
+      { { -0.45f, -0.45f }, { 0.45f, -0.45f }, { 0, 0 },
+        { -0.45f, 0.45f }, { 0.45f, 0.45f } } },
+    { 6, { 0, 0, -1 }, { -1, 0, 0 }, { 0, 1, 0 }, 6,
+      { { -0.45f, -0.45f }, { 0.45f, -0.45f },
+        { -0.45f, 0 }, { 0.45f, 0 },
+        { -0.45f, 0.45f }, { 0.45f, 0.45f } } },
+};
+typedef float dice_mat3[3][3];
+static void dice_mat_identity(dice_mat3 m)
+{
+    memset(m, 0, sizeof(dice_mat3));
+    m[0][0] = m[1][1] = m[2][2] = 1.0f;
+}
+static void dice_mat_mul(dice_mat3 out, const dice_mat3 a, const dice_mat3 b)
+{
+    dice_mat3 t;
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++)
+            t[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+    memcpy(out, t, sizeof(dice_mat3));
+}
+/* dR = Rz(daz) * Rx(dax) * Ry(day): the same rotation order
+ * VECTCUBE applies per vertex (rotY, then rotX, then rotZ). */
+static void dice_mat_from_euler(dice_mat3 m, float dax, float day, float daz)
+{
+    float cx = cosf(dax), sx = sinf(dax);
+    float cy = cosf(day), sy = sinf(day);
+    float cz = cosf(daz), sz = sinf(daz);
+    m[0][0] = cz * cy + sz * sx * sy;
+    m[0][1] = -sz * cx;
+    m[0][2] = -cz * sy + sz * sx * cy;
+    m[1][0] = sz * cy - cz * sx * sy;
+    m[1][1] = cz * cx;
+    m[1][2] = -sz * sy - cz * sx * cy;
+    m[2][0] = cx * sy;
+    m[2][1] = sx;
+    m[2][2] = cx * cy;
+}
+static void dice_mat_apply(const dice_mat3 m, const float *p, float *o)
+{
+    for (int i = 0; i < 3; i++)
+        o[i] = m[i][0] * p[0] + m[i][1] * p[1] + m[i][2] * p[2];
+}
+/* Gram-Schmidt on the rows, row 2 rebuilt as row 0 x row 1, so
+ * the result is a proper rotation (det +1) even after many
+ * incremental multiplies or a lerp toward the settle target. */
+static void dice_mat_ortho(dice_mat3 m)
+{
+    float n = sqrtf(m[0][0] * m[0][0] + m[0][1] * m[0][1] + m[0][2] * m[0][2]);
+    if (n < 1e-6f) n = 1.0f;
+    m[0][0] /= n; m[0][1] /= n; m[0][2] /= n;
+    float d = m[1][0] * m[0][0] + m[1][1] * m[0][1] + m[1][2] * m[0][2];
+    m[1][0] -= d * m[0][0]; m[1][1] -= d * m[0][1]; m[1][2] -= d * m[0][2];
+    n = sqrtf(m[1][0] * m[1][0] + m[1][1] * m[1][1] + m[1][2] * m[1][2]);
+    if (n < 1e-6f) n = 1.0f;
+    m[1][0] /= n; m[1][1] /= n; m[1][2] /= n;
+    m[2][0] = m[0][1] * m[1][2] - m[0][2] * m[1][1];
+    m[2][1] = m[0][2] * m[1][0] - m[0][0] * m[1][2];
+    m[2][2] = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+}
+/* deterministic RNG for the tumble velocities only (the face
+ * itself comes from the host RNG in macro_roll_dice) — so the
+ * tumble is reproducible between runs, as in the prep harness. */
+static uint32_t dice_rng = 0xD1CE1234u;
+static uint32_t dice_rand(void)
+{
+    dice_rng ^= dice_rng << 13;
+    dice_rng ^= dice_rng >> 17;
+    dice_rng ^= dice_rng << 5;
+    return dice_rng;
+}
+static float dice_rand01(void)
+{
+    return (float)(dice_rand() >> 8) * (1.0f / 16777216.0f);
+}
+typedef enum { DICE_IDLE, DICE_ROLL, DICE_SETTLE, DICE_HOLD } dice_state_t;
+static dice_state_t dice_state = DICE_IDLE;
+static dice_mat3 dice_R = { { 1.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f } };
+static float dice_w[3];
+static int dice_roll_t;
+static int dice_settle_t;
+static int dice_target = 1;
+static dice_mat3 dice_T;
+static float dice_energy;
+static float dice_breath = 1.0f;
+static int dice_just_settled;   /* entered HOLD since the last read (the page applies the roll) */
+static uint32_t dice_next_tick_ms;
+
+#define DICE_ROLL_FAST 30      /* frames of full-speed tumble */
+#define DICE_ROLL_DECAY 0.93f  /* velocity decay per frame after that */
+#define DICE_ROLL_MINW 0.05f   /* |w| below this -> start settling */
+#define DICE_SETTLE_FRAMES 25 /* ease frames onto the target */
+#define DICE_SETTLE_YAW 0.5f   /* yaw about the vertical, settled 3/4 view */
+#define DICE_SETTLE_ELEV 0.61f /* ~35 deg: how far the top face tips toward the viewer */
+
+static void dice_up_dir(float *o)
+{
+    o[0] = 0.0f;
+    o[1] = -sinf(DICE_SETTLE_ELEV);
+    o[2] = -cosf(DICE_SETTLE_ELEV);
+}
+/* v29e: the settle target from a face NORMAL, generalised from
+ * the cube's dice_target_mat (below) — the construction only
+ * ever used the normal (an arbitrary perpendicular completes
+ * the basis), so any polyhedron's face settles the same way:
+ * its normal ends up tipped 35 deg toward the viewer, yawed
+ * 0.5 rad. For the cube this runs the identical float ops on
+ * the identical normals — the cube's settle is unchanged. */
+/* The settle target, generalised: aim the face normal n0 along
+ * the direction mn (ma is mn turned 90 deg about X, mb completes
+ * the basis), then optionally yaw the whole pose about Y.
+ * yaw=1, mn=up-dir is the cube's classic 3/4 view. */
+static void dice_target_mat_build(dice_mat3 T, const float *n0, const float *mn, int yaw)
+{
+    float n[3], a[3], b[3];
+    memcpy(n, n0, sizeof n);
+    if (fabsf(n[2]) > 0.5f) { a[0] = 1.0f; a[1] = 0.0f; a[2] = 0.0f; }
+    else { a[0] = 0.0f; a[1] = 0.0f; a[2] = 1.0f; }
+    /* v29e: make a truly perpendicular to n and unit (Gram-
+     * Schmidt). The cube's axis normals already are, so the
+     * cube's target is unchanged to the last bit; a general
+     * polyhedron normal is not, and without this the basis is
+     * skewed and the settled face lands off its mark. */
+    {
+        float an = a[0] * n[0] + a[1] * n[1] + a[2] * n[2];
+        a[0] -= an * n[0]; a[1] -= an * n[1]; a[2] -= an * n[2];
+        float la = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+        if (la < 1e-6f) la = 1.0f;
+        a[0] /= la; a[1] /= la; a[2] /= la;
+    }
+    b[0] = n[1] * a[2] - n[2] * a[1];
+    b[1] = n[2] * a[0] - n[0] * a[2];
+    b[2] = n[0] * a[1] - n[1] * a[0];
+    float ma[3];
+    ma[0] = 0.0f; ma[1] = -mn[2]; ma[2] = mn[1];
+    float mb[3];
+    mb[0] = mn[1] * ma[2] - mn[2] * ma[1];
+    mb[1] = mn[2] * ma[0] - mn[0] * ma[2];
+    mb[2] = mn[0] * ma[1] - mn[1] * ma[0];
+    dice_mat3 Rf;
+    for (int i = 0; i < 3; i++) {
+        float e[3] = { 0.0f, 0.0f, 0.0f };
+        e[i] = 1.0f;
+        float cn = e[0] * n[0] + e[1] * n[1] + e[2] * n[2];
+        float ca = e[0] * a[0] + e[1] * a[1] + e[2] * a[2];
+        float cb = e[0] * b[0] + e[1] * b[1] + e[2] * b[2];
+        for (int r = 0; r < 3; r++)
+            Rf[r][i] = cn * mn[r] + ca * ma[r] + cb * mb[r];
+    }
+    if (yaw) {
+        float cy = cosf(DICE_SETTLE_YAW), sy = sinf(DICE_SETTLE_YAW);
+        dice_mat3 Ry = { { cy, 0.0f, -sy }, { 0.0f, 1.0f, 0.0f }, { sy, 0.0f, cy } };
+        dice_mat_mul(T, Ry, Rf);
+    } else {
+        memcpy(T, Rf, sizeof(dice_mat3));
+    }
+}
+static void dice_target_mat_n(dice_mat3 T, const float *n0)
+{
+    float mn[3];
+    dice_up_dir(mn);
+    dice_target_mat_build(T, n0, mn, 1);
+}
+/* v29e: the polyhedra settle flatter, and without the yaw: the
+ * face normal aims halfway between the up direction and the
+ * view axis, so the landed face is unambiguously BOTH the
+ * most-up and the most-front face. (On an icosahedron the
+ * neighbouring normals are only ~42 deg away; in the cube's
+ * yawed pose a neighbour can out-tip the landed face, and the
+ * number you read would not be the number that seeded the
+ * world.) The expected alignment of the landed face against
+ * the up direction is then mn.up = 0.954. */
+static void dice_poly_settle_dir(float *mn)
+{
+    float up[3];
+    dice_up_dir(up);
+    mn[0] = 0.0f; mn[1] = up[1]; mn[2] = up[2] - 1.0f;   /* up + (0,0,-1) */
+    float l = sqrtf(mn[0] * mn[0] + mn[1] * mn[1] + mn[2] * mn[2]);
+    if (l < 1e-6f) l = 1.0f;
+    mn[0] /= l; mn[1] /= l; mn[2] /= l;
+}
+static void dice_target_mat_poly(dice_mat3 T, const float *n0)
+{
+    float mn[3];
+    dice_poly_settle_dir(mn);
+    dice_target_mat_build(T, n0, mn, 0);
+}
+static float dice_settle_align_expected_poly(void)
+{
+    float mn[3], up[3];
+    dice_poly_settle_dir(mn);
+    dice_up_dir(up);
+    return mn[0] * up[0] + mn[1] * up[1] + mn[2] * up[2];
+}
+static void dice_target_mat(dice_mat3 T, int v)
+{
+    dice_target_mat_n(T, dice_face_tab[v - 1].n);
+}
+/* Which face is on top now (most aligned with the settle-up
+ * direction), and how well aligned it is (1.0 = exactly up). */
+static int dice_top_face(float *align_out)
+{
+    float up[3];
+    dice_up_dir(up);
+    int best = 1;
+    float bestd = -2.0f;
+    for (int i = 0; i < 6; i++) {
+        float rn[3];
+        dice_mat_apply(dice_R, dice_face_tab[i].n, rn);
+        float d = rn[0] * up[0] + rn[1] * up[1] + rn[2] * up[2];
+        if (d > bestd) { bestd = d; best = dice_face_tab[i].value; }
+    }
+    if (align_out) *align_out = bestd;
+    return best;
+}
+/* Expected alignment of the settled face: the yaw tips the
+ * normal away from straight-up by design, so it is
+ * sin^2 E + cos^2 E cos(yaw) = 0.918 for E=0.61, yaw=0.5. */
+static float dice_settle_align_expected(void)
+{
+    float s = sinf(DICE_SETTLE_ELEV), c = cosf(DICE_SETTLE_ELEV);
+    return s * s + c * c * cosf(DICE_SETTLE_YAW);
+}
+/* (No dice_reset: the port keeps one dice alive for the host's
+ * lifetime — the prep harness's reset is not needed here.) */
+/* ================================================================
+ * v29e: the other polyhedra (SIDES 4 / 8 / 12 / 20). Tables
+ * generated offline (regular solids scaled to the cube's
+ * circumradius sqrt(3), so the die keeps its on-screen size;
+ * face normals = the normalised face centroids, values 1..N in
+ * table order; Euler V-E+F = 2 verified for each at generation
+ * time). The cube (6) is NOT in this system — it keeps its own
+ * tables and renderer above, untouched.
+ * ================================================================ */
+struct dice_pface {
+    int value;
+    float n[3];   /* outward unit normal */
+    float c[3];   /* face centre (the number label sits here) */
+    int nv;       /* vertices in the face (3 or 5) */
+    int v[5];     /* vertex indices, cyclically ordered (-1 pad) */
+};
+/* TETRA: V=4 F=4 E=6 euler=2 */
+static const float dice_v_tetra[4][3] = {
+    { 1.0000f, 1.0000f, 1.0000f },
+    { 1.0000f, -1.0000f, -1.0000f },
+    { -1.0000f, 1.0000f, -1.0000f },
+    { -1.0000f, -1.0000f, 1.0000f },
+};
+static const struct dice_pface dice_f_tetra[4] = {
+    { 1, { 0.5774f, 0.5774f, -0.5774f }, { 0.3333f, 0.3333f, -0.3333f }, 3, { 0, 1, 2, -1, -1 } },
+    { 2, { 0.5774f, -0.5774f, 0.5774f }, { 0.3333f, -0.3333f, 0.3333f }, 3, { 1, 0, 3, -1, -1 } },
+    { 3, { -0.5774f, 0.5774f, 0.5774f }, { -0.3333f, 0.3333f, 0.3333f }, 3, { 0, 2, 3, -1, -1 } },
+    { 4, { -0.5774f, -0.5774f, -0.5774f }, { -0.3333f, -0.3333f, -0.3333f }, 3, { 1, 3, 2, -1, -1 } },
+};
+static const int dice_e_tetra[6][2] = {
+    { 0, 1 },
+    { 0, 2 },
+    { 0, 3 },
+    { 1, 2 },
+    { 1, 3 },
+    { 2, 3 },
+};
+
+/* OCTA: V=6 F=8 E=12 euler=2 */
+static const float dice_v_octa[6][3] = {
+    { 1.7321f, 0.0000f, 0.0000f },
+    { -1.7321f, 0.0000f, 0.0000f },
+    { 0.0000f, 1.7321f, 0.0000f },
+    { 0.0000f, -1.7321f, 0.0000f },
+    { 0.0000f, 0.0000f, 1.7321f },
+    { 0.0000f, 0.0000f, -1.7321f },
+};
+static const struct dice_pface dice_f_octa[8] = {
+    { 1, { 0.5774f, 0.5774f, 0.5774f }, { 0.5774f, 0.5774f, 0.5774f }, 3, { 0, 2, 4, -1, -1 } },
+    { 2, { 0.5774f, 0.5774f, -0.5774f }, { 0.5774f, 0.5774f, -0.5774f }, 3, { 0, 5, 2, -1, -1 } },
+    { 3, { 0.5774f, -0.5774f, 0.5774f }, { 0.5774f, -0.5774f, 0.5774f }, 3, { 0, 4, 3, -1, -1 } },
+    { 4, { 0.5774f, -0.5774f, -0.5774f }, { 0.5774f, -0.5774f, -0.5774f }, 3, { 0, 3, 5, -1, -1 } },
+    { 5, { -0.5774f, 0.5774f, 0.5774f }, { -0.5774f, 0.5774f, 0.5774f }, 3, { 4, 2, 1, -1, -1 } },
+    { 6, { -0.5774f, 0.5774f, -0.5774f }, { -0.5774f, 0.5774f, -0.5774f }, 3, { 2, 5, 1, -1, -1 } },
+    { 7, { -0.5774f, -0.5774f, 0.5774f }, { -0.5774f, -0.5774f, 0.5774f }, 3, { 3, 4, 1, -1, -1 } },
+    { 8, { -0.5774f, -0.5774f, -0.5774f }, { -0.5774f, -0.5774f, -0.5774f }, 3, { 5, 3, 1, -1, -1 } },
+};
+static const int dice_e_octa[12][2] = {
+    { 0, 2 },
+    { 0, 3 },
+    { 0, 4 },
+    { 0, 5 },
+    { 1, 2 },
+    { 1, 3 },
+    { 1, 4 },
+    { 1, 5 },
+    { 2, 4 },
+    { 2, 5 },
+    { 3, 4 },
+    { 3, 5 },
+};
+
+/* DODECA: V=20 F=12 E=30 euler=2 */
+static const float dice_v_dodeca[20][3] = {
+    { 1.0000f, 1.0000f, 1.0000f },
+    { 1.0000f, 1.0000f, -1.0000f },
+    { 1.0000f, -1.0000f, 1.0000f },
+    { 1.0000f, -1.0000f, -1.0000f },
+    { -1.0000f, 1.0000f, 1.0000f },
+    { -1.0000f, 1.0000f, -1.0000f },
+    { -1.0000f, -1.0000f, 1.0000f },
+    { -1.0000f, -1.0000f, -1.0000f },
+    { 0.0000f, 0.6180f, 1.6180f },
+    { 0.0000f, 0.6180f, -1.6180f },
+    { 0.0000f, -0.6180f, 1.6180f },
+    { 0.0000f, -0.6180f, -1.6180f },
+    { 0.6180f, 1.6180f, 0.0000f },
+    { 0.6180f, -1.6180f, 0.0000f },
+    { -0.6180f, 1.6180f, 0.0000f },
+    { -0.6180f, -1.6180f, 0.0000f },
+    { 1.6180f, 0.0000f, 0.6180f },
+    { 1.6180f, 0.0000f, -0.6180f },
+    { -1.6180f, 0.0000f, 0.6180f },
+    { -1.6180f, 0.0000f, -0.6180f },
+};
+static const struct dice_pface dice_f_dodeca[12] = {
+    { 1, { 0.8507f, 0.5257f, 0.0000f }, { 1.1708f, 0.7236f, 0.0000f }, 5, { 16, 17, 1, 12, 0 } },
+    { 2, { 0.5257f, 0.0000f, 0.8507f }, { 0.7236f, 0.0000f, 1.1708f }, 5, { 2, 16, 0, 8, 10 } },
+    { 3, { 0.0000f, 0.8507f, 0.5257f }, { 0.0000f, 1.1708f, 0.7236f }, 5, { 0, 12, 14, 4, 8 } },
+    { 4, { 0.5257f, 0.0000f, -0.8507f }, { 0.7236f, 0.0000f, -1.1708f }, 5, { 1, 17, 3, 11, 9 } },
+    { 5, { 0.0000f, 0.8507f, -0.5257f }, { 0.0000f, 1.1708f, -0.7236f }, 5, { 12, 1, 9, 5, 14 } },
+    { 6, { 0.8507f, -0.5257f, 0.0000f }, { 1.1708f, -0.7236f, 0.0000f }, 5, { 17, 16, 2, 13, 3 } },
+    { 7, { 0.0000f, -0.8507f, 0.5257f }, { 0.0000f, -1.1708f, 0.7236f }, 5, { 13, 2, 10, 6, 15 } },
+    { 8, { 0.0000f, -0.8507f, -0.5257f }, { 0.0000f, -1.1708f, -0.7236f }, 5, { 3, 13, 15, 7, 11 } },
+    { 9, { -0.8507f, 0.5257f, 0.0000f }, { -1.1708f, 0.7236f, 0.0000f }, 5, { 4, 14, 5, 19, 18 } },
+    { 10, { -0.5257f, 0.0000f, 0.8507f }, { -0.7236f, 0.0000f, 1.1708f }, 5, { 10, 8, 4, 18, 6 } },
+    { 11, { -0.5257f, 0.0000f, -0.8507f }, { -0.7236f, 0.0000f, -1.1708f }, 5, { 9, 11, 7, 19, 5 } },
+    { 12, { -0.8507f, -0.5257f, 0.0000f }, { -1.1708f, -0.7236f, 0.0000f }, 5, { 7, 15, 6, 18, 19 } },
+};
+static const int dice_e_dodeca[30][2] = {
+    { 0, 8 },
+    { 0, 12 },
+    { 0, 16 },
+    { 1, 9 },
+    { 1, 12 },
+    { 1, 17 },
+    { 2, 10 },
+    { 2, 13 },
+    { 2, 16 },
+    { 3, 11 },
+    { 3, 13 },
+    { 3, 17 },
+    { 4, 8 },
+    { 4, 14 },
+    { 4, 18 },
+    { 5, 9 },
+    { 5, 14 },
+    { 5, 19 },
+    { 6, 10 },
+    { 6, 15 },
+    { 6, 18 },
+    { 7, 11 },
+    { 7, 15 },
+    { 7, 19 },
+    { 8, 10 },
+    { 9, 11 },
+    { 12, 14 },
+    { 13, 15 },
+    { 16, 17 },
+    { 18, 19 },
+};
+
+/* ICOSA: V=12 F=20 E=30 euler=2 */
+static const float dice_v_icosa[12][3] = {
+    { 0.0000f, 0.9106f, 1.4734f },
+    { 0.0000f, 0.9106f, -1.4734f },
+    { 0.0000f, -0.9106f, 1.4734f },
+    { 0.0000f, -0.9106f, -1.4734f },
+    { 0.9106f, 1.4734f, 0.0000f },
+    { 0.9106f, -1.4734f, 0.0000f },
+    { -0.9106f, 1.4734f, 0.0000f },
+    { -0.9106f, -1.4734f, 0.0000f },
+    { 1.4734f, 0.0000f, 0.9106f },
+    { 1.4734f, 0.0000f, -0.9106f },
+    { -1.4734f, 0.0000f, 0.9106f },
+    { -1.4734f, 0.0000f, -0.9106f },
+};
+static const struct dice_pface dice_f_icosa[20] = {
+    { 1, { 0.3568f, 0.0000f, 0.9342f }, { 0.4911f, 0.0000f, 1.2858f }, 3, { 8, 0, 2, -1, -1 } },
+    { 2, { -0.3568f, 0.0000f, 0.9342f }, { -0.4911f, 0.0000f, 1.2858f }, 3, { 2, 0, 10, -1, -1 } },
+    { 3, { 0.0000f, 0.9342f, 0.3568f }, { 0.0000f, 1.2858f, 0.4911f }, 3, { 4, 6, 0, -1, -1 } },
+    { 4, { 0.5774f, 0.5774f, 0.5774f }, { 0.7947f, 0.7947f, 0.7947f }, 3, { 8, 4, 0, -1, -1 } },
+    { 5, { -0.5774f, 0.5774f, 0.5774f }, { -0.7947f, 0.7947f, 0.7947f }, 3, { 0, 6, 10, -1, -1 } },
+    { 6, { 0.3568f, 0.0000f, -0.9342f }, { 0.4911f, 0.0000f, -1.2858f }, 3, { 9, 3, 1, -1, -1 } },
+    { 7, { -0.3568f, 0.0000f, -0.9342f }, { -0.4911f, 0.0000f, -1.2858f }, 3, { 1, 3, 11, -1, -1 } },
+    { 8, { 0.0000f, 0.9342f, -0.3568f }, { 0.0000f, 1.2858f, -0.4911f }, 3, { 4, 1, 6, -1, -1 } },
+    { 9, { 0.5774f, 0.5774f, -0.5774f }, { 0.7947f, 0.7947f, -0.7947f }, 3, { 4, 9, 1, -1, -1 } },
+    { 10, { -0.5774f, 0.5774f, -0.5774f }, { -0.7947f, 0.7947f, -0.7947f }, 3, { 1, 11, 6, -1, -1 } },
+    { 11, { 0.0000f, -0.9342f, 0.3568f }, { 0.0000f, -1.2858f, 0.4911f }, 3, { 5, 2, 7, -1, -1 } },
+    { 12, { 0.5774f, -0.5774f, 0.5774f }, { 0.7947f, -0.7947f, 0.7947f }, 3, { 5, 8, 2, -1, -1 } },
+    { 13, { -0.5774f, -0.5774f, 0.5774f }, { -0.7947f, -0.7947f, 0.7947f }, 3, { 2, 10, 7, -1, -1 } },
+    { 14, { 0.0000f, -0.9342f, -0.3568f }, { 0.0000f, -1.2858f, -0.4911f }, 3, { 5, 7, 3, -1, -1 } },
+    { 15, { 0.5774f, -0.5774f, -0.5774f }, { 0.7947f, -0.7947f, -0.7947f }, 3, { 9, 5, 3, -1, -1 } },
+    { 16, { -0.5774f, -0.5774f, -0.5774f }, { -0.7947f, -0.7947f, -0.7947f }, 3, { 3, 7, 11, -1, -1 } },
+    { 17, { 0.9342f, 0.3568f, 0.0000f }, { 1.2858f, 0.4911f, 0.0000f }, 3, { 4, 8, 9, -1, -1 } },
+    { 18, { 0.9342f, -0.3568f, 0.0000f }, { 1.2858f, -0.4911f, 0.0000f }, 3, { 9, 8, 5, -1, -1 } },
+    { 19, { -0.9342f, 0.3568f, 0.0000f }, { -1.2858f, 0.4911f, 0.0000f }, 3, { 6, 11, 10, -1, -1 } },
+    { 20, { -0.9342f, -0.3568f, 0.0000f }, { -1.2858f, -0.4911f, 0.0000f }, 3, { 10, 11, 7, -1, -1 } },
+};
+static const int dice_e_icosa[30][2] = {
+    { 0, 2 },
+    { 0, 4 },
+    { 0, 6 },
+    { 0, 8 },
+    { 0, 10 },
+    { 1, 3 },
+    { 1, 4 },
+    { 1, 6 },
+    { 1, 9 },
+    { 1, 11 },
+    { 2, 5 },
+    { 2, 7 },
+    { 2, 8 },
+    { 2, 10 },
+    { 3, 5 },
+    { 3, 7 },
+    { 3, 9 },
+    { 3, 11 },
+    { 4, 6 },
+    { 4, 8 },
+    { 4, 9 },
+    { 5, 7 },
+    { 5, 8 },
+    { 5, 9 },
+    { 6, 10 },
+    { 6, 11 },
+    { 7, 10 },
+    { 7, 11 },
+    { 8, 9 },
+    { 10, 11 },
+};
+
+
+struct dice_poly {
+    int nv; const float (*v)[3];
+    const struct dice_pface *faces;   /* dice_sides_now() of them */
+    int ne; const int (*e)[2];
+};
+static const struct dice_poly dice_poly_tetra  = { 4,  dice_v_tetra,  dice_f_tetra,  6,  dice_e_tetra };
+static const struct dice_poly dice_poly_octa   = { 6,  dice_v_octa,   dice_f_octa,   12, dice_e_octa };
+static const struct dice_poly dice_poly_dodeca = { 20, dice_v_dodeca, dice_f_dodeca, 30, dice_e_dodeca };
+static const struct dice_poly dice_poly_icosa  = { 12, dice_v_icosa,  dice_f_icosa,  30, dice_e_icosa };
+/* The current solid, or NULL for 6 (the cube path). */
+static const struct dice_poly *dice_poly_cur(void)
+{
+    switch (dice_sides_now()) {
+    case 4:  return &dice_poly_tetra;
+    case 8:  return &dice_poly_octa;
+    case 12: return &dice_poly_dodeca;
+    case 20: return &dice_poly_icosa;
+    default: return NULL;
+    }
+}
+static void dice_target_mat_cur(dice_mat3 T, int v)
+{
+    const struct dice_poly *P = dice_poly_cur();
+    if (P) dice_target_mat_poly(T, P->faces[v - 1].n);
+    else dice_target_mat(T, v);
+}
+/* dice_top_face for whichever solid is current. */
+static int dice_top_face_cur(float *align_out)
+{
+    const struct dice_poly *P = dice_poly_cur();
+    if (!P) return dice_top_face(align_out);
+    float up[3];
+    dice_up_dir(up);
+    int best = 1;
+    float bestd = -2.0f;
+    int n = dice_sides_now();
+    for (int i = 0; i < n; i++) {
+        float rn[3];
+        dice_mat_apply(dice_R, P->faces[i].n, rn);
+        float d = rn[0] * up[0] + rn[1] * up[1] + rn[2] * up[2];
+        if (d > bestd) { bestd = d; best = P->faces[i].value; }
+    }
+    if (align_out) *align_out = bestd;
+    return best;
+}
+
+/* A press: roll to face v (1..SIDES). Restarts the tumble from any
+ * state, so pressing A again mid-roll re-rolls. */
+static void dice_roll(int v)
+{
+    int n = dice_sides_now();
+    if (v < 1 || v > n) v = 1 + (int)(dice_rand() % (unsigned)n);
+    dice_target = v;
+    for (int i = 0; i < 3; i++) {
+        float mag = 0.25f + 0.25f * dice_rand01();   /* 0.25..0.50 rad/frame */
+        dice_w[i] = (dice_rand() & 1u) ? mag : -mag;
+    }
+    dice_roll_t = 0;
+    dice_energy = 1.0f;
+    dice_state = DICE_ROLL;
+}
+/* Advance the state machine one frame (called by dice_tick at
+ * 30 fps — NOT by the render, so a roll from the MACRO page
+ * still settles). */
+static void dice_step(float env)
+{
+    dice_mat3 dR;
+    switch (dice_state) {
+    case DICE_IDLE:
+        /* VECTCUBE's rates: the rotation speeds up on the beat
+         * and the cube breathes. */
+        dice_mat_from_euler(dR, 0.011f + env * 0.020f, 0.017f + env * 0.020f, 0.006f);
+        dice_mat_mul(dice_R, dR, dice_R);
+        dice_mat_ortho(dice_R);
+        dice_breath = 1.0f + env * 0.12f;
+        break;
+    case DICE_ROLL: {
+        dice_roll_t++;
+        if (dice_roll_t > DICE_ROLL_FAST) {
+            for (int i = 0; i < 3; i++) dice_w[i] *= DICE_ROLL_DECAY;
+        }
+        float mx = 0.0f;
+        for (int i = 0; i < 3; i++)
+            if (fabsf(dice_w[i]) > mx) mx = fabsf(dice_w[i]);
+        dice_energy = mx / 0.50f;
+        if (dice_energy > 1.0f) dice_energy = 1.0f;
+        dice_mat_from_euler(dR, dice_w[0], dice_w[1], dice_w[2]);
+        dice_mat_mul(dice_R, dR, dice_R);
+        dice_mat_ortho(dice_R);
+        dice_breath = 1.0f + 0.10f * dice_energy;
+        if (mx < DICE_ROLL_MINW) {
+            dice_target_mat_cur(dice_T, dice_target);
+            dice_settle_t = 0;
+            dice_state = DICE_SETTLE;
+        }
+        break;
+    }
+    case DICE_SETTLE: {
+        dice_settle_t++;
+        const float k = 0.15f;
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 3; j++)
+                dice_R[i][j] += (dice_T[i][j] - dice_R[i][j]) * k;
+        dice_mat_ortho(dice_R);
+        dice_breath = 1.0f;
+        dice_energy = 0.0f;
+        if (dice_settle_t >= DICE_SETTLE_FRAMES) {
+            memcpy(dice_R, dice_T, sizeof(dice_mat3));
+            dice_state = DICE_HOLD;
+            dice_just_settled = 1;   /* the page applies the roll now */
+        }
+        break;
+    }
+    case DICE_HOLD:
+        dice_breath = 1.0f;
+        dice_energy = 0.0f;
+        break;
+    }
+}
+/* 30 fps tick: advance the dice state machine (and apply a
+ * settle the moment it lands — the sound change lands with the
+ * visual settle, on either page). Called from the page polls. */
+static void dice_tick(void)
+{
+    /* v28: a full-roll 4-bar mix-in releases its parts by wall
+     * time — EVENTS after 2 bars, LINE after the full 4 — even
+     * after the dice has settled (dice_poll runs in both main
+     * loops, on any page). */
+    if (dice_fade_active) {
+        uint32_t el = now_ms - dice_fade_start_ms;
+        if (dice_fade_out_events && el >= 2u * dice_fade_bar_ms) {
+            ps_out(PART_EVENTS, 0);
+            dice_fade_out_events = 0;
+            logmsg("dice: EVENTS back in (2 bars into the roll)\n");
+            live_dirty = 1;
+        }
+        if (dice_fade_out_line && el >= 4u * dice_fade_bar_ms) {
+            ps_out(PART_LINE, 0);
+            dice_fade_out_line = 0;
+            dice_fade_active = 0;
+            logmsg("dice: LINE back in - the roll is fully mixed (4 bars)\n");
+            live_dirty = 1;
+        }
+    }
+    if ((int32_t)(now_ms - dice_next_tick_ms) < 0) return;
+    dice_next_tick_ms = now_ms + 33;
+    float env = 0.0f;
+    vis_beat_update(r36s_beat_tick(), &env);
+    if (!ps_playing()) env = 0.0f;
+    dice_step(env);
+    if (dice_just_settled) {
+        dice_just_settled = 0;
+        macro_rolling = 0;
+        dice_full_reroll(dice_target);
+    }
+}
+/* --- projection: VECTCUBE's, centre (320,240) — the DICE page
+ * is a full page — focal raised 380 -> 440 so the settled
+ * face's pips are legible (pip radius ~15 px, spacing ~50 px;
+ * the front face is ~275 px wide).
+ * v29e: centre raised to (320,212) and focal eased to 424 — the
+ * unified knob strip owns the bottom band now, and the result
+ * line moved up under the die; the die sits a touch higher and
+ * a touch smaller so nothing reaches into the strip. --- */
+#define DICE_CX 235   /* max2frames: centred in the DIE frame (4,58,462,290) — was 320, the old full-page centre */
+#define DICE_CY 203   /* max2frames: the DIE frame's centre — was 212 */
+#define DICE_FOCAL 320.0f   /* max2frames: eased from 424 so the whole die fits its frame (4,58,462,290) at every tumble angle — the brief's rule: content that does not fit shrinks inside its frame, it is not clipped by it */
+#define DICE_CAM 4.2f
+static void dice_project(const float *p, float sc, int *sx, int *sy)
+{
+    *sx = DICE_CX + (int)(p[0] * sc);
+    *sy = DICE_CY + (int)(p[1] * sc);
+}
+/* Draw one frame (no state advance — dice_tick owns that). */
+static void dice_render(float env, int flags)
+{
+    float pv[8][3];
+    for (int i = 0; i < 8; i++)
+        dice_mat_apply(dice_R, dice_v[i], pv[i]);
+    float fc[6][3];
+    for (int i = 0; i < 6; i++)
+        dice_mat_apply(dice_R, dice_face_tab[i].n, fc[i]);
+    int order[6] = { 0, 1, 2, 3, 4, 5 };
+    for (int i = 1; i < 6; i++) {
+        int t = order[i], j = i - 1;
+        while (j >= 0 && fc[order[j]][2] < fc[t][2]) { order[j + 1] = order[j]; j--; }
+        order[j + 1] = t;
+    }
+    if (flags & (DICE_FACES | DICE_PIPS)) {
+        for (int oi = 0; oi < 6; oi++) {
+            int fi = order[oi];
+            const struct dice_face *f = &dice_face_tab[fi];
+            float zc = fc[fi][2];
+            float sc = DICE_FOCAL / (DICE_CAM + zc) * dice_breath;
+            int front = (zc < 0.0f);
+            if (flags & DICE_FACES) {
+                int v = 140 + (int)(70.0f * (1.0f - (zc + 1.0f) * 0.5f));
+                uint16_t col = r36s_vis_part_col((f->value - 1) % 6, v);
+                int px[4], py[4];
+                for (int c = 0; c < 4; c++) {
+                    float s1 = (c == 0 || c == 3) ? -1.0f : 1.0f;
+                    float s2 = (c < 2) ? -1.0f : 1.0f;
+                    float p[3];
+                    for (int k = 0; k < 3; k++)
+                        p[k] = f->n[k] + s1 * f->u[k] + s2 * f->v[k];
+                    float rp[3];
+                    dice_mat_apply(dice_R, p, rp);
+                    dice_project(rp, DICE_FOCAL / (DICE_CAM + rp[2]) * dice_breath, &px[c], &py[c]);
+                }
+                vis_polyfill(px, py, 4, col);
+            }
+            if ((flags & DICE_PIPS) && front) {
+                int pr = (int)(0.14f * sc);
+                if (pr < 2) pr = 2;
+                for (int pi = 0; pi < f->npips; pi++) {
+                    float p[3];
+                    for (int k = 0; k < 3; k++)
+                        p[k] = f->n[k] + f->pip[pi][0] * f->u[k]
+                                     + f->pip[pi][1] * f->v[k];
+                    float rp[3];
+                    dice_mat_apply(dice_R, p, rp);
+                    int sx, sy;
+                    dice_project(rp, DICE_FOCAL / (DICE_CAM + rp[2]) * dice_breath, &sx, &sy);
+                    vis_disc(sx, sy, pr, C_TEXT);
+                }
+            }
+        }
+    }
+    if (flags & DICE_EDGES) {
+        int gain = 170 + (int)(env * 85.0f);
+        for (int e = 0; e < 12; e++) {
+            uint16_t col = r36s_vis_part_col(e % 6, 255);
+            for (int s = 0; s <= 12; s++) {
+                float t = (float)s / 12.0f;
+                float x = pv[dice_e[e][0]][0] + (pv[dice_e[e][1]][0] - pv[dice_e[e][0]][0]) * t;
+                float y = pv[dice_e[e][0]][1] + (pv[dice_e[e][1]][1] - pv[dice_e[e][0]][1]) * t;
+                float z = pv[dice_e[e][0]][2] + (pv[dice_e[e][1]][2] - pv[dice_e[e][0]][2]) * t;
+                float sc = DICE_FOCAL / (DICE_CAM + z) * dice_breath;
+                int sxp = DICE_CX + (int)(x * sc);
+                int syp = DICE_CY + (int)(y * sc);
+                int size = (z < 0.0f) ? 2 : 0;
+                vis_pball_stamp(sxp, syp, col, gain, size);
+            }
+        }
+    }
+}
+/* v29e: the general polyhedron render (SIDES 4/8/12/20) — the
+ * cube's painter/projection/edge language, generalised: faces
+ * filled back-to-front in the face-value part hue, edges
+ * plasma-stamped VECTCUBE-style, and the front face's NUMBER at
+ * its centroid once the tumble is slow enough to read (SETTLE /
+ * HOLD / IDLE) — a tetrahedron has no pips worth counting, so
+ * the number is the face label; at HOLD the front face is the
+ * landed face (the settle geometry tips it most toward the
+ * viewer), and the page's ROLL line says the number too. */
+static void dice_render_poly(float env)
+{
+    const struct dice_poly *P = dice_poly_cur();
+    int nf = dice_sides_now();
+    float pv[20][3];
+    for (int i = 0; i < P->nv; i++)
+        dice_mat_apply(dice_R, P->v[i], pv[i]);
+    float fc[20][3];
+    for (int i = 0; i < nf; i++)
+        dice_mat_apply(dice_R, P->faces[i].n, fc[i]);
+    int order[20];
+    for (int i = 0; i < nf; i++) order[i] = i;
+    for (int i = 1; i < nf; i++) {
+        int t = order[i], j = i - 1;
+        while (j >= 0 && fc[order[j]][2] < fc[t][2]) { order[j + 1] = order[j]; j--; }
+        order[j + 1] = t;
+    }
+    for (int oi = 0; oi < nf; oi++) {
+        const struct dice_pface *f = &P->faces[order[oi]];
+        float zc = fc[order[oi]][2];
+        int v = 140 + (int)(70.0f * (1.0f - (zc + 1.0f) * 0.5f));
+        uint16_t col = r36s_vis_part_col((f->value - 1) % 6, v);
+        int px[5], py[5];
+        for (int c = 0; c < f->nv; c++) {
+            const float *rp = pv[f->v[c]];
+            dice_project(rp, DICE_FOCAL / (DICE_CAM + rp[2]) * dice_breath, &px[c], &py[c]);
+        }
+        vis_polyfill(px, py, f->nv, col);
+    }
+    {
+        int gain = 170 + (int)(env * 85.0f);
+        for (int e = 0; e < P->ne; e++) {
+            uint16_t col = r36s_vis_part_col(e % 6, 255);
+            for (int s = 0; s <= 10; s++) {
+                float t = (float)s / 10.0f;
+                float x = pv[P->e[e][0]][0] + (pv[P->e[e][1]][0] - pv[P->e[e][0]][0]) * t;
+                float y = pv[P->e[e][0]][1] + (pv[P->e[e][1]][1] - pv[P->e[e][0]][1]) * t;
+                float z = pv[P->e[e][0]][2] + (pv[P->e[e][1]][2] - pv[P->e[e][0]][2]) * t;
+                float sc = DICE_FOCAL / (DICE_CAM + z) * dice_breath;
+                int sxp = DICE_CX + (int)(x * sc);
+                int syp = DICE_CY + (int)(y * sc);
+                int size = (z < 0.0f) ? 2 : 0;
+                vis_pball_stamp(sxp, syp, col, gain, size);
+            }
+        }
+    }
+    if (dice_state != DICE_ROLL) {
+        int front = 0;
+        for (int i = 1; i < nf; i++)
+            if (fc[i][2] < fc[front][2]) front = i;
+        const struct dice_pface *f = &P->faces[front];
+        float rc[3];
+        dice_mat_apply(dice_R, f->c, rc);
+        int sx, sy;
+        dice_project(rc, DICE_FOCAL / (DICE_CAM + rc[2]) * dice_breath, &sx, &sy);
+        char nb[8];
+        snprintf(nb, sizeof nb, "%d", f->value);
+        ftext(sx - ftext_w(nb, 2) / 2, sy - 8, 2, C_TEXT, nb);
+    }
+}
+/* A on MACRO or DICE: roll the dice. The face comes from the
+ * host RNG; the sound change lands when the dice settles
+ * (dice_tick -> macro_dice_apply). Re-rolling mid-tumble
+ * restarts it. */
+static void macro_roll_dice(void)
+{
+    macro_rng_seed(0);
+    int face = 1 + (int)(macro_rand() % (unsigned)dice_sides_now());
+    macro_rolling = 1;
+    dice_roll(face);
+    logmsg("macro: DICE roll (d%d) -> face %d (tumbling, settles in ~2.7 s)\n", dice_sides_now(), face);
+    live_dirty = 1;
+}
+/* v28: roll to a SPECIFIC face (the script's roll:N, for the proof:
+ * a fixed face draws a fixed genre/seed from the face's RNG
+ * stream, so a second identical-face run reproduces the roll).
+ * The face is clamped to 1..SIDES; the tumble and settle are the
+ * same as a random roll. */
+static void macro_roll_face(int face)
+{
+    if (face < 1) face = 1;
+    if (face > dice_sides_now()) face = dice_sides_now();
+    macro_rng_reseed((uint32_t)face);
+    macro_rolling = 1;
+    dice_roll(face);
+    logmsg("macro: DICE roll -> face %d (tumbling, settles in ~2.7 s)\n", face);
+    live_dirty = 1;
+}
+
+/* --- the pages -------------------------------------------------- */
+/* Navigation (the SELECT cycle, GLOBAL -> VIS -> HOOKS -> CALIB
+ * -> MACRO -> DICE -> GENRE -> CONTROLS): SELECT right from CALIB
+ * opens MACRO, right from MACRO opens DICE, right from DICE goes
+ * to GENRE (part 3); SELECT left goes back one step; v29d: GENRE
+ * right opens CONTROLS and the cycle wraps (CONTROLS -> MAIN,
+ * MAIN -> CONTROLS); any firmware page change closes the open
+ * host page (the polls, after every app_frame). The track keeps
+ * playing when a page closes — it is a track, not a page
+ * effect. */
+static int macro_active = 0;   /* also tentatively declared before render_frame() */
+static int dice_active = 0;
+static int macro_enter_page;
+static int dice_enter_page;
+static void macro_open(void)
+{
+    macro_active = 1;
+    macro_enter_page = r36s_page_now();
+    live_dirty = 1;
+    if (!macro_opened_once) {
+        /* the track is ON by default when the MACRO page is
+         * first opened (it fades in over 2 beats). */
+        macro_opened_once = 1;
+        macro_p[MACRO_P_TRACK] = 1;
+        macro_track_set(1);
+        logmsg("macro: MACRO page on (SELECT right past CALIB) — TRACK on by default\n");
+    } else {
+        logmsg("macro: MACRO page on (SELECT right past CALIB)\n");
+    }
+}
+static void macro_close(void)
+{
+    macro_active = 0;
+    live_dirty = 1;
+    logmsg("macro: MACRO page off\n");
+}
+static void macro_poll(void)
+{
+    dice_tick();   /* the dice tumbles on its own clock, on either page */
+    if (!macro_active) return;
+    if (r36s_page_now() != macro_enter_page) {
+        macro_close();
+        logmsg("macro: MACRO page off (firmware page changed to %s)\n", r36s_page_name());
+    }
+}
+static int macro_select_enc(int d)
+{
+    if (d < 0) {
+        macro_close();
+        calib_open();
+        logmsg("macro: MACRO page off (back to CALIB)\n");
+        return 1;
+    }
+    if (d > 0) {
+        macro_close();
+        dice_open();
+        return 1;
+    }
+    return 1;
+}
+static void dice_open(void)
+{
+    dice_active = 1;
+    dice_enter_page = r36s_page_now();
+    live_dirty = 1;
+    logmsg("macro: DICE page on (SELECT right past MACRO)\n");
+}
+static void dice_close(void)
+{
+    dice_active = 0;
+    live_dirty = 1;
+    logmsg("macro: DICE page off\n");
+}
+static void dice_poll(void)
+{
+    dice_tick();   /* the dice tumbles on its own clock, on either page */
+    if (!dice_active) return;
+    if (r36s_page_now() != dice_enter_page) {
+        dice_close();
+        logmsg("macro: DICE page off (firmware page changed to %s)\n", r36s_page_name());
+    }
+}
+static int dice_select_enc(int d)
+{
+    if (d < 0) {
+        dice_close();
+        macro_open();
+        logmsg("macro: DICE page off (back to MACRO)\n");
+        return 1;
+    }
+    if (d > 0) {
+        /* GENRE is part 3's page: if it exists, a right turn
+         * opens it (and DICE closes); without part 3 the weak
+         * symbol is NULL and right does nothing — DICE stays
+         * the end of the cycle. */
+        if (genre_select_enc && genre_select_enc(d)) {
+            dice_close();
+            logmsg("macro: DICE page off (on to GENRE)\n");
+        }
+        return 1;
+    }
+    return 1;
+}
+/* L2/R2 on the MACRO page cycles the parameter (wraps); the
+ * selected parameter's name is drawn in red, as the firmware
+ * macros do. Returns 1 when consumed (MACRO page only — on
+ * DICE, L2/R2 still select the firmware knob). */
+static int macro_param_cycle(int d)
+{
+    if (!macro_active) return 0;
+    macro_p_sel = (macro_p_sel + d + MACRO_P_N) % MACRO_P_N;
+    logmsg("macro: param %s\n", macro_p_names[macro_p_sel]);
+    live_dirty = 1;
+    return 1;
+}
+/* D-pad U/D (step 1, fine) and right stick Y (step 4, coarse)
+ * adjust the selected parameter on the MACRO page. ENGINE and
+ * TRACK step discretely (a change crossfades / bus-fades);
+ * the rest are continuous 0..100. Returns 1 when consumed. */
+/* cycle the MACRO track's engine through the selectable set (with
+ * wrap), applying it exactly as the MACRO page's ENGINE control
+ * does: a crossfaded change while the track plays, an immediate
+ * retune while it is off. Shared state — the MACRO page control
+ * and the GLOBAL-page flippers (global_engine_enc, below) both
+ * drive this one function, so the two selectors never drift. */
+static void macro_engine_cycle(int d)
+{
+    int sub = (macro_p[MACRO_P_ENGINE] + (d > 0 ? 1 : -1) + MACRO_NENGINES) % MACRO_NENGINES;
+    macro_p[MACRO_P_ENGINE] = sub;
+    if (macro_track_on())
+        macro_start_engine_change(sub);
+    else {
+        macro_ensure_voices();
+        if (macro_v[macro_v_active]) macro_voice_engine(macro_v[macro_v_active], sub);
+        macro_v_engine[macro_v_active] = sub;
+    }
+    logmsg("macro: ENGINE %s\n", macro_engine_name(sub));
+    live_dirty = 1;
+}
+static int macro_param_adjust(int d, int step)
+{
+    if (!macro_active) return 0;
+    int p = macro_p_sel;
+    if (p == MACRO_P_TRACK) {
+        if (d != 0) macro_track_set(!macro_track_on());
+        return 1;
+    }
+    if (p == MACRO_P_ENGINE) {
+        macro_engine_cycle(d);
+        return 1;
+    }
+    if (p == MACRO_P_RANGE) {
+        /* v35: a transpose, not a 0..100 value — one step per
+         * call (no wrap: the ends are real stops). The live
+         * voices are re-noted at once; the pattern itself is
+         * untouched, so the shift is the sounded note only
+         * (macro_note_sounded). v39: the span is ±8 (it was
+         * ±1 as OCTAVE) — 17 positions, session-only as ever,
+         * and 0 is exactly the v38 behaviour. */
+        int v = macro_p[p] + (d > 0 ? 1 : -1);
+        if (v < -8) v = -8;
+        if (v > 8) v = 8;
+        if (v != macro_p[p]) {
+            macro_p[p] = v;
+            for (int slot = 0; slot < 2; slot++)
+                if (macro_v_live[slot])
+                    macro_voice_note(macro_v[slot], (float)macro_note_sounded(),
+                                     (float)macro_cur_vel / 100.0f);
+            logmsg("macro: RANGE %+d\n", v);
+        }
+        live_dirty = 1;
+        return 1;
+    }
+    if (p == MACRO_P_APPLY) {
+        /* v35: the page's global action — push the page's ENGINE
+         * to every track's bank selection through the same
+         * setter a K5 turn uses (ps_track_engine), so it
+         * crossfades over two beats and persists exactly like a
+         * K5 choice. Any direction fires it; there is no value.
+         * Genre picks and dice rolls still never write track
+         * engines — this is the performer's hand only. */
+        int bank = macro_engine_index(macro_p[MACRO_P_ENGINE]);
+        for (int part = 0; part < 6; part++)
+            ps_track_engine(part, bank);
+        for (int part = 0; part < 6; part++)
+            app_engine_changed(part);   /* bigtext-save: a hand engine step, like a K5 choice — SAVE lights */
+        macro_apply_bar = macro_bar;
+        logmsg("macro: APPLY %s to all six tracks\n", macro_engine_name(macro_p[MACRO_P_ENGINE]));
+        live_dirty = 1;
+        return 1;
+    }
+    int v = macro_p[p] + (d > 0 ? step : -step);
+    if (v < 0) v = 0;
+    if (v > 100) v = 100;
+    macro_p[p] = v;
+    /* timbre/harmonics/morph/decay retune the live voices in
+     * place (no crossfade — only an engine change fades); LEVEL
+     * applies at the mix, so it never disturbs a fade either. */
+    for (int slot = 0; slot < 2; slot++)
+        if (macro_v_live[slot]) macro_apply_params_to_voice(macro_v[slot]);
+    live_dirty = 1;
+    return 1;
+}
+/* the track's state in the shared info block (render_live, the
+ * right column), so it is visible from any firmware page: the
+ * engine name + on/off, like the play indicator and hook name. */
+static void macro_status_draw(int x, int y, int sc)
+{
+    char buf[32];
+    if (macro_track_on())
+        snprintf(buf, sizeof buf, "MACRO %s ON", macro_engine_short(macro_p[MACRO_P_ENGINE]));
+    else
+        snprintf(buf, sizeof buf, "MACRO OFF");
+    ftext(x, y, sc, macro_track_on() ? C_LATCH : C_DIMT, buf);
+}
+/* --- v29d: the flippers on GLOBAL. The ALGO encoder has no
+ * algorithm on the GLOBAL page (the firmware answers "no algo"),
+ * so there L1/R1 cycle the MACRO track's engine instead — the
+ * same shared state and wrap as the MACRO page's ENGINE control
+ * (macro_engine_cycle). On HOOKS the flippers keep their
+ * hook-voice job (hooks_voice_enc runs first in the dispatch);
+ * everywhere else the ALGO job is unchanged. --- */
+static int global_engine_enc(int d)
+{
+    if (vis_active || hooks_active || calib_active || macro_active || dice_active || genre_active || controls_active)
+        return 0;
+    if (r36s_page_now() != r36s_page_count() - 1) return 0;   /* GLOBAL is the last firmware page */
+    macro_engine_cycle(d);
+    logmsg("macro: GLOBAL flippers — engine %s\n", macro_engine_name(macro_p[MACRO_P_ENGINE]));
+    return 1;
+}
+/* the GLOBAL page's label for the flipper wiring, drawn in the
+ * live panel under the page-position line while GLOBAL is up
+ * (called from render_frame, like the other status lines): no
+ * more dead buttons, and no guessing what they do. */
+static void macro_engine_label_draw(int x, int y, int sc)
+{
+    if (r36s_page_now() != r36s_page_count() - 1) return;   /* GLOBAL only */
+    ftext(x, y, sc, C_DIMT, "L1/R1 ENGINE ");
+    ftext(x + ftext_w("L1/R1 ENGINE ", sc), y, sc, C_TEXT, macro_engine_name(macro_p[MACRO_P_ENGINE]));
+}
+/* note name for the page (MIDI 0..127). */
+static void macro_note_name(int note, char *buf, size_t n)
+{
+    static const char *const NM[12] = { "C", "C#", "D", "D#", "E", "F",
+                                        "F#", "G", "G#", "A", "A#", "B" };
+    if (note < 0) note = 0;
+    if (note > 127) note = 127;
+    snprintf(buf, n, "%s%d", NM[note % 12], note / 12 - 1);
+}
+/* --- the MACRO page: title, the engine name (large), the
+ * current note, and the seven parameters with value bars. --- */
+static void render_macro(void)
+{
+    frect(0, 0, 640, 480, r36s_vis_part_col(1, 14));   /* v32: the theme's stage plate */
+    /* max2frames: the HEADER FRAME (4,4,464,54). */
+    frm_push_clip(4, 4, 464, 54);
+    ftext(8, 6, 2, C_TEXT, "MACRO");
     {
         const char *w = ps_world_name(ps_world_now());
-        int x = 8 + ftext_w("HOOKS", 2) + 16;
+        int x = 8 + ftext_w("MACRO", 2) + 8;
+        ftext(x, 6, 2, C_DIMT, page_pos_text());   /* v29d: the page-cycle position */
+        x += ftext_w(page_pos_text(), 2) + 8;
         for (int i = 0; w[i]; i++, x += 8)
             ftext(x, 6, 2, r36s_vis_world_col(i), (char[]){ w[i], 0 });
     }
+    el_beat_readout(468, 6);   /* max2frames: the shared BEAT element */
+    ftext(8, 44, 2, C_DIMT, "GENERATIVE MELODIC LINE - TWO-VOICE CROSSFADE");   /* v35: size 2 (was 1); max2tess: shortened to end left of the mini-viz strip */
+    frm_pop();
+    /* max2frames: the PARAMS FRAME (4,58,462,296) — ENGINE, NOTE
+     * and the nine parameter rows, clipped at the preview's edge.
+     * The row pitch tightens 28 -> 27 (rows start 120) so the
+     * last row's bar (340..352) ends inside the frame. */
+    frm_push_clip_box(4, 58, 462, 296);
+    /* the engine, large, and the current note/step. */
+    ftext(8, 64, 2, C_TEXT, "ENGINE");
+    ftext(8 + ftext_w("ENGINE ", 2), 64, 2, 0xF800u, macro_engine_name(macro_p[MACRO_P_ENGINE]));
     {
-        char beat[24];
-        snprintf(beat, sizeof beat, "BEAT %u", (unsigned)(r36s_beat_tick() / 24u));
-        ftext(640 - 8 - ftext_w(beat, 2), 6, 2, C_DIMT, beat);
+        char nn[8], nb[64];
+        macro_note_name(macro_note_sounded(), nn, sizeof nn);   /* v35: the sounded note (RANGE applied) */
+        snprintf(nb, sizeof nb, "NOTE %s  STEP %d/16  BAR %d  ROOT %d", nn,
+                 macro_step + 1, macro_bar + 1, macro_cur_root);
+        ftext(8, 90, 2, macro_track_on() ? C_TEXT : C_DIMT, nb);
     }
-    ftext(8, 44, 1, C_DIMT, "REAL MUSIC OVER THE GENERATIVE BACKING — FULL SPEED, LOOPS WHILE SELECTED");
-    /* the window readout, top right of the subtitle line. */
-    {
-        char rows[32];
-        int lo = hooks_scroll + 1;
-        int hi = hooks_scroll + HOOKS_ROWS_VISIBLE;
-        if (hi > HOOK_N) hi = HOOK_N;
-        snprintf(rows, sizeof rows, "ROWS %d-%d OF %d", lo, hi, HOOK_N);
-        ftext(640 - 8 - ftext_w(rows, 1), 44, 1, C_DIMT, rows);
-    }
-    /* the visible rows: 8 rows, 34 px each, from y 60. Name (size 2)
-     * on the first line, artist + detail (size 1) below it. */
-    for (int i = 0; i < HOOKS_ROWS_VISIBLE; i++) {
-        int h = hooks_scroll + i;
-        if (h >= HOOK_N) break;
-        int y = 60 + i * 34;
-        int sel = (h == hook_sel);
-        if (sel) ftext(8, y, 2, 0xF800u, ">");
-        ftext(32, y, 2, sel ? 0xF800u : C_DIMT, hook_name(h));
-        if (h > 0) {
-            char det[64];
-            snprintf(det, sizeof det, "%s — %d pitched notes, 8 bars, full speed",
-                     hook_artist(h), hook_pitched_count(h));
-            ftext(32, y + 20, 1, C_DIMT, det);
+    /* the parameters: name + value bar + value, the selected one in red.
+     * v35: nine rows now (RANGE + APPLY joined) — the pitch
+     * squeezes 36 -> 28 so the last row still clears the info
+     * block at 370. max2frames: 27, from 120 (see the frame). */
+    for (int i = 0; i < MACRO_P_N; i++) {
+        int y = 120 + i * 27;
+        int sel = (i == macro_p_sel);
+        ftext(8, y, 2, sel ? 0xF800u : C_TEXT, macro_p_names[i]);
+        if (i == MACRO_P_TRACK) {
+            ftext(160, y, 2, macro_track_on() ? C_LATCH : 0xF800u,
+                  macro_track_on() ? "ON" : "OFF");
+        } else if (i == MACRO_P_ENGINE) {
+            ftext(160, y, 2, C_TEXT, macro_engine_name(macro_p[i]));
+        } else if (i == MACRO_P_RANGE) {
+            char rb[8];
+            if (macro_p[i] == 0) snprintf(rb, sizeof rb, "0");
+            else snprintf(rb, sizeof rb, "%+d", macro_p[i]);
+            ftext(160, y, 2, C_TEXT, rb);
+        } else if (i == MACRO_P_APPLY) {
+            /* the global action: what it will send, or the flash
+             * that it just did (four bars). */
+            if ((macro_bar - macro_apply_bar) < 4)
+                ftext(160, y, 2, C_LATCH, "SENT - ALL TRACKS");
+            else {
+                char ab[40];
+                snprintf(ab, sizeof ab, "SEND %s", macro_engine_name(macro_p[MACRO_P_ENGINE]));
+                ftext(160, y, 2, C_TEXT, ab);
+            }
         } else {
-            ftext(32, y + 20, 1, C_DIMT, "generative only");
+            /* value bar, 200 px wide, + the number. */
+            frect(160, y + 4, 200, 12, 0x18C3u);
+            frect(160, y + 4, 200 * macro_p[i] / 100, 12, sel ? 0xF800u : C_LATCH);
+            char vb[8];
+            snprintf(vb, sizeof vb, "%d", macro_p[i]);
+            ftext(368, y, 2, C_TEXT, vb);
         }
     }
-    /* scroll markers at the right edge: ^ when more above, v when
-     * more below (the ROWS readout above says the same thing). */
-    if (hooks_scroll > 0)
-        ftext(624, 60, 2, C_DIMT, "^");
-    if (hooks_scroll + HOOKS_ROWS_VISIBLE < HOOK_N)
-        ftext(624, 60 + (HOOKS_ROWS_VISIBLE - 1) * 34, 2, C_DIMT, "v");
-    /* status: what is playing now, and with which voice (v22). */
+    frm_pop();
+    /* wf12 s3: the MODEL panel (the DICE page's ARM-frame seat,
+     * 472,156 — the mini-viz owns 21..147 above it): the active
+     * model in plain language and what the three knobs do in it. */
+    frm_push_clip_box(472, 156, 160, 196);
+    frect(472, 156, 160, 196, r36s_vis_part_col(1, 14));
     {
-        char st[112];
-        if (hook_sel == HOOK_OFF)
-            snprintf(st, sizeof st, "OFF — generative only — VOICE %s", hook_dx7_names[hook_dx7_voice]);
-        else
-            snprintf(st, sizeof st, "%s — %s, looping, loop %d bar %d — VOICE %s",
-                     hook_name(hook_sel), hook_artist(hook_sel), hook_loop + 1, hook_bar,
-                     hook_dx7_names[hook_dx7_voice]);
-        ftext(8, 336, 2, C_TEXT, st);
+        const macro_model_info_t *mi = macro_model_info_for(macro_p[MACRO_P_ENGINE]);
+        int y = 164;
+        ftext(480, y, 2, C_DIMT, "MODEL"); y += 18;
+        /* plain name, wrapped at 15 chars */
+        {
+            char w1[20] = "", w2[20] = "";
+            const char *sp = strchr(mi->plain, ' ');
+            if (sp && (sp - mi->plain) <= 15) {
+                snprintf(w1, sizeof w1, "%.*s", (int)(sp - mi->plain), mi->plain);
+                snprintf(w2, sizeof w2, "%s", sp + 1);
+            } else snprintf(w1, sizeof w1, "%s", mi->plain);
+            ftext(480, y, 2, C_TEXT, w1); y += 14;
+            if (w2[0]) { ftext(480, y, 2, C_TEXT, w2); y += 14; }
+        }
+        y += 6;
+        ftext(480, y, 2, C_DIMT, "HARMONICS"); y += 14;
+        ftext(480, y, 2, C_TEXT, mi->harm); y += 20;
+        ftext(480, y, 2, C_DIMT, "TIMBRE"); y += 14;
+        ftext(480, y, 2, C_TEXT, mi->timb); y += 20;
+        ftext(480, y, 2, C_DIMT, "MORPH"); y += 14;
+        ftext(480, y, 2, C_TEXT, mi->morph); y += 20;
+        ftext(480, y, 2, C_DIMT, "NOTES IN KEY"); y += 14;
+        ftext(480, y, 2, C_TEXT, "WORLD SCALE");
     }
-    /* v18: ROTATE state — the toggle (A) and whether the current hook
-     * was picked by rotation, so the user can always see what is
-     * playing and why. */
-    {
-        char rb[64];
-        snprintf(rb, sizeof rb, "ROTATE %s%s", hooks_rotate ? "ON" : "OFF",
-                 (hooks_rotate && hooks_rotate_auto) ? " — this hook picked by rotation" : "");
-        ftext(8, 352, 2, hooks_rotate ? C_LATCH : C_DIMT, rb);
-    }
-    /* info block: BPM, AUTO PLAY, selected knob (red, as v13). */
+    frm_pop();
+    /* max2frames: the INFO FRAME (4,354,632,28) — full width,
+     * below the preview's bottom edge. */
+    frm_push_clip(4, 354, 632, 28);
+    /* info block: BPM, then AUTO PLAY / the hook / the level on
+     * one size-1 line. v29e: the block moved up (386/408/428 ->
+     * 358/378) and compressed — the unified knob strip owns the
+     * bottom band, and the strip's MACRO cells show the params
+     * themselves (host_strip_cell), so nothing is lost. */
     {
         char buf[32];
         int au_on = 0;
         r36s_expect("autoplay", &au_on);
         snprintf(buf, sizeof buf, "%d BPM", ps_bpm());
-        ftext(8, 372, 2, C_TEXT, buf);
-        /* v18: battery, right of the BPM (nothing when there is no
-         * battery node — qemu, or a powered device). */
-        /* v20: play/pause state indicator, right of the battery. */
+        ftext(8, 358, 2, C_TEXT, buf);
         {
             char bb[20];
             int px = 8 + ftext_w(buf, 2) + 16;
             battery_text(bb, sizeof bb);
-            if (bb[0]) { ftext(px, 372, 2, C_TEXT, bb); px += ftext_w(bb, 2) + 16; }
-            play_ind_draw(px, 372, 2);
+            if (bb[0]) { ftext(px, 358, 2, C_TEXT, bb); px += ftext_w(bb, 2) + 16; }
+            play_ind_draw(px, 358, 2);
         }
-        ftext(8, 392, 2, au_on ? C_LATCH : 0xF800u, au_on ? "AUTO PLAY ON" : "AUTO PLAY OFF");
+        /* v35: the status line doubles and moves up a touch
+         * (378 -> 370) to keep air under the size-2 BPM line. */
+        ftext(8, 370, 2, au_on ? C_LATCH : 0xF800u, au_on ? "AUTO PLAY ON" : "AUTO PLAY OFF");
+        /* v26: the selected hook, right of the AUTO PLAY state. */
+        hook_status_draw(8 + ftext_w(au_on ? "AUTO PLAY ON" : "AUTO PLAY OFF", 2) + 16, 370, 2, 0);
         {
-            const char *kname = r36s_knob_name(knob_sel);
-            char kb[16];
-            snprintf(kb, sizeof kb, "KNOB K%d ", knob_sel + 1);
-            ftext(8, 412, 2, C_DIMT, kb);
-            if (kname && kname[0])
-                ftext(8 + ftext_w(kb, 2), 412, 2, 0xF800u, kname);
+            char lb[32];
+            snprintf(lb, sizeof lb, "LEVEL %.2f", macro_level());
+            ftext(640 - 8 - ftext_w(lb, 2), 370, 2, C_TEXT, lb);
         }
-        ftext(8, 448, 1, C_DIMT, "D-PAD U/D SELECT HOOK   A ROTATE   L1/R1 VOICE   D-PAD L/R PAGE   R3 ECHO");
+        frm_pop();
+        frm_push_clip(4, 442, 632, 20);   /* max2frames: the HINT FRAME */
+        ftext(8, 448, 2, C_DIMT, "L2/R2 PARAM R-STICK ADJUST A ROLL D-PAD L/R PAGE R3 ECHO");   /* v35: size 2 (was 1) */
+        frm_pop();
+        el_knob_strip();   /* v29e: the frame (the param window here) */
     }
+}
+/* --- the DICE page: the 3D dice large in the centre, the last
+ * roll underneath (face, engine, config), and the current
+ * engine + track state. --- */
+static void render_dice(void)
+{
+    frect(0, 0, 640, 480, r36s_vis_part_col(1, 14));   /* v32: the theme's stage plate */
+    /* max2frames: the HEADER FRAME (4,4,464,54). */
+    frm_push_clip(4, 4, 464, 54);
+    ftext(8, 6, 2, C_TEXT, "DICE");
+    {
+        const char *w = ps_world_name(ps_world_now());
+        int x = 8 + ftext_w("DICE", 2) + 8;
+        ftext(x, 6, 2, C_DIMT, page_pos_text());   /* v29d: the page-cycle position */
+        x += ftext_w(page_pos_text(), 2) + 8;
+        for (int i = 0; w[i]; i++, x += 8)
+            ftext(x, 6, 2, r36s_vis_world_col(i), (char[]){ w[i], 0 });
+    }
+    el_beat_readout(468, 6);   /* max2frames: the shared BEAT element */
+    ftext(8, 44, 2, C_DIMT, "ROLL THE DICE - THE FACE PICKS THE ENGINE");   /* v35: size 2 (was 1); max2tess: shortened to end left of the mini-viz strip */
+    frm_pop();
+    /* max2frames: the DIE FRAME (4,58,462,290) — the die is
+     * centred in it (DICE_CX/CY) and clipped by it. */
+    frm_push_clip_box(4, 58, 462, 290);
+    {
+        float env = 0.0f;
+        vis_beat_update(r36s_beat_tick(), &env);
+        if (!ps_playing()) env = 0.0f;
+        if (dice_poly_cur()) dice_render_poly(env);   /* v29e: SIDES 4/8/12/20 */
+        else dice_render(env, DICE_FULL);             /* 6: the cube, as always */
+    }
+    frm_pop();
+    /* max2frames: the STATE FRAME (4,348,464,34). */
+    frm_push_clip(4, 348, 464, 34);
+    /* the last roll underneath, and the current engine + track state.
+     * v29e: the two lines moved up (388/412 -> 352/376) — the
+     * unified knob strip owns the bottom band; the die moved up
+     * and shrank a touch to match (DICE_CY / DICE_FOCAL). */
+    if (macro_rolling) {
+        ftext(8, 352, 2, C_TEXT, "ROLLING...");
+    } else if (macro_last_face > 0) {
+        char rb[96];
+        /* max2frames (Amendment 1): the roll's -2 octave
+         * register is part of the rolled state, so the page
+         * SAYS so while it holds. */
+        if (ps_roll_oct_now())
+            snprintf(rb, sizeof rb, "ROLL %d - ENGINE %s - REGISTER -2 OCT", macro_last_face,
+                     macro_engine_name(macro_last_sub));
+        else
+            snprintf(rb, sizeof rb, "ROLL %d — ENGINE %s", macro_last_face,
+                     macro_engine_name(macro_last_sub));
+        ftext(8, 352, 2, C_TEXT, rb);
+        char cb[96];
+        snprintf(cb, sizeof cb, "TIMBRE %d HARM %d MORPH %d DECAY %d — TRACK %s",
+                 macro_p[MACRO_P_TIMBRE], macro_p[MACRO_P_HARM],
+                 macro_p[MACRO_P_MORPH], macro_p[MACRO_P_DECAY],
+                 macro_track_on() ? "ON" : "OFF");
+        ftext(8, 368, 2, C_DIMT, cb);   /* v35: size 2 at 368 (was size 1 at 376) */
+    } else {
+        char sb[64];
+        snprintf(sb, sizeof sb, "ENGINE %s — TRACK %s", macro_engine_name(macro_p[MACRO_P_ENGINE]),
+                 macro_track_on() ? "ON" : "OFF");
+        ftext(8, 352, 2, C_TEXT, sb);
+        ftext(8, 368, 2, C_DIMT, "NO ROLL YET — PRESS A");   /* v35: size 2 at 368 (was size 1 at 376) */
+    }
+    frm_pop();
+    /* max2: the ARM column — which tracks a roll may touch.
+     * D-pad U/D picks the track, X arms or holds it; the set
+     * persists in warp.store4 with the SIDES (see the store).
+     * The column sits low on the right: the framework's
+     * mini-viz window owns the top-right of the page.
+     * max2frames: the ARM FRAME (472,140,168,218) — it starts
+     * below the preview frame and the column is reseated
+     * inside it (header 148, rows from 182). */
+    frm_push_clip_box(472, 140, 168, 218);
+    ftext(486, 148, 2, C_DIMT, "RE-ROLL");
+    for (int i = 0; i < 6; i++) {
+        int part = dice_arm_rows[i];
+        int on = (dice_arm_mask >> part) & 1;
+        int y = 182 + i * 26;
+        uint16_t nc = (i == dice_arm_sel) ? ch_sel : C_TEXT;
+        ftext(486, y, 2, nc, dice_arm_names[i]);
+        ftext(486 + 82, y, 2, on ? C_TEXT : C_DIMT, on ? "ARMED" : "HOLD");
+        if (i == dice_arm_sel) frect(478, y + 2, 3, 12, ch_sel);
+    }
+    frm_pop();
+    frm_push_clip(4, 442, 632, 20);   /* max2frames: the HINT FRAME */
+    ftext(8, 448, 2, C_DIMT, "A ROLL U/D PICK X ARM D-PAD L/R PAGE");   /* v35: size 2 (was 1); max2: the ARM keys */
+    frm_pop();
+    el_knob_strip();   /* v29e: the frame (K1 = SIDES here) */
+}
+/* --- script helpers (script_apply kinds 21..25, in the
+ * assembler reps): open the pages, roll, set the track and the
+ * engine by subset index (the name -> index lookup happens at
+ * parse time, like "hook:"/"voice:"). --- */
+static void macro_script_engine_idx(int sub)
+{
+    if (sub < 0 || sub >= MACRO_NENGINES) return;
+    macro_p[MACRO_P_ENGINE] = sub;
+    if (macro_track_on())
+        macro_start_engine_change(sub);
+    logmsg("macro: script engine %s\n", macro_engine_name(sub));
+}
+/* ------------------------------------------------- track engines (v30) ---
+ * The per-track engines' host glue: one macro-bank voice per backing
+ * track (KICK, BASS, PERC, EVENTS, ATMOS, LINE), rendered a block
+ * ahead into the buffers psy.h declares (trk_buf / trk_send).
+ *
+ * psy.c owns the state and the blend: it captures each part's
+ * strikes (trk_note_in, called from the engine's own strike sites),
+ * crossfades core<->bank over 2 beats in ps_render, and applies the
+ * part's level, mute glide and echo send to the blend — so this file
+ * only has to SOUND like the part: the voice takes the part's notes
+ * and its page's parameters (the engine changes the voice, never
+ * the part's pattern or role). The one-block delay matches the
+ * events part's own path (a block late since v10) and the MACRO
+ * track's attack latency.
+ *
+ * Engine map (psy.c holds the performer's indices and the names):
+ *   v31 — ONE unified list on every part: index 0 is CORE, and
+ *   indices 1..24 are the bank's DSP engines 0..23 in bank order,
+ *   loaded by raw DSP number. Aux mixing is per DSP engine (see
+ *   trk_auxmix below).
+ * Voices are created lazily the first block a track is banked and
+ * never freed (the part_macro.cpp store pool is sized for them).
+ * With every track on CORE, ps_render never calls trk_prep and
+ * this file does nothing at all.
+ */
+#include "macro_voice.h"
+#include "part_samples.h"   /* max2vstep: the SAMPLER's bed names/count */
+
+float trk_buf[6][2][TRK_N];
+float trk_send[6][TRK_N];
+
+static macro_voice_t *trk_v[NPART];
+static int trk_loaded[NPART];          /* the engine index the voice sounds (0: none) */
+static int trk_pend[NPART];            /* a strike waits for the next block */
+static float trk_pnote[NPART], trk_pvel[NPART];
+
+/* per-part output trims: the bank voice sits where the core voice
+ * sat (measured against the core parts' block peaks; see
+ * RELEASE-v30.md). */
+static const float trk_trim[NPART] = { 0.85f, 0.60f, 0.65f, 0.60f, 0.60f, 0.45f };   /* KICK BASS PERC LINE EVENTS ATMOS */
+
+void trk_note_in(int part, int note, float vel)
+{
+    if (part < 0 || part >= NPART)
+        return;
+    trk_pnote[part] = (float)note;
+    trk_pvel[part] = vel < 0.0f ? 0.0f : vel > 1.0f ? 1.0f : vel;
+    trk_pend[part] = 1;
+}
+
+static float trk_p01(int p) { return (float)ps_get(p) / 100.0f; }
+static float trk_clamp01(float x) { return x < 0.0f ? 0.0f : x > 1.0f ? 1.0f : x; }
+
+/* ------------------------------------------------- voice stepper (max2vstep) ---
+ * Ian's order (2026-12-15): on the six track pages, right-stick
+ * left/right steps the VOICES WITHIN the track's current engine —
+ * right next, left previous, one step per flick (ev_abs's edge
+ * latch; a held stick does not machine-gun). The audit behind it
+ * (voice-stepper-brief.md) found the discrete selectors hiding in
+ * the DSP; this is the wiring.
+ *
+ * CORE steps the part's TYPE — the identical ps_type state L1/R1
+ * steps, one list, two controls. The selector engines hold an
+ * INDEPENDENT INDEX per track per engine: while one sounds, the
+ * axis feed trk_params sends it is derived from the index
+ * (mid-band, so the DSP's own quantizer lands on the selection),
+ * and the page knob that used to feed that axis is never moved
+ * by the stepper — it keeps its day job (the core voice, every
+ * other engine). Hand-turning that knob re-derives the index
+ * from the knob position, so knob and stepper can never disagree
+ * about what is loaded; the same re-derivation follows the dice,
+ * a genre change or AUTO PLAY moving the knob, exactly as the
+ * selection followed the knob before this build. Continuous
+ * engines have no list to step and say so; kits, BREAKBEAT and
+ * DJEMBE choose their piece by pitch class and say so. No new
+ * persistent state: the index is session state, like the ENGINE
+ * pick itself.
+ *
+ * The selectors, read out of the DSP (performer index = DSP + 1):
+ *   SIXOP BANK 0/1/2 (3/4/5): 32 patches, harmonics is the patch
+ *     index (timbre is brightness); the engine quantises
+ *     harmonics*1.02 into 32, so patch i's band centre is
+ *     (i+0.5)/32.64. Announced by the patch's own name, read
+ *     from the bank data (macro_sixop_patch_name).
+ *   CHORD (15): 11 chord types, harmonics quantised the same
+ *     way (x1.02 into 11); names from the chord table's own
+ *     comments (m/M spelled MIN/MAJ — the panel font has one
+ *     case, and m7/M7 would read identically).
+ *   SPEECH (16): group = harmonics*6 — naive, the naive/SAM
+ *     blend, then the LPC word banks the DSP quantises above
+ *     group 2. Six groups, announced by number (the DSP carries
+ *     no group names).
+ *   NOISE (18): harmonics is the filter mode crossfade LP ->
+ *     BP -> HP (and the second filter's tuning, +/-24 st — the
+ *     feed override moves both together, as the knob always
+ *     did). Three modes at 0 / 0.5 / 1.
+ *   STRING (20): harmonics is the structure (non-linearity):
+ *     negative below 0.24, a dead zone 0.24..0.26, positive
+ *     above. Three zones, landed at -1 / 0 / +1.
+ *   ANIMAL (33): morph shifts the call rotation by
+ *     (int)(morph*3.99) — shift 0..3, announced as the shift.
+ *   SAMPLER (34) on ATMOS: morph picks the bed,
+ *     (int)(morph*nbeds); beds announced by file name. On every
+ *     other track the one-shots are picked by pitch class:
+ *     nothing to step.
+ */
+enum { VS_CORE = 0,   /* the part's TYPE (ps_type) */
+       VS_CONT,       /* one continuous voice: the knobs shape it */
+       VS_PIECE,      /* pieces/slices by pitch class: nothing to step */
+       VS_SIXOP, VS_CHORD, VS_SPEECH, VS_NOISE, VS_STRING,
+       VS_ANIMAL, VS_BED,
+       VS_BREAK,      /* wf12: the breaks/ files (own index, no knob axis) */
+       VS_INSP };     /* wf12: the orations (own index, no knob axis) */
+
+/* per performer engine index, psy.c's TRK_ENGINES order */
+static const int8_t vstep_kind[45] = {
+    VS_CORE,                                   /* 0 CORE */
+    VS_CONT, VS_CONT,                          /* 1 VA-VCF, 2 PHASE DIST */
+    VS_SIXOP, VS_SIXOP, VS_SIXOP,              /* 3/4/5 SIXOP BANK 0/1/2 */
+    VS_CONT, VS_CONT, VS_CONT, VS_CONT,        /* 6 WAVE TERRAIN, 7 STRING MACHINE, 8 CHIPTUNE, 9 VIRTUAL ANALOG */
+    VS_CONT, VS_CONT, VS_CONT, VS_CONT,        /* 10 WAVESHAPING, 11 FM, 12 GRAIN, 13 ADDITIVE */
+    VS_CONT, VS_CHORD, VS_SPEECH, VS_CONT,     /* 14 WAVETABLE, 15 CHORD, 16 SPEECH, 17 SWARM */
+    VS_NOISE, VS_CONT, VS_STRING, VS_CONT,     /* 18 NOISE, 19 PARTICLE, 20 STRING, 21 MODAL */
+    VS_CONT, VS_CONT, VS_CONT,                 /* 22 BASS DRUM, 23 SNARE, 24 HI-HAT */
+    VS_PIECE, VS_PIECE, VS_PIECE, VS_BREAK,    /* 25 DX9 DRUMS, 26 DX7 DRUMS, 27 ACOUSTIC, 28 BREAKBEAT (wf12: files when the folder holds any) */
+    VS_PIECE, VS_PIECE, VS_CONT, VS_CONT,      /* 29 909 KIT, 30 808 KIT, 31 ACID BASS, 32 ORGAN */
+    VS_ANIMAL, VS_BED, VS_CONT, VS_CONT,       /* 33 ANIMAL, 34 SAMPLER, 35 FORMANT, 36 WOBBLE */
+    VS_CONT, VS_CONT, VS_CONT, VS_CONT,        /* 37 REESE, 38 COWBELL, 39 EP, 40 GUITAR */
+    VS_CONT, VS_PIECE, VS_PIECE, VS_INSP       /* 41 HOOVER, 42 RIDE KIT, 43 DJEMBE, 44 INSPIRATION (wf12) */
+};
+
+/* wf12: the file-selection engines (BREAKBEAT files, INSPIRATION
+ * orations) keep their selection in their OWN index — MORPH on
+ * BREAKBEAT is the stretch flavour and the orations have no axis
+ * to spare, so the selection cannot ride a knob feed the way the
+ * selector engines' does. Session state, like the ENGINE pick. */
+static int8_t file_sel[NPART][45];
+int trk_file_sel(int part, int eng)
+{
+    if (part < 0 || part >= NPART || eng < 0 || eng >= 45)
+        return 0;
+    return file_sel[part][eng];
+}
+static void trk_file_sel_set(int part, int eng, int idx)
+{
+    if (part < 0 || part >= NPART || eng < 0 || eng >= 45)
+        return;
+    file_sel[part][eng] = (int8_t)(idx < 0 ? 0 : idx > 127 ? 127 : idx);
+}
+
+/* the page parameter feeding each axis, per part (trk_params'
+ * h and m columns; PART_* order KICK BASS PERC LINE EVENTS ATMOS) */
+static const int vstep_hpar[NPART] = { P_KICK_PUNCH, P_BASS_DRIVE, P_HATS,
+                                       P_LINE_DRIVE, P_EV_DENSITY, P_ATMOS_DEPTH };
+static const int vstep_mpar[NPART] = { P_KICK_TUNE, P_BASS_LEN, P_CLAP,
+                                       P_LINE_LEN, P_EV_SPREAD, P_ATMOS_MOTION };
+
+static int8_t vstep_idx[NPART][44];    /* the selection; -1 = not yet derived */
+static int16_t vstep_par[NPART][44];   /* the feeding knob's value when last derived/stepped */
+static int vstep_ready;
+
+static int vstep_axis(int kind)   /* 0 = harmonics feed, 1 = morph feed */
+{
+    return (kind == VS_ANIMAL || kind == VS_BED) ? 1 : 0;
+}
+
+static int vstep_count(int kind, int part)
+{
+    switch (kind) {
+    case VS_SIXOP: return 32;
+    case VS_CHORD: return 11;
+    case VS_SPEECH: return 6;
+    case VS_NOISE: case VS_STRING: return 3;
+    case VS_ANIMAL: return 4;
+    case VS_BED: return part == PART_ATMOS ? samples_beds() : 0;
+    case VS_BREAK: return samples_breaks();
+    case VS_INSP: return samples_orations();
+    default: return 0;
+    }
+}
+
+/* the knob's 0..1 feed, exactly as trk_params computes it */
+static float vstep_feed01(int part, int axis)
+{
+    int p = axis ? vstep_mpar[part] : vstep_hpar[part];
+    if (p == P_KICK_TUNE)   /* the one -12..12 feed (KICK morph) */
+        return trk_clamp01(((float)ps_get(p) + 12.0f) / 24.0f);
+    return trk_p01(p);
+}
+
+/* which selection a knob position means (the DSP's own quantiser,
+ * hysteresis aside — it is a fraction of a band) */
+static int vstep_quantise(int kind, int count, float f)
+{
+    int i;
+    switch (kind) {
+    case VS_SIXOP:  i = (int)(f * 32.64f); break;   /* quantizer(h*1.02), 32 steps */
+    case VS_CHORD:  i = (int)(f * 11.22f); break;   /* quantizer(h*1.02), 11 chords */
+    case VS_SPEECH: i = (int)(f * 6.0f); break;     /* group = h*6 */
+    case VS_NOISE:  i = f < 0.25f ? 0 : f < 0.75f ? 1 : 2; break;
+    case VS_STRING: i = f < 0.24f ? 0 : f <= 0.26f ? 1 : 2; break;  /* the structure zones */
+    case VS_ANIMAL: i = (int)(f * 3.99f); break;    /* shift = (int)(morph*3.99) */
+    default:        i = (int)(f * (float)count); break;  /* VS_BED: (int)(morph*nbeds) */
+    }
+    if (i < 0) i = 0;
+    if (i >= count) i = count - 1;
+    return i;
+}
+
+/* the feed that lands selection i mid-band */
+static float vstep_landing(int kind, int count, int i)
+{
+    switch (kind) {
+    case VS_SIXOP:  return ((float)i + 0.5f) / 32.64f;
+    case VS_CHORD:  return ((float)i + 0.5f) / 11.22f;
+    case VS_SPEECH: return ((float)i + 0.5f) / 6.0f;
+    case VS_NOISE:  return i == 0 ? 0.0f : i == 1 ? 0.5f : 1.0f;    /* LP / BP / HP */
+    case VS_STRING: return i == 0 ? 0.0f : i == 1 ? 0.25f : 1.0f;   /* non-linearity -1 / 0 / +1 */
+    case VS_ANIMAL: return ((float)i + 0.5f) / 3.99f;
+    default:        return count > 0 ? ((float)i + 0.5f) / (float)count : 0.5f;
+    }
+}
+
+/* the current selection for a selector engine: derived from the
+ * knob on first sight, and re-derived whenever the knob has moved
+ * since (a hand turn, the dice, a genre, AUTO PLAY) — the knob
+ * wins; the stepper's own steps never move the knob, so they
+ * stand. -1 when there is nothing to select. */
+static int vstep_current(int part, int eng)
+{
+    int kind = vstep_kind[eng];
+    int count = vstep_count(kind, part);
+    int axis = vstep_axis(kind);
+    int par;
+    if (!vstep_ready) {
+        memset(vstep_idx, -1, sizeof vstep_idx);
+        vstep_ready = 1;
+    }
+    if (count <= 0)
+        return -1;
+    par = ps_get(axis ? vstep_mpar[part] : vstep_hpar[part]);
+    if (vstep_idx[part][eng] < 0 || vstep_par[part][eng] != par) {
+        vstep_idx[part][eng] = (int8_t)vstep_quantise(kind, count,
+                                                      vstep_feed01(part, axis));
+        vstep_par[part][eng] = (int16_t)par;
+    }
+    if (vstep_idx[part][eng] >= count)   /* the bed bank shrank under it */
+        vstep_idx[part][eng] = (int8_t)(count - 1);
+    return vstep_idx[part][eng];
+}
+
+/* bigtext-save: the settings record's voice picks read and restore
+ * through these — the same state the stepper itself keeps, so a
+ * restored pick is indistinguishable from a stepped one. */
+int plat_voice_now(int part)
+{
+    int eng;
+    if (part < 0 || part >= NPART)
+        return 0;
+    eng = ps_track_engine_now(part);
+    if (eng == 0)
+        return ps_type_now(part);        /* CORE: the type is the voice */
+    if (eng < 0 || eng >= 45)
+        return 0;
+    if (vstep_kind[eng] == VS_BREAK || vstep_kind[eng] == VS_INSP)
+        return trk_file_sel(part, eng);
+    return vstep_count(vstep_kind[eng], part) > 0 ? vstep_current(part, eng) : 0;
+}
+
+void plat_voice_set(int part, int eng, int voice)
+{
+    int kind, count, axis;
+    if (part < 0 || part >= NPART || voice < 0)
+        return;
+    if (eng == 0) {                      /* CORE: the type, through its own setter (a command, as a hand step posts) */
+        ps_type(part, voice);
+        return;
+    }
+    if (eng < 0 || eng >= 45)
+        return;
+    kind = vstep_kind[eng];
+    if (kind == VS_BREAK || kind == VS_INSP) {   /* wf12: the file index itself */
+        trk_file_sel_set(part, eng, voice);
+        return;
+    }
+    count = vstep_count(kind, part);
+    if (count <= 0 && kind != VS_BED)
+        return;                          /* no selection to restore */
+    if (!vstep_ready) {
+        memset(vstep_idx, -1, sizeof vstep_idx);
+        vstep_ready = 1;
+    }
+    if (count > 0 && voice >= count)
+        voice = count - 1;
+    /* a SAMPLER bed pick can arrive before the bank is scanned (the
+     * settings apply runs first): keep it — vstep_current clamps it
+     * to the bank once the bank is known. */
+    vstep_idx[part][eng] = (int8_t)(voice > 127 ? 127 : voice);
+    axis = vstep_axis(kind);
+    vstep_par[part][eng] = (int16_t)ps_get(axis ? vstep_mpar[part] : vstep_hpar[part]);
+}
+
+static const char *const vstep_part_name[NPART] = {
+    "KICK", "BASS", "PERC", "LINE", "EVENTS", "ATMOS"
+};
+/* the chord table's own names (chords/chord_bank.cc), MIN/MAJ
+ * spelled out for the one-case panel font */
+static const char *const vstep_chord_name[11] = {
+    "OCT", "5", "SUS4", "MIN", "MIN7", "MIN9", "MIN11",
+    "69", "MAJ9", "MAJ7", "MAJ"
+};
+
+/* a bed's file name for the say line: basename, no extension,
+ * panel-font characters only */
+static void vstep_bed_label(int i, char *buf, int n)
+{
+    const char *s = samples_bed_name(i);
+    const char *base = strrchr(s, '/');
+    int o = 0;
+    if (base) s = base + 1;
+    for (; *s && *s != '.' && o < n - 1; s++) {
+        char c = *s;
+        int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                 (c >= '0' && c <= '9') || c == '/' || c == '-' ||
+                 c == '+' || c == ':';   /* '.' ends the name, above */
+        if (!ok) c = ' ';
+        if (c == ' ' && (o == 0 || buf[o - 1] == ' ')) continue;
+        buf[o++] = c;
+    }
+    while (o > 0 && buf[o - 1] == ' ') o--;
+    buf[o] = 0;
+    if (!buf[0])
+        snprintf(buf, (size_t)n, "BED %d", i + 1);
+}
+
+/* wf12: a file's label (basename, no extension, panel-safe) */
+static void vstep_bed_label_generic(const char *path, char *buf, int n)
+{
+    const char *s = path ? path : "";
+    const char *base = strrchr(s, '/');
+    int o = 0;
+    if (base) s = base + 1;
+    for (; *s && *s != '.' && o < n - 1; s++) {
+        char c = *s;
+        int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                 (c >= '0' && c <= '9') || c == '-' || c == '+' || c == ':';
+        if (!ok) c = ' ';
+        if (c == ' ' && (o == 0 || buf[o - 1] == ' ')) continue;
+        buf[o++] = c;
+    }
+    while (o > 0 && buf[o - 1] == ' ') o--;
+    buf[o] = 0;
+    if (!buf[0]) snprintf(buf, (size_t)n, "FILE");
+}
+
+/* one right-stick X flick (dir +1 = right/next, -1 = left/prev).
+ * Acts only on the six track pages of the adopted firmware pages;
+ * everywhere else — TESSERACT (RX is its analogue axis), the host
+ * pages, ECHO, CALIB, the other firmware pages — RS-X keeps
+ * exactly its framesfix behaviour (nothing). */
+static void vstep_flick(int dir)
+{
+    static const int8_t pg_part[17] = { -1, -1, -1, -1, -1,
+        0, 1, 2, 4, 5, 3, -1, -1, -1, -1, -1, -1 };   /* KICK BASS PERC EVENTS ATMOS LINE */
+    int pg, part, eng, kind, count, idx;
+    char a[40], b[40];
+    if (!fw_pages_active())
+        return;
+    pg = r36s_page_now();
+    if (pg < 0 || pg >= 17 || pg_part[pg] < 0)
+        return;
+    part = pg_part[pg];
+    eng = ps_track_engine_now(part);
+    if (eng == 0) {   /* CORE: the part's TYPE, L1/R1's identical state */
+        int n = ps_ntypes(part);
+        if (n <= 1) {
+            app_say(vstep_part_name[part], "ONE TYPE");
+            return;
+        }
+        idx = (ps_type_now(part) + dir) % n;
+        if (idx < 0) idx += n;
+        ps_type(part, idx);
+        app_voice_changed(part, idx);   /* bigtext-save: a hand voice step lights SAVE */
+        app_say(vstep_part_name[part], ps_type_name(part, idx));
+        logmsg("vstep: %s CORE type %d/%d %s\n",
+               vstep_part_name[part], idx + 1, n, ps_type_name(part, idx));
+        return;
+    }
+    if (eng < 0 || eng >= 45)
+        return;
+    kind = vstep_kind[eng];
+    count = vstep_count(kind, part);
+    if (kind == VS_BREAK || kind == VS_INSP) {   /* wf12: step the files */
+        char a[48], b[48];
+        if (count <= 0) {
+            app_say(ps_track_engine_name(part, eng),
+                    kind == VS_BREAK ? "NO BREAKS IN BANK" : "NO ORATIONS IN BANK");
+            logmsg("vstep: %s %s: no files in the bank\n",
+                   vstep_part_name[part], ps_track_engine_name(part, eng));
+            return;
+        }
+        idx = trk_file_sel(part, eng);
+        idx = (idx + dir) % count;
+        if (idx < 0) idx += count;
+        trk_file_sel_set(part, eng, idx);
+        app_voice_changed(part, idx);
+        vstep_bed_label_generic(kind == VS_BREAK ? samples_break_name(idx)
+                                                 : samples_oration_name(idx),
+                                a, sizeof a);
+        snprintf(b, sizeof b, "%s %d OF %d", kind == VS_BREAK ? "BREAK" : "ORATION", idx + 1, count);
+        app_say(a, b);
+        logmsg("vstep: %s %s file %d/%d '%s'\n", vstep_part_name[part],
+               ps_track_engine_name(part, eng), idx + 1, count,
+               kind == VS_BREAK ? samples_break_name(idx) : samples_oration_name(idx));
+        return;
+    }
+    if (count <= 0) {
+        if (kind == VS_BED && part == PART_ATMOS) {
+            app_say("SAMPLER", "NO BEDS IN BANK");
+            logmsg("vstep: %s SAMPLER: no beds in the bank\n",
+                   vstep_part_name[part]);
+        } else if (kind == VS_PIECE || kind == VS_BED) {
+            app_say(ps_track_engine_name(part, eng), "NOTHING TO STEP");
+            logmsg("vstep: %s %s: nothing to step (the note chooses)\n",
+                   vstep_part_name[part], ps_track_engine_name(part, eng));
+        } else {
+            app_say("ONE VOICE", "THE KNOBS SHAPE IT");
+            logmsg("vstep: %s %s: one voice, the knobs shape it\n",
+                   vstep_part_name[part], ps_track_engine_name(part, eng));
+        }
+        return;
+    }
+    idx = vstep_current(part, eng);
+    idx = (idx + dir) % count;
+    if (idx < 0) idx += count;
+    vstep_idx[part][eng] = (int8_t)idx;
+    app_voice_changed(part, idx);       /* bigtext-save: a hand voice step lights SAVE */
+    /* vstep_par already holds the knob's value (vstep_current set
+     * it): the stepper never moves the knob. */
+    switch (kind) {
+    case VS_SIXOP: {
+        char name[16];
+        macro_sixop_patch_name(eng - 1, idx, name, sizeof name);
+        snprintf(b, sizeof b, "PATCH %d OF 32", idx + 1);
+        app_say(name[0] ? name : "PATCH", b);
+        logmsg("vstep: %s %s patch %d/32 '%s' (knob %d unmoved)\n",
+               vstep_part_name[part], ps_track_engine_name(part, eng),
+               idx + 1, name, ps_get(vstep_hpar[part]));
+        break;
+    }
+    case VS_CHORD:
+        snprintf(a, sizeof a, "CHORD %s", vstep_chord_name[idx]);
+        snprintf(b, sizeof b, "%d OF 11", idx + 1);
+        app_say(a, b);
+        logmsg("vstep: %s CHORD %s (%d/11)\n",
+               vstep_part_name[part], vstep_chord_name[idx], idx + 1);
+        break;
+    case VS_SPEECH:
+        snprintf(b, sizeof b, "GROUP %d OF 6", idx + 1);
+        app_say("SPEECH", b);
+        logmsg("vstep: %s SPEECH group %d/6\n", vstep_part_name[part], idx + 1);
+        break;
+    case VS_NOISE:
+        snprintf(a, sizeof a, "NOISE %s", idx == 0 ? "LP" : idx == 1 ? "BP" : "HP");
+        snprintf(b, sizeof b, "%d OF 3", idx + 1);
+        app_say(a, b);
+        logmsg("vstep: %s NOISE mode %s (%d/3)\n",
+               vstep_part_name[part], idx == 0 ? "LP" : idx == 1 ? "BP" : "HP",
+               idx + 1);
+        break;
+    case VS_STRING:
+        app_say("STRING", idx == 0 ? "STRUCTURE -" :
+                          idx == 1 ? "STRUCTURE 0" : "STRUCTURE +");
+        logmsg("vstep: %s STRING structure %s (%d/3)\n",
+               vstep_part_name[part],
+               idx == 0 ? "-" : idx == 1 ? "0" : "+", idx + 1);
+        break;
+    case VS_ANIMAL:
+        snprintf(b, sizeof b, "SHIFT %d", idx);
+        app_say("ANIMAL", b);
+        logmsg("vstep: %s ANIMAL shift %d\n", vstep_part_name[part], idx);
+        break;
+    default:   /* VS_BED */
+        vstep_bed_label(idx, a, sizeof a);
+        snprintf(b, sizeof b, "BED %d OF %d", idx + 1, count);
+        app_say(a, b);
+        logmsg("vstep: %s SAMPLER bed %d/%d '%s'\n",
+               vstep_part_name[part], idx + 1, count, samples_bed_name(idx));
+        break;
+    }
+}
+
+/* the part's own page parameters become the voice's four knobs */
+static void trk_params(int part, macro_voice_t *v)
+{
+    float t = 0.5f, h = 0.5f, m = 0.5f, d = 0.5f;
+    switch (part) {
+    case PART_KICK:
+        t = trk_p01(P_KICK_DRIVE); h = trk_p01(P_KICK_PUNCH);
+        m = trk_clamp01(((float)ps_get(P_KICK_TUNE) + 12.0f) / 24.0f);
+        d = trk_p01(P_KICK_DECAY);
+        break;
+    case PART_BASS:
+        t = trk_p01(P_BASS_BITE); h = trk_p01(P_BASS_DRIVE);
+        m = trk_p01(P_BASS_LEN); d = trk_p01(P_BASS_DECAY);
+        break;
+    case PART_PERC:
+        t = trk_p01(P_HAT_TONE); h = trk_p01(P_HATS);
+        m = trk_p01(P_CLAP); d = trk_p01(P_PERC_OPEN);
+        break;
+    case PART_LINE:
+        t = trk_p01(P_LINE_BITE); h = trk_p01(P_LINE_DRIVE);
+        m = trk_p01(P_LINE_LEN); d = trk_p01(P_LINE_DECAY);
+        break;
+    case PART_EVENTS:
+        t = trk_clamp01(((float)ps_get(P_EV_PITCH) + 12.0f) / 24.0f);
+        h = trk_p01(P_EV_DENSITY); m = trk_p01(P_EV_SPREAD); d = trk_p01(P_EV_RUNS);
+        break;
+    case PART_ATMOS:
+        t = trk_p01(P_ATMOS_COLOUR); h = trk_p01(P_ATMOS_DEPTH);
+        m = trk_p01(P_ATMOS_MOTION); d = trk_p01(P_ATMOS_AIR);
+        break;
+    }
+    /* max2vstep: while a selector engine sounds, its axis feed
+     * comes from the stepped index (mid-band), not the knob —
+     * the knob's stored value is untouched and keeps its day
+     * job. vstep_current re-derives the index first if the knob
+     * has moved since (hand, dice, genre, AUTO PLAY). */
+    {
+        int eng = trk_loaded[part];
+        if (eng >= 1 && eng < 45) {
+            int kind = vstep_kind[eng];
+            int count = vstep_count(kind, part);
+            if (count > 0 && kind != VS_BREAK && kind != VS_INSP) {   /* wf12: file kinds ride no axis */
+                float land = vstep_landing(kind, count,
+                                           vstep_current(part, eng));
+                if (vstep_axis(kind))
+                    m = land;
+                else
+                    h = land;
+            }
+        }
+    }
+    macro_voice_params(v, t, h, m, d);
+}
+
+static void trk_load(int part, macro_voice_t *v, int snd)
+{
+    /* v31: the unified index IS the bank order — snd - 1 is the
+     * raw DSP engine number, for every part alike. */
+    macro_voice_engine_raw(v, snd - 1);
+    macro_voice_part_hint(v, part);   /* v35: the SAMPLER reads its role from the part */
+}
+
+/* aux mixing per DSP engine (the performer's index - 1), from
+ * plaits-prep/ENGINES.md §c — the port's own read of the DSP —
+ * and CONFIRMED by measurement through the raw track path
+ * (test_evdev.c's TRK_AUX_PROBE: out/aux RMS + correlation at
+ * neutral page params): mix (1) where aux is a genuine second
+ * voice (a filter split, a detuned twin, a sub, a second layer —
+ * corr well under 1, real energy); out-only (0) where aux
+ * duplicates out (the SixOp banks and WAVETABLE: corr +1.000),
+ * is already summed into out (CHORD), or is raw excitation
+ * (SPEECH; STRING at 0.32x; MODAL at 0.11x, matching the v29
+ * subset measurement). NOISE's two bands measure corr +0.90 —
+ * the same source through different filters — and mix per the
+ * source read, as a pair. The drum trio's aux is a designed
+ * second layer (corr ~0, 0.7-1.6x): v30 shipped them out-only
+ * unmeasured; v31 mixes them on this evidence. */
+static const int8_t trk_aux_dsp[35] = {
+    1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 0, 0, 1, 1, 1,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    /* DSP: 0 VA-VCF 1, 1 PHASE DIST 1, 2-4 SIXOP 0, 5 WAVE TERRAIN 1,
+     * 6 STRING MACHINE 1, 7 CHIPTUNE 1, 8 VIRTUAL ANALOG 1,
+     * 9 WAVESHAPING 1, 10 FM 1, 11 GRAIN 1, 12 ADDITIVE 1,
+     * 13 WAVETABLE 0, 14 CHORD 0, 15 SPEECH 0, 16 SWARM 1,
+     * 17 NOISE 1, 18 PARTICLE 1, 19 STRING 0, 20 MODAL 0,
+     * 21 BASS DRUM 1, 22 SNARE 1, 23 HI-HAT 1;
+     * v35: DSP 24..34 (the native kits + voices) are out-only by
+     * construction — the native renderer writes a zero aux. */
+};
+
+static int trk_auxmix(int part, int snd)
+{
+    (void)part;
+    if (snd < 1 || snd > 35)
+        return 0;   /* v39: indices past 35 (the seven new voices) are
+                     * native and out-only, like DSP 24..34 above */
+    return trk_aux_dsp[snd - 1];
+}
+
+/* v39: the audio watcher's ladder step 2 — every bank voice's
+ * native state cleared in place (the loaded engines stay). */
+void trk_reset_all(void)
+{
+    int p;
+    for (p = 0; p < NPART; p++)
+        if (trk_v[p])
+            macro_voice_reset_state(trk_v[p]);
+}
+
+void trk_prep(uint32_t n)
+{
+    static float out[TRK_N], aux[TRK_N];
+    int p;
+    uint32_t i;
+    if (n > TRK_N)
+        n = TRK_N;
+    for (p = 0; p < NPART; p++) {
+        int snd = ps_track_snd(p);
+        macro_voice_t *v;
+        int mix;
+        float trim;
+        if (snd == 0) {
+            trk_loaded[p] = 0;
+            trk_pend[p] = 0;
+            continue;
+        }
+        v = trk_v[p];
+        if (!v) {
+            v = trk_v[p] = macro_voice_new();
+            trk_loaded[p] = 0;
+            if (!v)
+                continue;
+        }
+        if (trk_loaded[p] != snd) {
+            trk_load(p, v, snd);
+            trk_loaded[p] = snd;
+        }
+        trk_params(p, v);
+        if (trk_pend[p]) {
+            macro_voice_note(v, trk_pnote[p], trk_pvel[p]);
+            macro_voice_trigger(v, 0);
+            trk_pend[p] = 0;
+        }
+        macro_voice_render(v, out, aux, n);
+        mix = trk_auxmix(p, snd);
+        trim = trk_trim[p];
+        for (i = 0; i < n; i++) {
+            float sig = (out[i] + (mix ? aux[i] : 0.0f)) * trim;
+            trk_buf[p][0][i] = sig;
+            trk_buf[p][1][i] = sig;
+            trk_send[p][i] = sig;
+        }
+    }
+}
+/* ------------------------------------------------ sample bank (v35) ---
+ * The SD sample bank's loader (part_samples.h has the contract).
+ * A host.c chunk like the other parts: it uses store_dir and
+ * logmsg from the platform layer, and the voice backend
+ * (part_macro.cpp) calls the C API from the other side.
+ *
+ * WAV reading is deliberately small: RIFF/WAVE, PCM (format 1)
+ * or float (3), 8/16/24/32-bit, any channel count (mixed to mono)
+ * and any sample rate (linear-resampled to 44.1 kHz at load).
+ * Caps keep a hostile card from eating the device: at most 48
+ * files, at most 300 s per file, at most 1200 s in total.
+ */
+#include "part_samples.h"
+
+#include <dirent.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#define SMP_MAX_FILES 48
+#define SMP_MAX_FILE_S 300
+#define SMP_MAX_TOTAL_S 1200
+#define SMP_RATE 44100
+
+typedef struct {
+    char name[96];        /* "nasa/mission-control.wav" */
+    int16_t *pcm;         /* mono 44.1 kHz */
+    int len;              /* frames */
+    int bed;              /* 1 = bed (loops), 0 = one-shot */
+    int sting;            /* 1 = the warp-factor sting */
+    int cat;              /* wf12: 0 one-shot, 1 bed, 2 oration, 3 break */
+} smp_entry_t;
+
+static smp_entry_t smp_bank[SMP_MAX_FILES];
+static int smp_n, smp_nbeds, smp_nshots;
+static long smp_total_frames;
+static int smp_sting_req;
+
+static uint32_t smp_rd32(const unsigned char *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint16_t smp_rd16(const unsigned char *p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+/* load one WAV file to mono 44.1 kHz int16; NULL on any problem */
+static int16_t *smp_load_wav(const char *path, int *out_len)
+{
+    FILE *f = fopen(path, "rb");
+    unsigned char hdr[12];
+    int16_t *mono = NULL;
+    float *src = NULL;
+    if (!f) return NULL;
+    if (fread(hdr, 1, 12, f) != 12 || memcmp(hdr, "RIFF", 4) || memcmp(hdr + 8, "WAVE", 4)) {
+        fclose(f);
+        return NULL;
+    }
+    int fmt = 0, chans = 0, bits = 0;
+    long rate = 0, data_off = -1;
+    long data_len = 0;
+    for (;;) {
+        unsigned char ch[8];
+        if (fread(ch, 1, 8, f) != 8) break;
+        uint32_t csz = smp_rd32(ch + 4);
+        if (!memcmp(ch, "fmt ", 4) && csz >= 16) {
+            unsigned char fb[16];
+            if (fread(fb, 1, 16, f) != 16) break;
+            fmt = smp_rd16(fb);
+            chans = smp_rd16(fb + 2);
+            rate = (long)smp_rd32(fb + 4);
+            bits = smp_rd16(fb + 14);
+            if (csz > 16) fseek(f, (long)csz - 16, SEEK_CUR);
+        } else if (!memcmp(ch, "data", 4)) {
+            data_off = ftell(f);
+            data_len = (long)csz;
+            break;
+        } else {
+            fseek(f, (long)csz + (long)(csz & 1), SEEK_CUR);
+        }
+    }
+    if (data_off < 0 || rate <= 0 || chans <= 0 || chans > 8 ||
+        (fmt != 1 && fmt != 3) || (fmt == 1 && bits != 8 && bits != 16 && bits != 24 && bits != 32) ||
+        (fmt == 3 && bits != 32))
+        goto out;
+    {
+        int bytes_per = (fmt == 3) ? 4 : bits / 8;
+        long frames = data_len / (bytes_per * chans);
+        if (frames <= 0 || frames > (long)SMP_MAX_FILE_S * rate) goto out;
+        unsigned char *raw = (unsigned char *)malloc((size_t)data_len);
+        src = (float *)malloc(sizeof(float) * (size_t)frames);
+        if (!raw || !src) { free(raw); goto out; }
+        fseek(f, data_off, SEEK_SET);
+        if (fread(raw, 1, (size_t)data_len, f) != (size_t)data_len) { free(raw); goto out; }
+        for (long i = 0; i < frames; i++) {
+            double acc = 0;
+            for (int c = 0; c < chans; c++) {
+                const unsigned char *p = raw + ((size_t)i * chans + c) * bytes_per;
+                double v = 0;
+                if (fmt == 3) { float fv; memcpy(&fv, p, 4); v = fv; }
+                else if (bits == 8) v = ((int)p[0] - 128) / 128.0;
+                else if (bits == 16) { int16_t s; memcpy(&s, p, 2); v = s / 32768.0; }
+                else if (bits == 24) { int32_t s = p[0] | (p[1] << 8) | (p[2] << 16); if (s & 0x800000) s -= 0x1000000; v = s / 8388608.0; }
+                else { int32_t s; memcpy(&s, p, 4); v = s / 2147483648.0; }
+                acc += v;
+            }
+            src[i] = (float)(acc / chans);
+        }
+        free(raw);
+        /* resample to 44.1 kHz (linear) and quantise */
+        long outn = (long)((double)frames * SMP_RATE / (double)rate + 0.5);
+        if (outn <= 0) goto out;
+        mono = (int16_t *)malloc(sizeof(int16_t) * (size_t)outn);
+        if (!mono) goto out;
+        for (long i = 0; i < outn; i++) {
+            double pos = (double)i * rate / SMP_RATE;
+            long i0 = (long)pos;
+            double fr = pos - (double)i0;
+            double v = (i0 + 1 < frames) ? src[i0] * (1 - fr) + src[i0 + 1] * fr : src[frames - 1];
+            int s = (int)(v * 32767.0);
+            if (s > 32767) s = 32767;
+            if (s < -32768) s = -32768;
+            mono[i] = (int16_t)s;
+        }
+        *out_len = (int)outn;
+    }
+out:
+    free(src);
+    fclose(f);
+    return mono;
+}
+
+static int smp_is_wav(const char *name)
+{
+    size_t n = strlen(name);
+    return n > 4 && !strcasecmp(name + n - 4, ".wav");
+}
+
+static void smp_add_cat(const char *rel, const char *full, int bed, int cat);
+static void smp_add(const char *rel, const char *full, int bed)
+{
+    smp_add_cat(rel, full, bed, bed ? 1 : 0);
+}
+static void smp_add_cat(const char *rel, const char *full, int bed, int cat)
+{
+    int len = 0;
+    int16_t *pcm;
+    if (smp_n >= SMP_MAX_FILES) {
+        logmsg("samples: %s skipped (the bank is full at %d files)\n", rel, SMP_MAX_FILES);
+        return;
+    }
+    if (smp_total_frames >= (long)SMP_MAX_TOTAL_S * SMP_RATE) {
+        logmsg("samples: %s skipped (the bank is full at %d s)\n", rel, SMP_MAX_TOTAL_S);
+        return;
+    }
+    pcm = smp_load_wav(full, &len);
+    if (!pcm) {
+        logmsg("samples: %s — not a readable PCM WAV, ignored\n", rel);
+        return;
+    }
+    smp_entry_t *e = &smp_bank[smp_n];
+    snprintf(e->name, sizeof e->name, "%s", rel);
+    e->pcm = pcm;
+    e->len = len;
+    e->bed = bed;
+    e->cat = cat;
+    e->sting = strstr(rel, "warp-factor") != NULL;
+    smp_n++;
+    smp_total_frames += len;
+    if (cat == 3) { /* wf12: a break is neither bed nor one-shot */ }
+    else if (bed) smp_nbeds++; else smp_nshots++;
+    logmsg("samples: %s %s, %.1f s%s\n", bed ? "bed" : "one-shot", rel,
+           (double)len / SMP_RATE, e->sting ? " (the sting)" : "");
+}
+
+static int smp_cmp(const void *a, const void *b)
+{
+    const struct dirent *const *da = (const struct dirent *const *)a;
+    const struct dirent *const *db = (const struct dirent *const *)b;
+    return strcmp((*da)->d_name, (*db)->d_name);
+}
+
+/* scan one folder (rel prefix for names; bed = the folder's role) */
+static void smp_scan_dir_cat(const char *root, const char *sub, int bed, int cat);
+static void smp_scan_dir(const char *root, const char *sub, int bed)
+{
+    smp_scan_dir_cat(root, sub, bed, bed ? 1 : 0);
+}
+static void smp_scan_dir_cat(const char *root, const char *sub, int bed, int cat)
+{
+    char dir[640];
+    struct dirent **list = NULL;
+    int n, i;
+    if (sub[0]) snprintf(dir, sizeof dir, "%s/%s", root, sub);
+    else snprintf(dir, sizeof dir, "%s", root);
+    n = scandir(dir, &list, NULL, NULL);
+    if (n < 0) return;   /* missing folder: fine */
+    qsort(list, (size_t)n, sizeof *list, smp_cmp);
+    for (i = 0; i < n; i++) {
+        const char *nm = list[i]->d_name;
+        if (nm[0] != '.' && smp_is_wav(nm)) {
+            char rel[160], full[768];
+            if (sub[0]) snprintf(rel, sizeof rel, "%s/%s", sub, nm);
+            else snprintf(rel, sizeof rel, "%s", nm);
+            snprintf(full, sizeof full, "%s/%s", dir, nm);
+            smp_add_cat(rel, full, bed, cat);
+        }
+        free(list[i]);
+    }
+    free(list);
+}
+
+void samples_clear(void)
+{
+    for (int i = 0; i < smp_n; i++) free(smp_bank[i].pcm);
+    memset(smp_bank, 0, sizeof smp_bank);
+    smp_n = smp_nbeds = smp_nshots = 0;
+    smp_total_frames = 0;
+    smp_sting_req = 0;
+}
+
+void samples_scan(const char *root)
+{
+    char base[640];
+    if (root) snprintf(base, sizeof base, "%s", root);
+    else snprintf(base, sizeof base, "%s/samples", store_dir);
+    samples_clear();
+    /* the spec's layout: orations and the top level are one-shots;
+     * nasa and loops are beds. */
+    smp_scan_dir_cat(base, "orations", 0, 2);
+    smp_scan_dir(base, "", 0);
+    smp_scan_dir(base, "nasa", 1);
+    smp_scan_dir(base, "loops", 1);
+    smp_scan_dir_cat(base, "breaks", 0, 3);   /* wf12: the breaks folder */
+    logmsg("samples: bank holds %d file(s) — %d bed(s), %d one-shot(s), %.1f s\n",
+           smp_n, smp_nbeds, smp_nshots, (double)smp_total_frames / SMP_RATE);
+}
+
+void samples_boot_scan(void) { samples_scan(NULL); }
+
+int samples_beds(void) { return smp_nbeds; }
+int samples_oneshots(void) { return smp_nshots; }
+
+static const smp_entry_t *smp_nth(int bed, int idx)
+{
+    for (int i = 0; i < smp_n; i++) {
+        if (smp_bank[i].bed != bed) continue;
+        if (idx-- == 0) return &smp_bank[i];
+    }
+    return NULL;
+}
+
+const char *samples_bed_name(int i)
+{
+    const smp_entry_t *e = smp_nth(1, i);
+    return e ? e->name : "";
+}
+const char *samples_oneshot_name(int i)
+{
+    const smp_entry_t *e = smp_nth(0, i);
+    return e ? e->name : "";
+}
+const int16_t *samples_bed_data(int i, int *len)
+{
+    const smp_entry_t *e = smp_nth(1, i);
+    if (len) *len = e ? e->len : 0;
+    return e ? e->pcm : NULL;
+}
+const int16_t *samples_oneshot_data(int i, int *len)
+{
+    const smp_entry_t *e = smp_nth(0, i);
+    if (len) *len = e ? e->len : 0;
+    return e ? e->pcm : NULL;
+}
+const int16_t *samples_sting_data(int *len)
+{
+    for (int i = 0; i < smp_n; i++)
+        if (smp_bank[i].sting) {
+            if (len) *len = smp_bank[i].len;
+            return smp_bank[i].pcm;
+        }
+    if (len) *len = 0;
+    return NULL;
+}
+/* wf12: category views (breaks / orations), name order as scanned */
+static const smp_entry_t *smp_nth_cat(int cat, int idx)
+{
+    for (int i = 0; i < smp_n; i++) {
+        if (smp_bank[i].cat != cat) continue;
+        if (idx-- == 0) return &smp_bank[i];
+    }
+    return NULL;
+}
+static int smp_count_cat(int cat)
+{
+    int n = 0;
+    for (int i = 0; i < smp_n; i++) if (smp_bank[i].cat == cat) n++;
+    return n;
+}
+int samples_breaks(void) { return smp_count_cat(3); }
+const char *samples_break_name(int i)
+{
+    const smp_entry_t *e = smp_nth_cat(3, i);
+    return e ? e->name : "";
+}
+const int16_t *samples_break_data(int i, int *len)
+{
+    const smp_entry_t *e = smp_nth_cat(3, i);
+    if (len) *len = e ? e->len : 0;
+    return e ? e->pcm : NULL;
+}
+int samples_orations(void) { return smp_count_cat(2); }
+const char *samples_oration_name(int i)
+{
+    const smp_entry_t *e = smp_nth_cat(2, i);
+    return e ? e->name : "";
+}
+const int16_t *samples_oration_data(int i, int *len)
+{
+    const smp_entry_t *e = smp_nth_cat(2, i);
+    if (len) *len = e ? e->len : 0;
+    return e ? e->pcm : NULL;
+}
+void samples_request_sting(void) { smp_sting_req = 1; }
+int samples_take_sting(void)
+{
+    int r = smp_sting_req;
+    smp_sting_req = 0;
+    return r;
 }
 /* ------------------------------------------------------------- idle (v18) --- */
 /* The idle screensaver: 60 s with no input (no button, stick, or
  * D-pad activity) jumps to the VIS page and auto-cycles the
- * visualisation mode every 30 s (through all 26 modes, wrapping).
+ * visualisation mode every 30 s (through all 44 modes, wrapping).
  * Any input exits idle immediately and returns to the page the user
  * was on (restoring the previous page/mode); while idle-cycling,
  * pressing A still cycles manually (and resets the 30 s cycle
@@ -7947,53 +12710,199 @@ static void render_hooks(void)
  * vis_poll()/hooks_poll(). The firmware page is never changed by
  * idle — idle only switches the host overlay to VIS — so restoring
  * the previous page is just restoring the host overlay state
- * (vis_active/hooks_active/calib_active/vis_mode/hook_sel). If the user was on
- * HOOKS with a hook playing, the hook is stopped when idle fires
- * (hook_select(OFF), as when leaving the page) and resumed on exit.
- * The waking input is swallowed (a screensaver wake, not an action);
- * the next input acts normally. */
-#define IDLE_TIMEOUT_MS 60000u
+ * (vis_active/hooks_active/calib_active/macro_active/dice_active/
+ * vis_mode/hook_sel). The hook keeps playing while idle (v26: it is
+ * a track now, not a page effect — like the MACRO track, idle only
+ * parks its overlay and restores it, and rotation keeps picking a
+ * new hook at each chapter change). The waking input is swallowed
+ * (a screensaver wake, not an action); the next input acts
+ * normally.
+ *
+ * v27: the time-to-idle is a knob now (CALIB page, D-pad U/D):
+ * OFF (the screensaver never kicks in), 30 s, 60 s, 2 min, 5 min,
+ * 10 min. Default 60 s — a fresh v27 behaves exactly like v26.
+ * The choice persists in warp.store2 (OBJ_TIMEOUT, app.h) and is
+ * re-applied at boot before AUTO PLAY starts (idle_timeout_boot,
+ * from main()). The 30 s auto-cycle while idle (IDLE_CYCLE_MS) is
+ * untouched — the knob only sets the time-to-idle. While idle the
+ * VIS is the pure picture: no title row, no info block, no beat
+ * border (render_vis gates all three on !idle_active).
+ * v28: the knob moved to the GLOBAL page, K1 (the LIGHTS knob,
+ * dead on the R36S — no per-key LEDs — made way for it). The
+ * store object, the boot re-apply and the step order are
+ * unchanged; only the control moved. The three helpers the
+ * firmware's knob_turn needs (name/idx/step) are non-static now
+ * so app.c can call them (extern, like genre_lock_on).
+ *
+ * v29e: CYCLE — a toggle on the VIS page (B there; its state
+ * shows in the VIS page's lower strip). CYCLE on (the default)
+ * is exactly the behaviour above; CYCLE off, the screensaver
+ * never auto-cycles: it stays on the picture it entered with
+ * until input wakes it. B joins A as an in-saver stepper (step
+ * by hand, stay in the picture) whether CYCLE is on or off.
+ * The flag persists in the same store record as the timeout
+ * (see the persistence block below). The saver itself stays
+ * FRAMELESS — pure picture, no strip, no text (the v27 rule);
+ * the frame Ian asked for in v29e is on the pages, not here. */
 #define IDLE_CYCLE_MS 30000u
+/* v27: the idle timeout steps (v28: the GLOBAL page K1 knob). The index
+ * is the persisted value; the ms table is the screensaver's. */
+#define IDLE_TIMEOUT_NSTEPS 6
+static const uint32_t idle_timeout_ms_tab[IDLE_TIMEOUT_NSTEPS] = { 0u, 30000u, 60000u, 120000u, 300000u, 600000u };
+static const char *const idle_timeout_name_tab[IDLE_TIMEOUT_NSTEPS] = { "OFF", "30s", "60s", "2min", "5min", "10min" };
+static int idle_timeout_idx = 2;   /* default 60 s (v26 behaviour) */
+static uint32_t idle_timeout_ms_now(void) { return idle_timeout_ms_tab[idle_timeout_idx]; }
+/* v28: non-static — the firmware's GLOBAL K1 knob_turn calls these. */
+const char *idle_timeout_name_now(void) { return idle_timeout_name_tab[idle_timeout_idx]; }
+int idle_timeout_idx_now(void) { return idle_timeout_idx; }
+/* --- persistence: warp.store2 (OBJ_TIMEOUT, app.h — added by the
+ * v27 idle-timeout patch, so the object number follows the enum,
+ * not a literal) — the timeout step index.
+ * v29e: the record's first reserved byte now carries the VIS
+ * CYCLE flag (cycle_off): whether the idle screensaver may
+ * auto-cycle the picture. It is stored INVERTED (0 = cycle on)
+ * so a v29d record — which wrote zeros there — loads with CYCLE
+ * ON, exactly the v29d behaviour; the timeout index is untouched
+ * by the change, so migration is free in both directions. --- */
+#define IDLE_TIMEOUT_STORE_OBJ OBJ_TIMEOUT
+typedef struct { uint8_t idx, cycle_off, reserved[2]; } idle_timeout_store_t;
+static int vis_cycle = 1;   /* v29e: CYCLE on at boot (v29d behaviour) unless the store says off */
+static int idle_timeout_store_pack(uint8_t idx, uint8_t cycle_off, idle_timeout_store_t *st)
+{
+    if (!st || idx >= IDLE_TIMEOUT_NSTEPS) return -1;
+    st->idx = idx;
+    st->cycle_off = cycle_off ? 1 : 0;
+    st->reserved[0] = st->reserved[1] = 0;
+    return 0;
+}
+static int idle_timeout_store_unpack(const idle_timeout_store_t *st, size_t n, int *idx, int *cycle_off)
+{
+    if (!st || n != sizeof(idle_timeout_store_t) || st->idx >= IDLE_TIMEOUT_NSTEPS) return -1;
+    if (idx) *idx = st->idx;
+    if (cycle_off) *cycle_off = st->cycle_off ? 1 : 0;
+    return 0;
+}
+static void idle_timeout_save(void)
+{
+    idle_timeout_store_t st;
+    if (idle_timeout_store_pack((uint8_t)idle_timeout_idx, (uint8_t)!vis_cycle, &st) != 0) return;
+    if (plat_store_save(IDLE_TIMEOUT_STORE_OBJ, &st, sizeof st) == 0)
+        logmsg("idle: saved timeout %s, cycle %s\n", idle_timeout_name_now(),
+               vis_cycle ? "on" : "off");
+}
+static int idle_timeout_load_saved(int *idx, int *cycle_off)
+{
+    idle_timeout_store_t st;
+    int n = plat_store_load(IDLE_TIMEOUT_STORE_OBJ, &st, sizeof st);
+    if (n != (int)sizeof st) return -1;
+    return idle_timeout_store_unpack(&st, (size_t)n, idx, cycle_off);
+}
+/* Boot: re-apply the stored timeout (and the CYCLE flag), if any
+ * (called from main(), after app_init, so it lands before AUTO
+ * PLAY's default start). */
+static void idle_timeout_boot(void)
+{
+    int idx = 2, cycle_off = 0;
+    if (idle_timeout_load_saved(&idx, &cycle_off) != 0) return;
+    idle_timeout_idx = idx;
+    vis_cycle = !cycle_off;
+    logmsg("idle: restored timeout %s, cycle %s\n", idle_timeout_name_now(),
+           vis_cycle ? "on" : "off");
+}
+/* v29e: the VIS CYCLE toggle (B on the VIS page; the state shows
+ * in the VIS page's lower strip). CYCLE on = v29d behaviour (the
+ * screensaver auto-cycles every 30 s); off = the screensaver
+ * stays on the picture it entered with, indefinitely. Stepping by
+ * hand (A or B in the saver) works either way. */
+static int vis_cycle_on(void) { return vis_cycle; }
+static void vis_cycle_toggle(void)
+{
+    vis_cycle = !vis_cycle;
+    idle_timeout_save();
+    logmsg("vis: CYCLE %s (the screensaver %s)\n", vis_cycle ? "ON" : "OFF",
+           vis_cycle ? "auto-cycles every 30 s" : "holds one picture");
+}
+/* Set by index (clamped — the script "timeout:N" path); a change
+ * saves at once, so it survives the next boot. */
+static void idle_timeout_set_idx(int i)
+{
+    if (i < 0) i = 0;
+    if (i >= IDLE_TIMEOUT_NSTEPS) i = IDLE_TIMEOUT_NSTEPS - 1;
+    if (i == idle_timeout_idx) return;
+    idle_timeout_idx = i;
+    idle_timeout_save();
+    logmsg("idle: timeout set to %s\n", idle_timeout_name_now());
+}
+/* Step the knob (wrapping, like the HOOKS/GENRE lists) — the GLOBAL
+ * page's K1 path (v27: CALIB D-pad U/D; v28: the knob moved). */
+void idle_timeout_step(int d)
+{
+    int i = idle_timeout_idx + d;
+    if (i < 0) i += IDLE_TIMEOUT_NSTEPS;
+    if (i >= IDLE_TIMEOUT_NSTEPS) i -= IDLE_TIMEOUT_NSTEPS;
+    idle_timeout_set_idx(i);
+}
 static int idle_active;
 static uint32_t idle_last_input_ms;
 static uint32_t idle_next_cycle_ms;
-static int idle_prev_vis, idle_prev_hooks, idle_prev_calib, idle_prev_mode, idle_prev_hook;
+static int idle_prev_vis, idle_prev_hooks, idle_prev_calib, idle_prev_macro, idle_prev_dice, idle_prev_mode;
 static void idle_note_input(void) { idle_last_input_ms = now_ms; }
 static void idle_enter(void)
 {
     idle_prev_vis = vis_active;
     idle_prev_hooks = hooks_active;
     idle_prev_calib = calib_active;
+    idle_prev_macro = macro_active;   /* v24-p1: park the MACRO overlay (the track keeps playing) */
+    idle_prev_dice = dice_active;
     idle_prev_mode = vis_mode;
-    idle_prev_hook = hook_sel;
-    if (hooks_active) hook_select(HOOK_OFF);   /* stops the hook, as leaving the page does */
     hooks_active = 0;
     calib_active = 0;
+    macro_active = 0;
+    dice_active = 0;
     vis_active = 1;
+    /* v28: anchor the VIS to the page it entered from. vis_poll
+     * closes VIS when the firmware page differs from
+     * vis_enter_page, and only vis_open sets that — without this
+     * the idle VIS is closed on the next frame whenever idle
+     * enters from any page but MAIN or VIS (the v28 proof caught
+     * it: entering idle from GLOBAL logged the screensaver on,
+     * then "VIS page off" one line later, and the end-of-run PPM
+     * showed GLOBAL instead of the VIS). */
+    vis_enter_page = r36s_page_now();
     idle_active = 1;
     idle_next_cycle_ms = now_ms + IDLE_CYCLE_MS;
     live_dirty = 1;
-    logmsg("idle: 60 s no input — screensaver on (VIS, cycling every 30 s)\n");
+    logmsg("idle: %u s no input — screensaver on (VIS, cycling every 30 s)\n",
+           (unsigned)(idle_timeout_ms_now() / 1000u));
 }
 static void idle_exit(void)
 {
+    vis_steer_lx = vis_steer_ly = vis_steer_rx = vis_steer_ry = 0.0f;   /* VIS rollout: steering dies with idle */
     vis_active = idle_prev_vis;
     hooks_active = idle_prev_hooks;
     calib_active = idle_prev_calib;
+    macro_active = idle_prev_macro;   /* v24-p1: restore the MACRO overlay */
+    dice_active = idle_prev_dice;
     vis_mode = idle_prev_mode;
     idle_active = 0;
-    if (idle_prev_hooks && idle_prev_hook != HOOK_OFF)
-        hook_select(idle_prev_hook);   /* resume the hook that was playing */
     live_dirty = 1;
     logmsg("idle: input — screensaver off, back to %s\n",
-           idle_prev_calib ? "CALIB" : idle_prev_hooks ? "HOOKS" : idle_prev_vis ? "VIS" : r36s_page_name());
+           idle_prev_calib ? "CALIB" : idle_prev_macro ? "MACRO" : idle_prev_dice ? "DICE" : idle_prev_hooks ? "HOOKS" : idle_prev_vis ? "VIS" : r36s_page_name());
 }
 static void idle_poll(uint32_t now)
 {
     if (!idle_active) {
-        if ((int32_t)(now - idle_last_input_ms) >= (int32_t)IDLE_TIMEOUT_MS)
+        uint32_t to = idle_timeout_ms_now();
+        if (to && (int32_t)(now - idle_last_input_ms) >= (int32_t)to)
             idle_enter();
     } else if ((int32_t)(now - idle_next_cycle_ms) >= 0) {
+        /* v29e: CYCLE off — the picture holds indefinitely; keep
+         * pushing the deadline forward so turning CYCLE back on
+         * resumes with a fresh 30 s, never an instant jump. */
+        if (!vis_cycle) {
+            idle_next_cycle_ms = now + IDLE_CYCLE_MS;
+            return;
+        }
         vis_mode_cycle();
         idle_next_cycle_ms = now + IDLE_CYCLE_MS;
         logmsg("idle: auto-cycle to %s\n", vis_mode_names[vis_mode]);
@@ -8006,12 +12915,40 @@ static int idle_on_input(int code, int press)
 {
     if (!idle_active) { idle_note_input(); return 0; }
     if (code == BTN_SOUTH) {
-        /* A while idle: cycle the VIS mode manually and reset the
-         * 30 s cycle timer; stay idle. The release is ignored. */
+        /* wf12 s8: A while idle fires a MELD PULSE on demand (the
+         * same trigger path as a phrase cut — vis_meld_probe_fire
+         * wraps vis_meld_trigger) and stays in the picture; the
+         * mode does NOT change (mode stepping is D-pad L/R and B
+         * now). Resets the 30 s cycle timer. The release is
+         * ignored. (Pre-WF12, A cycled the mode; that job moved.) */
+        if (press) {
+            vis_meld_probe_fire(0.55f);
+            idle_next_cycle_ms = now_ms + IDLE_CYCLE_MS;
+            logmsg("idle: A — meld pulse (mode %s held)\n", vis_mode_names[vis_mode]);
+        }
+        return 1;
+    }
+    if (code == BTN_DPAD_LEFT || code == BTN_DPAD_RIGHT) {
+        /* wf12 s8: D-pad L/R steps the VIS mode (prev/next of the
+         * 11) WITHOUT leaving fullscreen VIS. U/D keep exiting,
+         * as before — they fall through to the wake below. */
+        if (press) {
+            vis_mode_step(code == BTN_DPAD_RIGHT ? +1 : -1);
+            idle_next_cycle_ms = now_ms + IDLE_CYCLE_MS;
+            logmsg("idle: D-pad — step to %s, staying in VIS\n", vis_mode_names[vis_mode]);
+        }
+        return 1;
+    }
+    if (code == BTN_EAST) {
+        /* v29e: B while idle: step to the next VIS mode by hand
+         * and stay in the picture — the second input that never
+         * wakes the saver. Works whether CYCLE is on or off
+         * (stepping by hand is always allowed); like A, it resets
+         * the 30 s cycle timer. The release is ignored. */
         if (press) {
             vis_mode_cycle();
             idle_next_cycle_ms = now_ms + IDLE_CYCLE_MS;
-            logmsg("idle: A — manual cycle to %s\n", vis_mode_names[vis_mode]);
+            logmsg("idle: B — manual step to %s\n", vis_mode_names[vis_mode]);
         }
         return 1;
     }
@@ -8027,8 +12964,9 @@ static int idle_on_input(int code, int press)
  * if START emits something other than BTN_START, the log shows it
  * here instead of a silent nothing.
  *
- * Reach: the page cycle, one SELECT step past HOOKS (GLOBAL -> VIS
- * -> HOOKS -> CALIB); D-pad left from CALIB goes back to HOOKS, and
+ * Reach: the page cycle, one SELECT step past VIS (GLOBAL -> VIS
+ * -> CALIB; max2frames: the HOOKS page that sat between them is
+ * gone); D-pad left from CALIB goes back to VIS, and
  * any firmware page change closes it (calib_poll, after every
  * app_frame — the same host-page pattern as VIS/HOOKS). It never
  * interferes with normal play: the recorders only watch (they log,
@@ -8164,7 +13102,7 @@ static void calib_open(void)
     calib_active = 1;
     calib_enter_page = r36s_page_now();
     live_dirty = 1;
-    logmsg("calib: CALIB page on (SELECT right past HOOKS)\n");
+    logmsg("calib: CALIB page on (SELECT right past VIS)\n");
 }
 static void calib_close(void)
 {
@@ -8186,57 +13124,82 @@ static void calib_clear(void)
     live_dirty = 1;
     logmsg("calib: event list cleared\n");
 }
+/* v28: CALIB no longer consumes D-pad U/D — the idle timeout knob
+ * moved to the GLOBAL page, K1 (v27: it lived here). Returns 0
+ * always, so the turn falls through to the firmware PRESET encoder
+ * (the world), as it did before v27. Kept (rather than deleted
+ * from the ev_key chain) as the page's extension point. */
+static int calib_cycle_enc(int d)
+{
+    (void)d;
+    return 0;
+}
 static void render_calib(void)
 {
-    frect(0, 0, 640, 480, 0x0000);
+    frect(0, 0, 640, 480, r36s_vis_part_col(1, 14));   /* v32: the theme's list plate. v38 (F5): the no-plate fallback is the dim part colour, like the other three host pages (it was plain black) */
+    hostpage_frame();   /* v38 (F5): the framed field, as the firmware pages have */
     /* title row: CALIB + the world name in the firmware's rainbow,
-     * beat count at the right (the VIS/HOOKS chrome). */
+     * beat count at the right (the VIS/HOOKS chrome).
+     * max2frames: the HEADER FRAME (4,4,464,54). */
+    frm_push_clip(4, 4, 464, 54);
     ftext(8, 6, 2, C_TEXT, "CALIB");
     {
         int mx = 8 + ftext_w("CALIB", 2) + 8;
+        ftext(mx, 6, 2, C_DIMT, page_pos_text());   /* v29d: the page-cycle position */
+        mx += ftext_w(page_pos_text(), 2) + 8;
         const char *w = ps_world_name(ps_world_now());
         for (int i = 0; w[i]; i++, mx += 8)
             ftext(mx, 6, 2, r36s_vis_world_col(i), (char[]){ w[i], 0 });
     }
+    el_beat_readout(468, 6);   /* max2frames: the shared BEAT element */
+    ftext(8, 44, 2, C_DIMT, "BUTTON / AXIS DIAGNOSTIC - EVENTS LOGGED");   /* v35: size 2 (was 1); max2tess: shortened to end left of the mini-viz strip */
+    frm_pop();
+    /* max2frames: the EVENTS FRAME (4,58,462,224) — the list is
+     * clipped at the preview frame's edge, as every frame is. */
+    frm_push_clip_box(4, 58, 462, 224);   /* v38 (F5): the event list's frame (rows end at 274) */
+    /* the event list. v36: size 2 (was size 1 at pitch 12) — the
+     * window shows the most recent 11 events (the log's tail is
+     * the diagnostic value; HELD owns y 292, so 11 rows at pitch
+     * 20 from 64 end at 284). The store still holds 18. */
     {
-        char beat[24];
-        snprintf(beat, sizeof beat, "BEAT %u", (unsigned)(r36s_beat_tick() / 24u));
-        ftext(640 - 8 - ftext_w(beat, 2), 6, 2, C_DIMT, beat);
-    }
-    ftext(8, 44, 1, C_DIMT, "BUTTON / AXIS DIAGNOSTIC - EVERY EVENT IS LOGGED (fsync)");
-    /* the event list, oldest at the top. */
-    for (int i = 0; i < calib_nev; i++) {
-        char buf[96];
-        struct calib_ev *e = &calib_evs[i];
-        if (!e->is_abs) {
-            /* a key event */
-            const char *n = calib_key_name(e->code);
-            if (n) snprintf(buf, sizeof buf, "%6u  %-10s %s", (unsigned)e->ms, n, e->value ? "PRESS" : "RELEASE");
-            else snprintf(buf, sizeof buf, "%6u  0x%03x      %s", (unsigned)e->ms, e->code, e->value ? "PRESS" : "RELEASE");
-        } else {
-            const char *n = calib_axis_name(e->code);
-            int centre = e->have ? (e->mn + e->mx) / 2 : 0;
-            snprintf(buf, sizeof buf, "%6u  %-3s %5d  (%d..%d c%d) %s", (unsigned)e->ms,
-                     n ? n : "ABS", e->value, e->mn, e->mx, centre,
-                     e->state == 0 ? "REST" : e->state == 1 ? "+" : "-");
+        int first = calib_nev > 11 ? calib_nev - 11 : 0;
+        for (int i = first; i < calib_nev; i++) {
+            char buf[96];
+            struct calib_ev *e = &calib_evs[i];
+            if (!e->is_abs) {
+                /* a key event */
+                const char *n = calib_key_name(e->code);
+                if (n) snprintf(buf, sizeof buf, "%6u  %-10s %s", (unsigned)e->ms, n, e->value ? "PRESS" : "RELEASE");
+                else snprintf(buf, sizeof buf, "%6u  0x%03x      %s", (unsigned)e->ms, e->code, e->value ? "PRESS" : "RELEASE");
+            } else {
+                const char *n = calib_axis_name(e->code);
+                int centre = e->have ? (e->mn + e->mx) / 2 : 0;
+                snprintf(buf, sizeof buf, "%6u  %-3s %5d  (%d..%d c%d) %s", (unsigned)e->ms,
+                         n ? n : "ABS", e->value, e->mn, e->mx, centre,
+                         e->state == 0 ? "REST" : e->state == 1 ? "+" : "-");
+            }
+            ftext(8, 64 + (i - first) * 20, 2, C_TEXT, buf);
         }
-        ftext(8, 64 + i * 12, 1, C_TEXT, buf);
     }
+    frm_pop();
+    /* max2frames: the STATUS FRAME (4,286,632,94) — full width,
+     * below the preview's bottom edge. */
+    frm_push_clip_box(4, 286, 632, 94);   /* v38 (F5): the held/axes/status block's frame (status ends at 378) */
     /* held keys, then the live axis readout (LX/LY/RX/RY; Z/RZ are
      * the fallback when a layout reports the right stick there). */
     {
         char buf[96];
         int x = 8;
-        ftext(8, 292, 1, C_DIMT, "HELD:");
+        ftext(8, 292, 2, C_DIMT, "HELD:");   /* v35: size 2 (was 1) */
         if (!calib_nheld) {
-            ftext(8 + ftext_w("HELD: ", 1), 292, 1, C_TEXT, "(none)");
+            ftext(8 + ftext_w("HELD: ", 2), 292, 2, C_TEXT, "(none)");
         } else {
             for (int i = 0; i < calib_nheld; i++) {
                 const char *n = calib_key_name(calib_held_code[i]);
                 if (n) snprintf(buf, sizeof buf, "%s ", n);
                 else snprintf(buf, sizeof buf, "0x%03x ", calib_held_code[i]);
-                ftext(x + ftext_w("HELD: ", 1), 292, 1, C_TEXT, buf);
-                x += ftext_w(buf, 1);
+                ftext(x + ftext_w("HELD: ", 2), 292, 2, C_TEXT, buf);
+                x += ftext_w(buf, 2);
             }
         }
     }
@@ -8255,16 +13218,28 @@ static void render_calib(void)
                          calib_ax_state[i] == 0 ? "REST" : calib_ax_state[i] == 1 ? "+" : "-");
             else
                 snprintf(buf, sizeof buf, "%s -----  (no events yet)", ax_name[a]);
-            ftext(8, 308 + a * 12, 1, C_TEXT, buf);
+            ftext(8, 306 + a * 14, 2, C_TEXT, buf);   /* v35: size 2, pitch 14 (was size 1 at 308 + a*12) */
         }
     }
-    /* v20: play/pause state indicator, above the footer. */
-    play_ind_draw(8, 432, 1);
-    ftext(8, 448, 1, C_DIMT, "D-PAD L/R PAGE   A CLEAR   START+SEL 2x QUIT");   /* v20: two-step quit — press twice */
+    /* v20: play/pause state indicator. v29e: the status row moved
+     * up (432 -> 368) — the unified knob strip owns the bottom
+     * band now; the axes end at ~352, so 368 sits clear of both. */
+    play_ind_draw(8, 368, 2);   /* v36: size 2 (was 1) */
+    /* v24: the genre, right of the play indicator. */
+    genre_status_draw(8 + 8 + ftext_w("PLAYING", 2) + 16, 368, 2);   /* v36: size 2 (was 1) */
+    /* v26: the selected hook, after the genre — x 288 is clear of the longest genre ("GENRE INDUSTRIAL TECHNO*" ends ~272 at size 2) and the longest hook ends ~512. */
+    hook_status_draw(288, 368, 2, 0);   /* v36: size 2 (was 1) */
+    frm_pop();
+    frm_push_clip(4, 442, 632, 13);   /* max2frames: the HINT FRAME */
+    ftext(8, 448, 2, C_DIMT, "D-PAD L/R PAGE   A CLEAR   START+SEL 2x QUIT");   /* v35: size 2 (was 1). v20: two-step quit — press twice (v28: the v27 D-PAD U/D TIMEOUT text is gone — the timeout knob moved to GLOBAL K1) */
+    frm_pop();
+    el_knob_strip();   /* v29e: the frame */
     /* v23: credit line — the CALIB page has the room. Deliberate:
-     * do not remove in the name scrub (see RELEASE-v23.md). */
+     * do not remove in the name scrub (see RELEASE-v23.md).
      * (The 3x5 font has no '&', so this reads "and".) */
-    ftext(8, 464, 1, C_HELD, "WARP - built by Ian and Indigo");
+    frm_push_clip(4, 456, 632, 20);   /* max2frames: the CREDIT FRAME */
+    ftext(8, 462, 2, C_HELD, "WARP - built by Ian and Indigo");   /* v35: size 2 at 462 (was size 1 at 464) */
+    frm_pop();
 }
 /* -------------------------------------------------------- midi (v19) --- */
 /* USB MIDI clock out: the port sends MIDI clock (0xF8, 24 ppq) so
@@ -8462,6 +13437,4655 @@ static void midi_clock_close(void)
     if (midi_fd >= 0) { close(midi_fd); midi_fd = -1; }
     if (midi_file) { fclose(midi_file); midi_file = NULL; }
     logmsg("midi: clock off — %u ticks sent to %s\n", midi_ticks, midi_out_desc);
+}
+/* ------------------------------------------------------------ GENRE (v24) --- */
+/* Sixty genres, one knob. The first 32 (voice call 2026-12-04 05:48-05:52,
+ * in spoken order), 25 additions ("All of them, please", 05:53) and
+ * 3 combos (Sci-dub plus Industrial techno and Acid techno). The full
+ * spec is genres-prep/GENRES.md (the sixty presets) and
+ * genres-prep/DESIGN.md (the design); this file is the table + the
+ * page + the apply function.
+ *
+ * WHAT A GENRE IS — a preset bundle, not a label: world + global
+ * tempo + root offset + 4 macros + bass shape + line style + the 6
+ * part types + a short list of P_ overrides + BREAKS/BREAK_LEN/
+ * BUILD_LEN + echo + a fit tag (NATIVE/STRETCH/SKETCH) + a
+ * rhythm/feel tag. Applying one:
+ *   1. resets ALL P_ parameters to their PAR defaults (so the knob
+ *      is deterministic — picking any genre from any state gives the
+ *      same result, and the order you pick genres in does not
+ *      matter; without this, a previous genre's overrides would
+ *      leak into the next one),
+ *   2. sets the world (ps_world, from the next bar), the global
+ *      tempo (P_TEMPO = BPM - 136 — all eight worlds are 136, so
+ *      the v19 global tempo is the genre's BPM), the root, the
+ *      macros, the part types, the bass shape and the line style,
+ *   3. applies the genre's P_ overrides (in the table's order —
+ *      an override wins over the macro it names; only GLITCH
+ *      differs from its M line, DETAIL 85 over 80).
+ * What it does NOT touch: master volume, the hook selection and DX7
+ * voice (host layer), the MACRO track (v24 part 1), the VIS mode,
+ * the port's own settings. Those stay as the user had them. OFF
+ * means no genre has been picked — the engine is as the user left
+ * it (selecting OFF changes nothing in the engine).
+ *
+ * THE HONEST LIMIT — the engine is a fixed 4/4 groove (kick on the
+ * beat, bass K-B-B-B, hats on sixteenths, clap on 2 and 4), with no
+ * swing, a Phrygian-only line and no drum-kit system (verified from
+ * app/dsp/psy.c, app/dsp/line.c, app/dsp/psy.h — see DESIGN.md).
+ * 26 of the sixty are SKETCH: the closest the engine gets, tagged
+ * SKETCH on the page with a one-line "needs: ..." note saying
+ * exactly what is missing (half-time + wobble bass for DUBSTEP, a
+ * break + a reese bass for DnB, and so on). They are on the knob,
+ * tagged, because the spec keeps them on the knob — but they are not the genre,
+ * and the page says so. They need the v26+ rhythm-pattern layer +
+ * swing + scale selector + new voices; when that lands, the table
+ * is the only thing that changes.
+ *
+ * v36 — THE LAYER LANDED. Every genre now also carries (below,
+ * genre_gram / genre_pal): a RHYTHM GRAMMAR in the engine (16th
+ * masks for kick/hats/clap/bass, swing on the tick grid, drum
+ * weight none/light/full, a 12-against-16 polyrhythm switch,
+ * openness, per-16th bass offsets — psy.c's ps_grammar), and a
+ * VOICE PALETTE of weighted preferences from the full bank, never
+ * fences — drawn onto the tracks by the DICE re-roll only (v38,
+ * audit F7: a hand pick applies the grammar and preserves the
+ * performer's engines; v36 drew on every pick). The fixed 4/4
+ * groove above is now only the DEFAULT (genre OFF): two-step
+ * skips, breakbeat and DnB kick in their own places, jazz swings
+ * and walks, ambient and classical play with no drums at all.
+ * What remains of the old limit: the line is still Phrygian-only
+ * (no scale selector), and the SKETCH tags still stand where a
+ * genre wants more than grammar + palette (a true wobble LFO, a
+ * chopped break) — the page still says so.
+ *
+ * THE PAGE — GENRE is a host-owned page, following the HOOKS
+ * pattern (part_hooks.c): a scrollable list, 8 rows visible, the
+ * selected row in red, the window follows the selection, a "ROWS
+ * a-b OF 61" readout plus ^/v markers. 61 rows: OFF + the 60, in
+ * family cycle order (PSY 7, TECHNO 8, DANCE 8, DARK 7, BASS 10,
+ * DUB 4, ROCK 4, GROOVE 6, FEEL 6 — within a family, the first-pick
+ * genres first in spoken order, then the additions in the order named,
+ * then the combos). D-pad U/D cycles with wrap and applies the
+ * genre immediately (from the next bar for the world; parameters at
+ * once). L1/R1 jump by family (next/previous family's first genre).
+ * A toggles GENRE-LOCK (default ON). D-pad L/R is the page
+ * (SELECT encoder), as everywhere. A firmware page change closes
+ * it, as with VIS/HOOKS/CALIB — but leaving the page does NOT
+ * un-apply the genre (unlike a hook, which stops): the preset
+ * stays in the engine until another genre is picked or the user
+ * steers the knobs.
+ *
+ * PAGE ORDER — the genres DESIGN.md puts GENRE after HOOKS, but
+ * that would move CALIB and break its 19-D-pad-rights position
+ * from a fresh launch (the CALIB directions in the README and the
+ * v23 proof depend on it). The coordinator's decision: GENRE goes
+ * AFTER DICE instead. Final page order: GLOBAL -> VIS -> HOOKS ->
+ * CALIB -> MACRO -> DICE -> GENRE (CALIB 19 D-pad rights, MACRO
+ * 20, DICE 21, GENRE 22). MACRO/DICE are part 1's pages and do not
+ * exist in this copy, so here GENRE is appended at the end of the
+ * page list (GLOBAL -> VIS -> HOOKS -> CALIB -> GENRE, 20 D-pad
+ * rights); the coordinator places it after DICE at merge. This
+ * file uses only the symbolic page state (genre_active), never a
+ * numeric page index, so the move is a one-line change in
+ * hostpage_select_enc (part_hooks.c).
+ *
+ * GENRE-LOCK — A on the GENRE page, default ON. With the lock on,
+ * AUTO PLAY chapters stay in the genre: the chapter generator
+ * draws its world from the genre's world plus the two neighbouring
+ * worlds, keeps the genre's macros as the chapter's macro base (within
+ * +/-15), and keeps the chapter's key near the genre's root
+ * (+/-2). The tempo is never the genre's: every chapter inherits
+ * the set's tempo (au.base), which is the global BPM and moves only
+ * when the TEMPO knob turns. With it off, chapters roam exactly as
+ * today and the genre is only the starting point. The constraint lives in
+ * app/auto.h (patches/genre-lock.patch — the vendored firmware
+ * stays pristine apart from patches, as with the v19 tempo patch):
+ * au_plan reads the genre_lock_* globals below, and
+ * au_genre_apply() moves a running set onto a genre picked
+ * mid-set (macro glide values; with the lock on, the
+ * current chapter's macros too). The hook key still wins over the
+ * genre's root while a hook is selected (part 2's key-following);
+ * the genre's root returns when the hook is deselected.
+ *
+ * MODIFIED FLAG — if the user changes the world, macros or
+ * root after picking a genre, the display gains a "*": "GENRE DARK
+ * PSY*". The parameters stay exactly as edited — no snap-back.
+ * Re-selecting the genre re-applies it cleanly. With AUTO PLAY
+ * off the comparison is exact (world, macros, root against
+ * the applied bundle). The tempo is not part of the comparison:
+ * it is the global BPM, the user's, and a genre never sets it.
+ * With AUTO PLAY on and the lock off, the
+ * flag is set at the first chapter change (the engine has moved on
+ * from the preset, as DESIGN.md says). With AUTO PLAY on and the
+ * lock on, no flagging: the chapters stay in-genre by
+ * construction, and a hand change is the hand's for AU_HOLD bars
+ * then glides back — transient by design.
+ *
+ * PERSISTENCE — the genre index plus the GENRE-LOCK state are
+ * saved in the settings store (plat_store_save, object OBJ_GENRE
+ * = warp.store2 — the enum lives in app.h, added by the same
+ * genre-lock patch) and re-applied on boot (genre_boot, from
+ * main(), after app_init).
+ *
+ * ECHO-TIME FLOOR — the echo buffer (ECHO_N 20480 samples =
+ * 0.464 s) fits a TIME only when the BPM is at least the TIME's
+ * floor (3/16 needs BPM >= 97, 1/4T >= 86, 1/8 >= 65, 3/32 >= 48).
+ * The floor is validated at runtime against the current global
+ * BPM (genre_echo_time_fit, v25): a genre's TIME that needs a
+ * higher BPM than the global one falls back to the longest TIME
+ * that fits, and the fallback is logged. The table is still built
+ * so every genre's TIME fits its own design BPM (3/16 needs
+ * BPM >= 97, and the slowest genre in the sixty is DOOM METAL
+ * (65 BPM), which uses 3/32 only). The engine also clamps an
+ * over-long echo time to the buffer (psy.c: fm_minf(..., ECHO_N - 2)),
+ * so an over-long time would degrade gracefully, never misbehave.
+ * A genre with no echo override keeps the PAR defaults (FB 42,
+ * TIME 3/16, LEVEL 50) — the fallback covers it too when the
+ * global BPM is below 97. The unit tests check the whole table
+ * against the floors, and the fallback at several global BPMs.
+ */
+
+/* part-type indices (TYPE_NAME in app/dsp/psy.c, 0-based per part) */
+#define GTK_SOLID 0
+#define GTK_HARD 1
+#define GTK_KNOCK 2
+#define GTK_ZIP 3
+#define GTK_CRACK 4
+#define GTB_ROUND 0
+#define GTB_BITTEN 1
+#define GTB_METAL 2
+#define GTB_HOLLOW 3
+#define GTB_SNAP 4
+#define GTB_NASAL 5
+#define GTL_ACID 0
+#define GTL_GLASS 1
+#define GTL_GROWL 2
+#define GTL_REED 3
+#define GTL_BEND 4
+#define GTL_CRUSH 5
+#define GTP_HISS 0
+#define GTP_TIN 1
+#define GTP_TICK 2
+#define GTP_GRIT 3
+#define GTP_SEED 4
+#define GTE_ALIVE 0
+#define GTE_METAL 1
+#define GTE_LIQUID 2
+#define GTE_SHARD 3
+#define GTE_GHOST 4
+#define GTE_RATCHET 5
+#define GTA_MIST 0
+#define GTA_CHIME 1
+#define GTA_DRONE 2
+#define GTA_GRAIN 3
+#define GTA_PULSE 4
+/* bass shapes (PS_SHAPE_* in psy.h) and line styles (LS_* in
+ * app/dsp/line.c: 0 AUTO, 1 SPARSE, 2 RIFF — the enum is not in
+ * psy.h, so the numbers are spelled out here). */
+#define GSH_AUTO PS_SHAPE_AUTO
+#define GSH_ROLL PS_SHAPE_ROLL
+#define GSH_GALLOP PS_SHAPE_GALLOP
+#define GSH_OFF PS_SHAPE_OFF
+#define GLS_AUTO 0
+#define GLS_SPARSE 1
+#define GLS_RIFF 2
+/* echo times (P_ECHO_TIME: ECHO_TIME_NAME in psy.c) and the
+ * BREAK_LEN / BUILD_LEN codes (BREAK_BARS / BUILD_BARS in psy.c). */
+#define GET_3_16 0
+#define GET_1_8 1
+#define GET_1_4T 2
+#define GET_3_32 3
+#define GBL_WORLD 0
+#define GBL_4 1
+#define GBL_8 2
+#define GBL_16 3
+#define GBL_32 4
+#define GBD_2 0
+#define GBD_4 1
+#define GBD_8 2
+
+enum { GEN_FAM_PSY, GEN_FAM_TECHNO, GEN_FAM_DANCE, GEN_FAM_DARK, GEN_FAM_BASS,
+       GEN_FAM_DUB, GEN_FAM_ROCK, GEN_FAM_GROOVE, GEN_FAM_FEEL, GEN_FAM_N };
+enum { GEN_FIT_NATIVE, GEN_FIT_STRETCH, GEN_FIT_SKETCH };
+enum { GEN_TAG_RHYTHM, GEN_TAG_FEEL };
+#define GENRE_OFF 0
+#define GENRE_N 61   /* OFF + 60 */
+#define GENRE_ROWS_VISIBLE 7   /* v29e: 7, not 8 — the unified knob strip owns the bottom band; the detail/info block below moved up one row */
+
+typedef struct { int8_t p; int16_t v; } genre_ov_t;
+#define OV(p, v) { (p), (v) }
+#define OV_END { -1, 0 }
+typedef struct {
+    const char *name;     /* page + script name (no commas — the script parser splits on them) */
+    uint8_t family;       /* GEN_FAM_* */
+    uint8_t fit;          /* GEN_FIT_* */
+    uint8_t tag;          /* GEN_TAG_* */
+    uint8_t world;        /* 0..7 (W0 MIRE FM .. W7 QUICKSILVER) */
+    uint8_t bpm;          /* 50..250 — the genre's design tempo (reference only, never applied: the music plays at the global BPM) */
+    int8_t root;          /* P_ROOT offset, -5..+6 */
+    uint8_t mac[4];       /* Energy / Detail / Dark / Drift, 0..100 */
+    uint8_t shape;        /* PS_SHAPE_* */
+    uint8_t style;        /* GLS_* */
+    uint8_t type[6];      /* K/B/L/P/E/A — indices into TYPE_NAME per part */
+    genre_ov_t ov[10];    /* P_ overrides, terminated by OV_END */
+    uint8_t brk;          /* P_BREAKS, 0..100 */
+    uint8_t brk_len;      /* P_BREAK_LEN code (GBL_*) */
+    uint8_t bld_len;      /* P_BUILD_LEN code (GBD_*) */
+    const char *needs;    /* SKETCH only: what is missing (NULL otherwise) */
+} genre_def_t;
+/* One row per genre, in family cycle order. The field order is:
+ * name, family, fit, tag, world, bpm, root, E, D, Dk, Dr, shape,
+ * style, K, B, L, P, E, A, breaks, break_len, build_len, needs,
+ * then the P_ overrides. Every value is from GENRES.md, transcribed
+ * verbatim — the unit tests check the ranges and the echo floors,
+ * and the headless proof logs the applied values per genre. */
+#define GROW(nm, fam, fit, tag, w, bpm, r, e, d, dk, dr, bs, ls, k, b, l, p, ev, a, brk, brkl, bldl, needs, ...) \
+    { nm, fam, fit, tag, w, bpm, r, { e, d, dk, dr }, bs, ls, { k, b, l, p, ev, a }, { __VA_ARGS__ }, brk, brkl, bldl, needs }
+static const genre_def_t genre_defs[GENRE_N] = {
+    { "OFF", GEN_FAM_PSY, GEN_FIT_NATIVE, GEN_TAG_RHYTHM, 2, 136, 0, { 50, 50, 50, 50 },
+      GSH_AUTO, GLS_AUTO, { GTK_SOLID, GTB_ROUND, GTL_ACID, GTP_HISS, GTE_ALIVE, GTA_MIST },
+      { OV_END }, 50, GBL_WORLD, GBD_4, NULL },
+    /* --- PSY (7): the engine's home, all additions. --- */
+    GROW("PSYTRANCE", GEN_FAM_PSY, GEN_FIT_NATIVE, GEN_TAG_RHYTHM, 2, 145, 0, 65, 60, 55, 55,
+         GSH_ROLL, GLS_AUTO, GTK_SOLID, GTB_ROUND, GTL_ACID, GTP_HISS, GTE_ALIVE, GTA_MIST,
+         50, GBL_16, GBD_4, NULL,
+         OV(P_BASS_DRIVE, 60), OV(P_LINE_DENSITY, 60), OV(P_EV_DENSITY, 55), OV(P_KICK_PUNCH, 65),
+         OV(P_ECHO_FB, 60), OV(P_ECHO_TIME, GET_3_16), OV(P_ECHO_LEVEL, 60), OV_END),
+    GROW("GOA", GEN_FAM_PSY, GEN_FIT_NATIVE, GEN_TAG_RHYTHM, 2, 144, 1, 65, 55, 50, 55,
+         GSH_ROLL, GLS_AUTO, GTK_SOLID, GTB_ROUND, GTL_REED, GTP_HISS, GTE_GHOST, GTA_CHIME,
+         55, GBL_16, GBD_8, NULL,
+         OV(P_ATMOS_COLOUR, 70), OV(P_LINE_RANGE, 70), OV(P_EV_SPREAD, 65),
+         OV(P_ECHO_FB, 70), OV(P_ECHO_TIME, GET_3_16), OV(P_ECHO_LEVEL, 70), OV_END),
+    GROW("FULL-ON", GEN_FAM_PSY, GEN_FIT_NATIVE, GEN_TAG_RHYTHM, 3, 146, 0, 70, 60, 40, 45,
+         GSH_ROLL, GLS_AUTO, GTK_HARD, GTB_BITTEN, GTL_ACID, GTP_TIN, GTE_ALIVE, GTA_CHIME,   /* v39 (audit item 14): shape GALLOP -> ROLL, the full-on bass's actual gait */
+         50, GBL_8, GBD_4, NULL,
+         OV(P_BASS_DRIVE, 60), OV(P_LINE_DENSITY, 60), OV(P_EV_DENSITY, 60), OV(P_KICK_PUNCH, 65),
+         OV(P_ATMOS_LEVEL, 60), OV_END),
+    GROW("DARK PSY", GEN_FAM_PSY, GEN_FIT_NATIVE, GEN_TAG_RHYTHM, 2, 150, 0, 60, 55, 75, 50,
+         GSH_ROLL, GLS_AUTO, GTK_CRACK, GTB_METAL, GTL_ACID, GTP_GRIT, GTE_SHARD, GTA_MIST,
+         50, GBL_WORLD, GBD_4, NULL,
+         OV(P_BASS_DRIVE, 70), OV(P_KICK_DRIVE, 65), OV(P_EV_DENSITY, 65), OV(P_ATMOS_LEVEL, 45),
+         OV(P_ECHO_FB, 55), OV(P_ECHO_TIME, GET_3_16), OV(P_ECHO_LEVEL, 55), OV_END),
+    GROW("HI-TECH", GEN_FAM_PSY, GEN_FIT_NATIVE, GEN_TAG_RHYTHM, 6, 185, 0, 75, 80, 60, 60,   /* v39 (audit item 16): design BPM 176 -> ~185, the genre's actual floor */
+         GSH_ROLL, GLS_RIFF, GTK_CRACK, GTB_METAL, GTL_GLASS, GTP_TIN, GTE_RATCHET, GTA_MIST,
+         50, GBL_8, GBD_4, NULL,
+         OV(P_LINE_DENSITY, 70), OV(P_EV_RUNS, 70), OV(P_BASS_BITE, 70), OV(P_KICK_PUNCH, 70),
+         OV(P_ECHO_FB, 40), OV(P_ECHO_TIME, GET_1_8), OV(P_ECHO_LEVEL, 50), OV_END),
+    GROW("FOREST", GEN_FAM_PSY, GEN_FIT_NATIVE, GEN_TAG_RHYTHM, 1, 148, 0, 55, 60, 80, 70,
+         GSH_ROLL, GLS_AUTO, GTK_KNOCK, GTB_HOLLOW, GTL_GROWL, GTP_SEED, GTE_LIQUID, GTA_DRONE,
+         60, GBL_WORLD, GBD_4, NULL,
+         OV(P_BASS_DRIVE, 60), OV(P_ATMOS_LEVEL, 70), OV(P_EV_DENSITY, 55), OV(P_LINE_SLIDE, 70), OV_END),
+    GROW("PROGRESSIVE PSY", GEN_FAM_PSY, GEN_FIT_NATIVE, GEN_TAG_RHYTHM, 0, 138, 0, 50, 45, 45, 60,
+         GSH_ROLL, GLS_SPARSE, GTK_SOLID, GTB_ROUND, GTL_BEND, GTP_HISS, GTE_ALIVE, GTA_MIST,
+         55, GBL_16, GBD_4, NULL,
+         OV(P_ATMOS_LEVEL, 75), OV(P_LINE_DENSITY, 40), OV(P_EV_DENSITY, 40), OV(P_BASS_LEN, 65),
+         OV(P_ECHO_FB, 65), OV(P_ECHO_TIME, GET_3_16), OV(P_ECHO_LEVEL, 65), OV_END),
+    /* --- TECHNO (8): first picks first, then the additions, then the combos. --- */
+    GROW("PUNK TECHNO", GEN_FAM_TECHNO, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 5, 160, 0, 80, 70, 70, 50,
+         GSH_ROLL, GLS_RIFF, GTK_HARD, GTB_METAL, GTL_CRUSH, GTP_GRIT, GTE_RATCHET, GTA_PULSE,
+         55, GBL_8, GBD_4, NULL,
+         OV(P_KICK_DRIVE, 80), OV(P_BASS_DRIVE, 80), OV(P_EV_RUNS, 65), OV(P_LINE_BITE, 75),
+         OV(P_HAT_TONE, 70), OV_END),
+    GROW("TECHNO", GEN_FAM_TECHNO, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 2, 130, 0, 60, 55, 65, 60,
+         GSH_ROLL, GLS_AUTO, GTK_SOLID, GTB_ROUND, GTL_ACID, GTP_HISS, GTE_GHOST, GTA_DRONE,
+         50, GBL_16, GBD_4, NULL,
+         OV(P_BASS_DRIVE, 60), OV(P_LINE_LEN, 70), OV(P_EV_DENSITY, 40), OV(P_ATMOS_LEVEL, 65),
+         OV(P_ECHO_FB, 70), OV(P_ECHO_TIME, GET_3_16), OV(P_ECHO_LEVEL, 65), OV_END),
+    GROW("HARD TECHNO", GEN_FAM_TECHNO, GEN_FIT_NATIVE, GEN_TAG_RHYTHM, 4, 148, 0, 80, 55, 75, 40,
+         GSH_ROLL, GLS_AUTO, GTK_HARD, GTB_METAL, GTL_CRUSH, GTP_GRIT, GTE_SHARD, GTA_MIST,
+         50, GBL_8, GBD_4, NULL,
+         OV(P_KICK_DRIVE, 80), OV(P_BASS_DRIVE, 80), OV(P_HAT_TONE, 70), OV(P_EV_DENSITY, 70),
+         OV(P_CLAP, 70), OV_END),
+    GROW("DETROIT", GEN_FAM_TECHNO, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 0, 128, 0, 55, 50, 50, 65,
+         GSH_OFF, GLS_SPARSE, GTK_SOLID, GTB_ROUND, GTL_BEND, GTP_HISS, GTE_GHOST, GTA_CHIME,
+         55, GBL_16, GBD_8, NULL,
+         OV(P_ATMOS_LEVEL, 75), OV(P_LINE_RANGE, 70), OV(P_BASS_LEN, 70), OV(P_EV_DENSITY, 40),
+         OV(P_ECHO_FB, 70), OV(P_ECHO_TIME, GET_3_16), OV(P_ECHO_LEVEL, 70), OV_END),
+    GROW("DUB TECHNO", GEN_FAM_TECHNO, GEN_FIT_STRETCH, GEN_TAG_FEEL, 2, 120, 0, 50, 45, 60, 70,
+         GSH_OFF, GLS_SPARSE, GTK_SOLID, GTB_ROUND, GTL_BEND, GTP_HISS, GTE_GHOST, GTA_DRONE,
+         55, GBL_16, GBD_8, NULL,
+         OV(P_ECHO_FB, 80), OV(P_ECHO_TIME, GET_3_16), OV(P_ECHO_LEVEL, 75), OV(P_ATMOS_LEVEL, 75),
+         OV(P_LINE_LEN, 75), OV(P_EV_DENSITY, 30), OV(P_PERC_LEVEL, 50), OV_END),
+    GROW("EBM", GEN_FAM_TECHNO, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 4, 132, 0, 70, 55, 75, 50,
+         GSH_OFF, GLS_AUTO, GTK_HARD, GTB_METAL, GTL_GROWL, GTP_GRIT, GTE_SHARD, GTA_PULSE,
+         50, GBL_8, GBD_4, NULL,
+         OV(P_BASS_BITE, 75), OV(P_KICK_PUNCH, 75), OV(P_LINE_DRIVE, 70), OV(P_EV_DENSITY, 55),
+         OV(P_HATS, 65), OV_END),
+    GROW("INDUSTRIAL TECHNO", GEN_FAM_TECHNO, GEN_FIT_NATIVE, GEN_TAG_RHYTHM, 4, 142, 0, 80, 60, 80, 45,
+         GSH_ROLL, GLS_RIFF, GTK_CRACK, GTB_METAL, GTL_CRUSH, GTP_GRIT, GTE_SHARD, GTA_GRAIN,
+         50, GBL_8, GBD_4, NULL,
+         OV(P_KICK_DRIVE, 85), OV(P_BASS_DRIVE, 85), OV(P_HAT_TONE, 80), OV(P_EV_DENSITY, 70),
+         OV(P_LINE_BITE, 75), OV_END),
+    GROW("ACID TECHNO", GEN_FAM_TECHNO, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 3, 135, 0, 65, 65, 60, 55,
+         GSH_GALLOP, GLS_RIFF, GTK_HARD, GTB_BITTEN, GTL_ACID, GTP_TICK, GTE_LIQUID, GTA_MIST,
+         50, GBL_8, GBD_4, NULL,
+         OV(P_LINE_BITE, 80), OV(P_LINE_DRIVE, 75), OV(P_LINE_DECAY, 40), OV(P_BASS_BITE, 70),
+         OV(P_KICK_PUNCH, 70), OV(P_EV_RUNS, 60), OV_END),
+    /* --- DANCE (8): first picks first, then the additions. --- */
+    GROW("CHICAGO", GEN_FAM_DANCE, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 0, 122, 0, 55, 50, 40, 60,
+         GSH_OFF, GLS_SPARSE, GTK_SOLID, GTB_ROUND, GTL_BEND, GTP_HISS, GTE_ALIVE, GTA_CHIME,
+         50, GBL_16, GBD_4, NULL,
+         OV(P_BASS_LEN, 70), OV(P_LINE_LEN, 75), OV(P_EV_DENSITY, 35), OV(P_ATMOS_LEVEL, 65),
+         OV(P_ECHO_FB, 60), OV(P_ECHO_TIME, GET_1_8), OV(P_ECHO_LEVEL, 60), OV_END),
+    GROW("EURO", GEN_FAM_DANCE, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 3, 140, 0, 70, 60, 35, 40,
+         GSH_GALLOP, GLS_AUTO, GTK_HARD, GTB_BITTEN, GTL_BEND, GTP_TIN, GTE_ALIVE, GTA_CHIME,
+         50, GBL_8, GBD_4, NULL,
+         OV(P_BASS_LEN, 60), OV(P_LINE_DENSITY, 65), OV(P_EV_DENSITY, 60), OV(P_KICK_PUNCH, 70),
+         OV(P_CLAP, 75), OV_END),
+    GROW("RAVE", GEN_FAM_DANCE, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 6, 150, 0, 75, 65, 50, 45,
+         GSH_ROLL, GLS_RIFF, GTK_HARD, GTB_SNAP, GTL_GLASS, GTP_TIN, GTE_RATCHET, GTA_CHIME,
+         50, GBL_8, GBD_4, NULL,
+         OV(P_LINE_DENSITY, 70), OV(P_BASS_BITE, 70), OV(P_EV_RUNS, 65), OV(P_KICK_PUNCH, 70),
+         OV(P_ECHO_FB, 55), OV(P_ECHO_TIME, GET_1_8), OV(P_ECHO_LEVEL, 60), OV_END),
+    GROW("RAVE TRANCE", GEN_FAM_DANCE, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 6, 145, 0, 70, 60, 40, 50,
+         GSH_ROLL, GLS_AUTO, GTK_HARD, GTB_ROUND, GTL_GLASS, GTP_TIN, GTE_ALIVE, GTA_CHIME,
+         55, GBL_16, GBD_8, NULL,
+         OV(P_LINE_DENSITY, 65), OV(P_ATMOS_LEVEL, 70),
+         OV(P_ECHO_FB, 70), OV(P_ECHO_TIME, GET_3_16), OV(P_ECHO_LEVEL, 70), OV_END),
+    GROW("EUROTRANCE", GEN_FAM_DANCE, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 6, 142, 0, 65, 55, 35, 55,
+         GSH_ROLL, GLS_AUTO, GTK_SOLID, GTB_ROUND, GTL_GLASS, GTP_TIN, GTE_ALIVE, GTA_CHIME,
+         60, GBL_16, GBD_8, NULL,
+         OV(P_LINE_DENSITY, 65), OV(P_ATMOS_LEVEL, 75),
+         OV(P_ECHO_FB, 70), OV(P_ECHO_TIME, GET_3_16), OV(P_ECHO_LEVEL, 70), OV_END),
+    GROW("SYNTHWAVE", GEN_FAM_DANCE, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 6, 100, 0, 55, 55, 45, 60,
+         GSH_ROLL, GLS_AUTO, GTK_SOLID, GTB_ROUND, GTL_GLASS, GTP_TIN, GTE_ALIVE, GTA_CHIME,
+         55, GBL_16, GBD_8, NULL,
+         OV(P_LINE_RANGE, 75), OV(P_ATMOS_LEVEL, 70),
+         OV(P_ECHO_FB, 70), OV(P_ECHO_TIME, GET_3_16), OV(P_ECHO_LEVEL, 70), OV(P_BASS_LEN, 65), OV_END),
+    GROW("ACID HOUSE", GEN_FAM_DANCE, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 0, 122, 0, 60, 60, 45, 60,
+         GSH_OFF, GLS_RIFF, GTK_SOLID, GTB_BITTEN, GTL_ACID, GTP_HISS, GTE_ALIVE, GTA_MIST,
+         50, GBL_16, GBD_4, NULL,
+         OV(P_LINE_BITE, 80), OV(P_LINE_DRIVE, 75), OV(P_LINE_DECAY, 40), OV(P_BASS_LEN, 70),
+         OV(P_EV_DENSITY, 40), OV(P_ECHO_FB, 60), OV(P_ECHO_TIME, GET_1_8), OV(P_ECHO_LEVEL, 60), OV_END),
+    GROW("DEEP HOUSE", GEN_FAM_DANCE, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 0, 120, 0, 45, 45, 40, 70,
+         GSH_OFF, GLS_SPARSE, GTK_SOLID, GTB_ROUND, GTL_BEND, GTP_HISS, GTE_GHOST, GTA_CHIME,
+         55, GBL_16, GBD_8, NULL,
+         OV(P_ATMOS_LEVEL, 80), OV(P_LINE_LEN, 80), OV(P_BASS_LEN, 75), OV(P_EV_DENSITY, 30),
+         OV(P_ECHO_FB, 70), OV(P_ECHO_TIME, GET_3_16), OV(P_ECHO_LEVEL, 70), OV_END),
+    /* --- DARK (7): first picks first, then the additions. --- */
+    GROW("INDUSTRIAL", GEN_FAM_DARK, GEN_FIT_NATIVE, GEN_TAG_RHYTHM, 4, 140, 0, 75, 65, 85, 45,
+         GSH_ROLL, GLS_RIFF, GTK_CRACK, GTB_METAL, GTL_CRUSH, GTP_GRIT, GTE_SHARD, GTA_GRAIN,
+         50, GBL_8, GBD_4, NULL,
+         OV(P_KICK_DRIVE, 85), OV(P_BASS_DRIVE, 85), OV(P_HAT_TONE, 80), OV(P_EV_DENSITY, 70),
+         OV(P_ATMOS_COLOUR, 75), OV_END),
+    GROW("HORROR", GEN_FAM_DARK, GEN_FIT_STRETCH, GEN_TAG_FEEL, 1, 100, 0, 50, 55, 90, 70,
+         GSH_ROLL, GLS_SPARSE, GTK_KNOCK, GTB_HOLLOW, GTL_GROWL, GTP_SEED, GTE_SHARD, GTA_GRAIN,
+         60, GBL_16, GBD_8, NULL,
+         OV(P_ATMOS_LEVEL, 80), OV(P_DARK, 90), OV(P_EV_DENSITY, 40), OV(P_EV_PITCH, -6),
+         OV(P_ECHO_FB, 70), OV(P_ECHO_TIME, GET_3_16), OV(P_ECHO_LEVEL, 70), OV_END),
+    GROW("GOTH", GEN_FAM_DARK, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 1, 120, 0, 55, 55, 80, 65,
+         GSH_ROLL, GLS_AUTO, GTK_SOLID, GTB_HOLLOW, GTL_REED, GTP_SEED, GTE_GHOST, GTA_DRONE,
+         55, GBL_16, GBD_8, NULL,
+         OV(P_ATMOS_LEVEL, 80), OV(P_LINE_LEN, 75), OV(P_BASS_LEN, 70), OV(P_EV_DENSITY, 35),
+         OV(P_ECHO_FB, 70), OV(P_ECHO_TIME, GET_3_16), OV(P_ECHO_LEVEL, 70), OV(P_BASS_DRIVE, 60), OV_END),
+    GROW("DARKWAVE", GEN_FAM_DARK, GEN_FIT_STRETCH, GEN_TAG_FEEL, 1, 110, 0, 50, 50, 75, 65,
+         GSH_ROLL, GLS_SPARSE, GTK_SOLID, GTB_HOLLOW, GTL_REED, GTP_SEED, GTE_GHOST, GTA_DRONE,
+         55, GBL_16, GBD_8, NULL,
+         OV(P_ATMOS_LEVEL, 80), OV(P_LINE_LEN, 75), OV(P_BASS_LEN, 70), OV(P_EV_DENSITY, 35),
+         OV(P_ECHO_FB, 70), OV(P_ECHO_TIME, GET_3_16), OV(P_ECHO_LEVEL, 70), OV_END),
+    GROW("POST-PUNK", GEN_FAM_DARK, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 1, 130, 0, 55, 55, 70, 60,
+         GSH_ROLL, GLS_SPARSE, GTK_KNOCK, GTB_HOLLOW, GTL_REED, GTP_TICK, GTE_GHOST, GTA_DRONE,
+         55, GBL_16, GBD_8, NULL,
+         OV(P_BASS_LEN, 80), OV(P_BASS_LEVEL, 75), OV(P_LINE_LEN, 70), OV(P_ATMOS_LEVEL, 70),
+         OV(P_EV_DENSITY, 35), OV(P_ECHO_FB, 60), OV(P_ECHO_TIME, GET_1_8), OV(P_ECHO_LEVEL, 60), OV_END),
+    GROW("SHOEGAZE", GEN_FAM_DARK, GEN_FIT_STRETCH, GEN_TAG_FEEL, 0, 110, 0, 50, 60, 45, 75,
+         GSH_ROLL, GLS_SPARSE, GTK_SOLID, GTB_ROUND, GTL_BEND, GTP_HISS, GTE_GHOST, GTA_CHIME,
+         60, GBL_16, GBD_8, NULL,
+         OV(P_ATMOS_LEVEL, 90), OV(P_LINE_LEVEL, 60),
+         OV(P_ECHO_FB, 85), OV(P_ECHO_TIME, GET_3_16), OV(P_ECHO_LEVEL, 80), OV(P_BASS_LEVEL, 50),
+         OV(P_EV_DENSITY, 30), OV_END),
+    GROW("DOOM METAL", GEN_FAM_DARK, GEN_FIT_STRETCH, GEN_TAG_FEEL, 4, 65, 0, 60, 40, 90, 60,
+         GSH_ROLL, GLS_SPARSE, GTK_CRACK, GTB_METAL, GTL_GROWL, GTP_GRIT, GTE_SHARD, GTA_DRONE,
+         70, GBL_32, GBD_8, NULL,
+         OV(P_BASS_DRIVE, 90), OV(P_BASS_LEN, 90), OV(P_KICK_DRIVE, 85), OV(P_ATMOS_LEVEL, 70),
+         OV(P_EV_DENSITY, 25), OV(P_ECHO_FB, 70), OV(P_ECHO_TIME, GET_3_32), OV(P_ECHO_LEVEL, 70), OV_END),
+    /* --- BASS (10): first picks first, then the additions. --- */
+    GROW("DUBSTEP", GEN_FAM_BASS, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 4, 140, 0, 60, 50, 70, 55,
+         GSH_ROLL, GLS_SPARSE, GTK_HARD, GTB_METAL, GTL_GROWL, GTP_GRIT, GTE_SHARD, GTA_DRONE,
+         60, GBL_16, GBD_8, NULL,
+         OV(P_BASS_DRIVE, 80), OV(P_BASS_LEN, 80), OV(P_SITOUT, 60), OV(P_EV_DENSITY, 35),
+         OV(P_ECHO_FB, 75), OV(P_ECHO_TIME, GET_1_8), OV(P_ECHO_LEVEL, 70), OV(P_ATMOS_LEVEL, 60), OV_END),
+    GROW("BREAKBEAT", GEN_FAM_BASS, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 5, 135, 0, 70, 70, 55, 60,
+         GSH_GALLOP, GLS_RIFF, GTK_KNOCK, GTB_SNAP, GTL_CRUSH, GTP_TICK, GTE_RATCHET, GTA_PULSE,
+         55, GBL_8, GBD_4, NULL,
+         OV(P_EV_RUNS, 70), OV(P_LINE_MUTATE, 70), OV(P_HATS, 70), OV(P_BASS_BITE, 70),
+         OV(P_KICK_PUNCH, 70), OV_END),
+    GROW("UK DRUM AND BASS", GEN_FAM_BASS, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 7, 174, 0, 75, 80, 60, 65,
+         GSH_ROLL, GLS_RIFF, GTK_ZIP, GTB_METAL, GTL_BEND, GTP_TICK, GTE_RATCHET, GTA_GRAIN,
+         50, GBL_8, GBD_4, NULL,
+         OV(P_BASS_DRIVE, 80), OV(P_BASS_BITE, 75), OV(P_EV_DENSITY, 75), OV(P_EV_RUNS, 70),
+         OV(P_LINE_MUTATE, 75), OV(P_DETAIL, 80), OV_END),
+    GROW("JUNGLE", GEN_FAM_BASS, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 7, 165, 0, 70, 75, 60, 65,
+         GSH_ROLL, GLS_RIFF, GTK_ZIP, GTB_METAL, GTL_BEND, GTP_TICK, GTE_RATCHET, GTA_GRAIN,
+         50, GBL_8, GBD_4, NULL,
+         OV(P_BASS_DRIVE, 80), OV(P_BASS_BITE, 75), OV(P_EV_DENSITY, 75), OV(P_EV_RUNS, 70),
+         OV(P_LINE_MUTATE, 75), OV_END),
+    GROW("LIQUID", GEN_FAM_BASS, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 6, 174, 0, 60, 65, 40, 70,
+         GSH_ROLL, GLS_SPARSE, GTK_SOLID, GTB_ROUND, GTL_GLASS, GTP_TIN, GTE_ALIVE, GTA_CHIME,
+         55, GBL_16, GBD_8, NULL,
+         OV(P_ATMOS_LEVEL, 85), OV(P_LINE_LEN, 80), OV(P_BASS_LEN, 75), OV(P_EV_DENSITY, 50),
+         OV(P_ECHO_FB, 70), OV(P_ECHO_TIME, GET_3_16), OV(P_ECHO_LEVEL, 70), OV_END),
+    GROW("NEUROFUNK", GEN_FAM_BASS, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 7, 174, 0, 80, 80, 75, 60,
+         GSH_ROLL, GLS_RIFF, GTK_ZIP, GTB_METAL, GTL_CRUSH, GTP_TICK, GTE_RATCHET, GTA_GRAIN,
+         50, GBL_8, GBD_4, NULL,
+         OV(P_BASS_DRIVE, 85), OV(P_BASS_BITE, 80), OV(P_EV_DENSITY, 75), OV(P_LINE_MUTATE, 80),
+         OV(P_DETAIL, 80), OV_END),
+    GROW("GRIME", GEN_FAM_BASS, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 4, 140, 0, 70, 60, 75, 50,
+         GSH_ROLL, GLS_SPARSE, GTK_KNOCK, GTB_METAL, GTL_CRUSH, GTP_GRIT, GTE_SHARD, GTA_PULSE,
+         55, GBL_16, GBD_8, NULL,
+         OV(P_BASS_BITE, 75), OV(P_PERC_LEVEL, 60), OV(P_EV_DENSITY, 40), OV(P_LINE_BITE, 70),
+         OV(P_ECHO_FB, 60), OV(P_ECHO_TIME, GET_1_8), OV(P_ECHO_LEVEL, 60), OV_END),
+    GROW("IDM", GEN_FAM_BASS, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 7, 150, 0, 70, 85, 60, 75,
+         GSH_ROLL, GLS_RIFF, GTK_ZIP, GTB_NASAL, GTL_BEND, GTP_TICK, GTE_RATCHET, GTA_GRAIN,
+         50, GBL_8, GBD_4, NULL,
+         OV(P_EV_DENSITY, 80), OV(P_EV_RUNS, 75), OV(P_LINE_MUTATE, 80), OV(P_DETAIL, 85),
+         OV(P_DRIFT, 75), OV_END),
+    GROW("GLITCH", GEN_FAM_BASS, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 7, 130, 0, 65, 80, 55, 80,
+         GSH_ROLL, GLS_RIFF, GTK_ZIP, GTB_NASAL, GTL_CRUSH, GTP_TICK, GTE_RATCHET, GTA_GRAIN,
+         50, GBL_8, GBD_4, NULL,
+         OV(P_EV_DENSITY, 85), OV(P_EV_RUNS, 80), OV(P_LINE_MUTATE, 85), OV(P_DETAIL, 85),
+         OV(P_DRIFT, 80), OV(P_HAT_TONE, 70), OV_END),
+    GROW("PHONK", GEN_FAM_BASS, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 4, 100, 0, 65, 60, 70, 70,   /* v39 (audit item 1): design BPM 135 -> 100 (classic phonk 80-100, drift phonk's half-time weight) */
+         GSH_ROLL, GLS_SPARSE, GTK_KNOCK, GTB_METAL, GTL_GROWL, GTP_TICK, GTE_SHARD, GTA_GRAIN,
+         55, GBL_16, GBD_8, NULL,
+         OV(P_BASS_DRIVE, 80), OV(P_BASS_LEN, 80), OV(P_HAT_TONE, 75), OV(P_EV_DENSITY, 50),
+         OV(P_ECHO_FB, 65), OV(P_ECHO_TIME, GET_1_8), OV(P_ECHO_LEVEL, 65), OV(P_DRIFT, 70), OV_END),
+    /* --- DUB (4): DUB first, then the additions, then the combo. --- */
+    GROW("DUB", GEN_FAM_DUB, GEN_FIT_STRETCH, GEN_TAG_FEEL, 1, 80, 0, 40, 40, 65, 70,
+         GSH_OFF, GLS_SPARSE, GTK_KNOCK, GTB_HOLLOW, GTL_REED, GTP_SEED, GTE_GHOST, GTA_DRONE,
+         60, GBL_WORLD, GBD_8, NULL,
+         OV(P_ECHO_FB, 85), OV(P_ECHO_TIME, GET_1_8), OV(P_ECHO_LEVEL, 80), OV(P_ATMOS_LEVEL, 70),
+         OV(P_BASS_DRIVE, 55), OV(P_EV_DENSITY, 30), OV_END),
+    GROW("REGGAE", GEN_FAM_DUB, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 1, 75, 0, 45, 45, 40, 65,
+         GSH_OFF, GLS_SPARSE, GTK_KNOCK, GTB_HOLLOW, GTL_REED, GTP_SEED, GTE_GHOST, GTA_DRONE,
+         60, GBL_16, GBD_8, NULL,
+         OV(P_BASS_LEN, 85), OV(P_BASS_LEVEL, 75), OV(P_ATMOS_LEVEL, 70), OV(P_EV_DENSITY, 25),
+         OV(P_ECHO_FB, 75), OV(P_ECHO_TIME, GET_1_8), OV(P_ECHO_LEVEL, 75), OV(P_CLAP, 60), OV_END),
+    GROW("DANCEHALL", GEN_FAM_DUB, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 1, 95, 0, 55, 50, 45, 60,
+         GSH_OFF, GLS_SPARSE, GTK_KNOCK, GTB_HOLLOW, GTL_REED, GTP_SEED, GTE_ALIVE, GTA_DRONE,
+         55, GBL_16, GBD_8, NULL,
+         OV(P_BASS_LEN, 80), OV(P_BASS_LEVEL, 75), OV(P_HATS, 60), OV(P_EV_DENSITY, 35),
+         OV(P_ECHO_FB, 70), OV(P_ECHO_TIME, GET_1_8), OV(P_ECHO_LEVEL, 70), OV_END),
+    GROW("SCI-DUB", GEN_FAM_DUB, GEN_FIT_STRETCH, GEN_TAG_FEEL, 1, 80, 0, 40, 45, 65, 75,
+         GSH_OFF, GLS_SPARSE, GTK_KNOCK, GTB_HOLLOW, GTL_BEND, GTP_SEED, GTE_GHOST, GTA_DRONE,
+         70, GBL_WORLD, GBD_8, NULL,
+         OV(P_ECHO_FB, 85), OV(P_ECHO_TIME, GET_1_8), OV(P_ECHO_LEVEL, 85), OV(P_ATMOS_LEVEL, 80),
+         OV(P_BASS_DRIVE, 60), OV(P_LINE_LEN, 80), OV(P_EV_DENSITY, 25), OV_END),
+    /* --- ROCK (4): in spoken order. --- */
+    GROW("PUNK", GEN_FAM_ROCK, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 5, 172, 0, 80, 60, 60, 40,
+         GSH_ROLL, GLS_RIFF, GTK_HARD, GTB_SNAP, GTL_CRUSH, GTP_GRIT, GTE_SHARD, GTA_PULSE,
+         50, GBL_8, GBD_4, NULL,
+         OV(P_KICK_DRIVE, 80), OV(P_BASS_DRIVE, 75), OV(P_CLAP, 75), OV(P_EV_DENSITY, 65),
+         OV(P_HAT_TONE, 65), OV_END),
+    GROW("ROCK", GEN_FAM_ROCK, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 3, 138, 0, 70, 55, 50, 45,
+         GSH_GALLOP, GLS_AUTO, GTK_HARD, GTB_BITTEN, GTL_BEND, GTP_TIN, GTE_ALIVE, GTA_MIST,
+         50, GBL_8, GBD_4, NULL,
+         OV(P_KICK_DRIVE, 70), OV(P_BASS_DRIVE, 65), OV(P_CLAP, 70), OV(P_LINE_DENSITY, 60),
+         OV(P_EV_DENSITY, 55), OV_END),
+    GROW("HARD ROCK", GEN_FAM_ROCK, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 4, 148, 0, 80, 60, 65, 40,
+         GSH_ROLL, GLS_RIFF, GTK_HARD, GTB_METAL, GTL_CRUSH, GTP_GRIT, GTE_SHARD, GTA_MIST,
+         50, GBL_8, GBD_4, NULL,
+         OV(P_KICK_DRIVE, 80), OV(P_BASS_DRIVE, 80), OV(P_CLAP, 75), OV(P_LINE_BITE, 70),
+         OV(P_EV_DENSITY, 65), OV_END),
+    GROW("PUNK ROCK", GEN_FAM_ROCK, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 5, 168, 0, 80, 65, 60, 45,
+         GSH_ROLL, GLS_RIFF, GTK_HARD, GTB_SNAP, GTL_CRUSH, GTP_GRIT, GTE_SHARD, GTA_PULSE,
+         50, GBL_8, GBD_4, NULL,
+         OV(P_KICK_DRIVE, 80), OV(P_BASS_DRIVE, 75), OV(P_CLAP, 75), OV(P_EV_RUNS, 60),
+         OV(P_LINE_MUTATE, 65), OV_END),
+    /* --- GROOVE (6): in spoken order. --- */
+    GROW("BAILE FUNK", GEN_FAM_GROOVE, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 3, 135, 0, 70, 65, 50, 55,
+         GSH_GALLOP, GLS_RIFF, GTK_KNOCK, GTB_SNAP, GTL_CRUSH, GTP_SEED, GTE_RATCHET, GTA_PULSE,
+         50, GBL_8, GBD_4, NULL,
+         OV(P_HATS, 75), OV(P_BASS_BITE, 75), OV(P_EV_RUNS, 65), OV(P_LINE_MUTATE, 65),
+         OV(P_KICK_PUNCH, 70), OV_END),
+    GROW("TRIBAL", GEN_FAM_GROOVE, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 1, 150, 0, 65, 60, 70, 70,
+         GSH_GALLOP, GLS_AUTO, GTK_KNOCK, GTB_HOLLOW, GTL_GROWL, GTP_SEED, GTE_ALIVE, GTA_DRONE,
+         60, GBL_16, GBD_4, NULL,
+         OV(P_HATS, 70), OV(P_BASS_LEN, 70), OV(P_EV_DENSITY, 60), OV(P_ATMOS_LEVEL, 65), OV_END),
+    GROW("TWO-STEP", GEN_FAM_GROOVE, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 0, 132, 0, 60, 60, 50, 60,
+         GSH_OFF, GLS_SPARSE, GTK_SOLID, GTB_ROUND, GTL_BEND, GTP_TICK, GTE_GHOST, GTA_MIST,
+         50, GBL_16, GBD_4, NULL,
+         OV(P_HATS, 70), OV(P_BASS_LEN, 70), OV(P_LINE_LEN, 70), OV(P_EV_DENSITY, 40),
+         OV(P_ECHO_FB, 55), OV(P_ECHO_TIME, GET_1_8), OV(P_ECHO_LEVEL, 55), OV_END),
+    GROW("UK GARAGE", GEN_FAM_GROOVE, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 2, 130, 0, 60, 60, 55, 60,
+         GSH_OFF, GLS_AUTO, GTK_SOLID, GTB_BITTEN, GTL_BEND, GTP_TICK, GTE_GHOST, GTA_MIST,
+         50, GBL_16, GBD_4, NULL,
+         OV(P_BASS_BITE, 65), OV(P_HATS, 70), OV(P_EV_DENSITY, 45), OV(P_LINE_BITE, 60),
+         OV(P_ECHO_FB, 55), OV(P_ECHO_TIME, GET_1_8), OV(P_ECHO_LEVEL, 55), OV_END),
+    GROW("FUNK", GEN_FAM_GROOVE, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 3, 112, 0, 60, 55, 40, 60,
+         GSH_OFF, GLS_AUTO, GTK_KNOCK, GTB_SNAP, GTL_BEND, GTP_TICK, GTE_ALIVE, GTA_MIST,
+         50, GBL_16, GBD_4, NULL,
+         OV(P_BASS_BITE, 75), OV(P_BASS_LEN, 70), OV(P_HATS, 65), OV(P_LINE_LEN, 70),
+         OV(P_EV_DENSITY, 45), OV(P_ECHO_FB, 50), OV(P_ECHO_TIME, GET_1_8), OV(P_ECHO_LEVEL, 50), OV_END),
+    GROW("DISCO", GEN_FAM_GROOVE, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 3, 118, 0, 65, 55, 35, 50,
+         GSH_OFF, GLS_AUTO, GTK_SOLID, GTB_ROUND, GTL_BEND, GTP_TIN, GTE_ALIVE, GTA_CHIME,
+         50, GBL_16, GBD_4, NULL,
+         OV(P_BASS_LEN, 70), OV(P_CLAP, 75), OV(P_LINE_LEN, 70), OV(P_ATMOS_LEVEL, 65),
+         OV(P_EV_DENSITY, 45), OV(P_ECHO_FB, 55), OV(P_ECHO_TIME, GET_1_8), OV(P_ECHO_LEVEL, 55), OV_END),
+    /* --- FEEL (6): first picks first, then HYPERPOP. --- */
+    GROW("CLASSICAL", GEN_FAM_FEEL, GEN_FIT_STRETCH, GEN_TAG_FEEL, 1, 70, 0, 20, 30, 40, 80,
+         GSH_ROLL, GLS_SPARSE, GTK_SOLID, GTB_HOLLOW, GTL_BEND, GTP_SEED, GTE_GHOST, GTA_DRONE,
+         80, GBL_WORLD, GBD_8, NULL,
+         OV(P_KICK_LEVEL, 0), OV(P_BASS_LEVEL, 0), OV(P_PERC_LEVEL, 0), OV(P_ATMOS_LEVEL, 95),
+         OV(P_LINE_LEVEL, 70), OV(P_LINE_LEN, 85),
+         OV(P_ECHO_FB, 80), OV(P_ECHO_TIME, GET_1_8), OV(P_ECHO_LEVEL, 75), OV_END),
+    GROW("NEOCLASSICAL", GEN_FAM_FEEL, GEN_FIT_STRETCH, GEN_TAG_FEEL, 0, 80, 0, 25, 35, 45, 80,
+         GSH_ROLL, GLS_SPARSE, GTK_SOLID, GTB_HOLLOW, GTL_BEND, GTP_SEED, GTE_GHOST, GTA_CHIME,
+         70, GBL_16, GBD_8, NULL,
+         OV(P_KICK_LEVEL, 0), OV(P_BASS_LEVEL, 0), OV(P_PERC_LEVEL, 0), OV(P_ATMOS_LEVEL, 90),
+         OV(P_LINE_LEVEL, 75), OV(P_LINE_LEN, 85),
+         OV(P_ECHO_FB, 80), OV(P_ECHO_TIME, GET_1_8), OV(P_ECHO_LEVEL, 80), OV_END),
+    GROW("JAZZ", GEN_FAM_FEEL, GEN_FIT_STRETCH, GEN_TAG_RHYTHM, 0, 110, 0, 45, 50, 40, 70,
+         GSH_ROLL, GLS_SPARSE, GTK_KNOCK, GTB_ROUND, GTL_REED, GTP_TICK, GTE_GHOST, GTA_CHIME,
+         55, GBL_16, GBD_8, NULL,
+         OV(P_ATMOS_LEVEL, 75), OV(P_LINE_LEN, 80), OV(P_BASS_LEN, 75), OV(P_EV_DENSITY, 30),
+         OV(P_ECHO_FB, 65), OV(P_ECHO_TIME, GET_1_8), OV(P_ECHO_LEVEL, 65), OV(P_PERC_LEVEL, 60), OV_END),
+    GROW("AMBIENT", GEN_FAM_FEEL, GEN_FIT_STRETCH, GEN_TAG_FEEL, 1, 70, 0, 25, 30, 60, 80,
+         GSH_ROLL, GLS_SPARSE, GTK_SOLID, GTB_HOLLOW, GTL_BEND, GTP_SEED, GTE_GHOST, GTA_DRONE,
+         70, GBL_WORLD, GBD_8, NULL,
+         OV(P_ATMOS_LEVEL, 90), OV(P_EV_DENSITY, 20), OV(P_BASS_LEVEL, 40), OV(P_PERC_LEVEL, 30),
+         OV(P_ECHO_FB, 85), OV(P_ECHO_TIME, GET_1_8), OV(P_ECHO_LEVEL, 80), OV_END),
+    GROW("SOUNDTRACK", GEN_FAM_FEEL, GEN_FIT_STRETCH, GEN_TAG_FEEL, 1, 90, 0, 40, 45, 60, 75,
+         GSH_ROLL, GLS_SPARSE, GTK_SOLID, GTB_HOLLOW, GTL_BEND, GTP_SEED, GTE_GHOST, GTA_DRONE,
+         70, GBL_16, GBD_8, NULL,
+         OV(P_ATMOS_LEVEL, 85), OV(P_LINE_LEN, 80), OV(P_EV_DENSITY, 25), OV(P_BASS_LEVEL, 50),
+         OV(P_ECHO_FB, 75), OV(P_ECHO_TIME, GET_1_4T), OV(P_ECHO_LEVEL, 75), OV_END),
+    GROW("HYPERPOP", GEN_FAM_FEEL, GEN_FIT_STRETCH, GEN_TAG_FEEL, 6, 150, 0, 80, 75, 25, 50,
+         GSH_GALLOP, GLS_AUTO, GTK_HARD, GTB_BITTEN, GTL_GLASS, GTP_TIN, GTE_ALIVE, GTA_CHIME,
+         50, GBL_8, GBD_4, NULL,
+         OV(P_LINE_DENSITY, 75), OV(P_ATMOS_LEVEL, 75), OV(P_EV_DENSITY, 70),
+         OV(P_ECHO_FB, 60), OV(P_ECHO_TIME, GET_1_8), OV(P_ECHO_LEVEL, 60), OV(P_CLAP, 75), OV_END),
+};
+#undef GROW
+
+/* v36: the bass-offset patterns the grammars share
+ * (GRAM_OFF_*): ZERO the root line, WALK a jazz walking
+ * contour, FIFTHS root/fifth movement, OCT the disco
+ * octave pop, SYNC funk octave/fifth pops. */
+enum { GRAM_OFF_ZERO, GRAM_OFF_WALK, GRAM_OFF_FIFTHS, GRAM_OFF_OCT, GRAM_OFF_SYNC, GRAM_OFF_SUB4 };
+static const int8_t GRAM_OFFS[6][16] = {
+    { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 0, 0, 1, 3, 0, 0, 1, 5, 0, 0, 3, 7, 0, 5, 3 },
+    { 0, 0, 0, 0, 7, 0, 0, 0, 5, 0, 0, 0, 7, 0, 0, 0 },
+    { 0, 12, 0, 0, 0, 12, 0, 0, 0, 12, 0, 0, 0, 12, 0, 0 },
+    { 0, 0, 12, 0, 0, 10, 0, 0, 0, 0, 12, 0, 10, 0, 7, 0 },
+    { 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0 },   /* v39: SUB4 — the second sub hit drops to the fourth (jungle) */
+};
+
+/* v36: one rhythm grammar per genre (row 0 = OFF: all zero,
+ * the native groove). kick/hat/clap/bass are 16th masks;
+ * swing delays the odd 16ths; drum_w 0 none / 1 light /
+ * 2 full; poly runs the perc masks in 12 against the bar;
+ * open is openness; spread is the palette's pull (%).
+ * v38 (audit F4): the completion pass over the 26 rows v36
+ * still tagged SKETCH. Each row's grammar now encodes its
+ * genre's signature in the masks themselves — the one-drop
+ * (REGGAE: kick + clap together on step 9 — v39 CORRECTION:
+ * the v38 text said "step 8" and the shipped mask also kept a
+ * kick on step 1, which is rockers, not one-drop; the genre-
+ * truth audit caught both, and v39's mask is step 9 only), the 3+3+2 riddim
+ * (DANCEHALL and BAILE FUNK's tamborzao, 0x4949), the 2-step
+ * kick pair (UK DRUM AND BASS and TWO-STEP, 0x0401, split by
+ * swing 0 vs 24), DUBSTEP's half-time kit over a sustained
+ * quarter bass, BREAKBEAT's chopped kick (0x0681) against
+ * sparse sub pulses, NEUROFUNK split from UK DRUM AND BASS
+ * (ghost kick, SYNC bass movement, tighter openness), PUNK's
+ * kick on 1+3 as its own spec asked, JAZZ's walk (GRAM_OFF_WALK
+ * at swing 28), DISCO's octave pop (GRAM_OFF_OCT). Palettes
+ * re-pointed where they named the wrong voice (GRIME's square
+ * bass leads, BAILE FUNK's chants are the SAMPLER leading
+ * EVENTS, UK GARAGE's organ out of the bass row). All 26 are
+ * re-graded STRETCH with needs NULL — the standing
+ * approximations are the bank's, not the rows': there is no
+ * guitar, piano, cowbell or wobble-LFO voice in the bank, so
+ * those genres lean on the closest engines (STRING/CRUSH
+ * lines, MODAL/CHORD, the PERC tick, driven sustained bass) —
+ * the same bargain the other STRETCH rows have always made. */
+typedef struct {
+    uint16_t kick, hat, clap, bass;
+    uint8_t hat_prob, off, swing, drum_w, poly, open, spread;
+} genre_gram_t;
+static const genre_gram_t genre_gram[GENRE_N] = {
+    { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },   /* OFF */
+    { 0x1111, 0xBBBB, 0x1010, 0xFFFF, 95, 0, 0, 2, 0, 30, 70 },   /* PSYTRANCE */
+    { 0x1111, 0xBBBB, 0x0000, 0xFFFF, 90, 0, 0, 2, 0, 40, 70 },   /* GOA */
+    { 0x1111, 0xFFFF, 0x1010, 0xFFFF, 95, 0, 0, 2, 0, 25, 70 },   /* FULL-ON */
+    { 0x1111, 0xEEEE, 0x0000, 0xFFFF, 90, 0, 0, 2, 0, 35, 70 },   /* DARK PSY */
+    { 0x1111, 0xFFFF, 0x1010, 0xFFFF, 100, 0, 0, 2, 0, 15, 75 },   /* HI-TECH */
+    { 0x1111, 0xAAAA, 0x0000, 0xFFFF, 80, 0, 2, 2, 0, 55, 65 },   /* FOREST */
+    { 0x1111, 0xBBBB, 0x1010, 0x2222, 85, 0, 4, 2, 0, 45, 70 },   /* PROGRESSIVE PSY — v39 (item 14): the offbeat-bass variant (0x2222), prog's signature placement */
+    { 0x5111, 0xFFFF, 0x1010, 0xFFFF, 95, 0, 0, 2, 0, 20, 70 },   /* PUNK TECHNO */
+    { 0x1111, 0xBBBB, 0x0000, 0xFFFF, 85, 0, 2, 2, 0, 35, 70 },   /* TECHNO */
+    { 0x1111, 0xFFFF, 0x1010, 0xFFFF, 100, 0, 0, 2, 0, 10, 75 },   /* HARD TECHNO */
+    { 0x1111, 0xBBBB, 0x1010, 0xFFFF, 85, 4, 10, 2, 0, 40, 70 },   /* DETROIT */
+    { 0x1111, 0x8888, 0x0000, 0xFFFF, 70, 0, 6, 1, 0, 65, 65 },   /* DUB TECHNO */
+    { 0x1111, 0x5555, 0x0000, 0xFFFF, 90, 0, 0, 2, 0, 25, 70 },   /* EBM */
+    { 0x1191, 0xFFFF, 0x1010, 0xFFFF, 90, 0, 0, 2, 0, 20, 70 },   /* INDUSTRIAL TECHNO */
+    { 0x1111, 0xBBBB, 0x0000, 0xFFFF, 90, 0, 0, 2, 0, 30, 70 },   /* ACID TECHNO */
+    { 0x1111, 0x5555, 0x1010, 0x2222, 90, 0, 12, 2, 0, 35, 70 },   /* CHICAGO */
+    { 0x1111, 0xFFFF, 0x1010, 0x2222, 95, 3, 0, 2, 0, 25, 70 },   /* EURO */
+    { 0x1111, 0xFFFF, 0x1010, 0xFFFF, 100, 0, 0, 2, 0, 15, 75 },   /* RAVE */
+    { 0x1111, 0xBBBB, 0x1010, 0x2222, 90, 3, 0, 2, 0, 30, 70 },   /* RAVE TRANCE */
+    { 0x1111, 0xBBBB, 0x0000, 0x2222, 90, 3, 0, 2, 0, 35, 70 },   /* EUROTRANCE */
+    { 0x1111, 0x5555, 0x1010, 0x5555, 85, 0, 0, 2, 0, 40, 70 },   /* SYNTHWAVE */
+    { 0x1111, 0xBBBB, 0x1010, 0xFFFF, 90, 0, 8, 2, 0, 35, 70 },   /* ACID HOUSE */
+    { 0x1111, 0x5555, 0x1010, 0x2222, 80, 0, 14, 2, 0, 50, 70 },   /* DEEP HOUSE */
+    { 0x1511, 0xFFFF, 0x0000, 0xFFFF, 85, 0, 0, 2, 0, 30, 70 },   /* INDUSTRIAL */
+    { 0x1001, 0x8888, 0x0000, 0x1111, 60, 0, 0, 1, 0, 75, 60 },   /* HORROR */
+    { 0x1111, 0x5555, 0x1010, 0x5555, 80, 0, 4, 2, 0, 45, 70 },   /* GOTH */
+    { 0x1111, 0xBBBB, 0x1010, 0xFFFF, 85, 0, 2, 2, 0, 40, 70 },   /* DARKWAVE */
+    { 0x1111, 0x5555, 0x1010, 0x5555, 85, 3, 0, 2, 0, 40, 70 },   /* POST-PUNK */
+    { 0x1111, 0xFFFF, 0x1010, 0xFFFF, 60, 0, 0, 1, 0, 70, 60 },   /* SHOEGAZE */
+    { 0x0101, 0x1111, 0x0000, 0x1111, 60, 0, 0, 2, 0, 70, 65 },   /* DOOM METAL */
+    { 0x0401, 0x5555, 0x0100, 0x1111, 80, 0, 0, 2, 0, 35, 75 },   /* DUBSTEP */
+    { 0x0681, 0xFFFF, 0x1010, 0x1111, 90, 0, 6, 2, 0, 30, 75 },   /* BREAKBEAT */
+    { 0x0401, 0xFFFF, 0x1010, 0xFFFF, 95, 0, 0, 2, 0, 25, 75 },   /* UK DRUM AND BASS */
+    { 0x1481, 0xFFFF, 0x1010, 0x0101, 100, 5, 4, 2, 0, 20, 75 },   /* JUNGLE — v39 (item 5): the sub thinned to dotted-quarter half-speed placement (steps 1 + 9, the 9 dropping to the fourth via GRAM_OFF_SUB4); the break itself is the pat4 Amen chop (genre_gramx) */
+    { 0x0401, 0xBBBB, 0x1010, 0xFFFF, 85, 2, 8, 2, 0, 45, 70 },   /* LIQUID */
+    { 0x0481, 0xFFFF, 0x1010, 0xFFFF, 95, 4, 0, 2, 0, 15, 75 },   /* NEUROFUNK */
+    { 0x0141, 0x5555, 0x0100, 0x0849, 85, 0, 0, 2, 0, 35, 70 },   /* GRIME — v39 (item 11): the bass is a sparse syncopated riff now, not a 16th wall */
+    { 0x0821, 0xFFFF, 0x1080, 0xFFFF, 80, 0, 8, 2, 0, 40, 65 },   /* IDM */
+    { 0x0409, 0xFFFF, 0x1080, 0xFFFF, 75, 0, 12, 2, 0, 45, 65 },   /* GLITCH */
+    { 0x1141, 0x5555, 0x0100, 0xFFFF, 85, 0, 10, 2, 0, 35, 70 },   /* PHONK — v39 (item 1): half-time frame — the snare lands on 3 only (0x0100), the full-time 2 & 4 backbeat is gone */
+    { 0x0101, 0x8888, 0x1000, 0xFFFF, 60, 2, 8, 1, 0, 70, 65 },   /* DUB */
+    { 0x0100, 0x5555, 0x0100, 0xFFFF, 70, 2, 25, 1, 0, 60, 65 },   /* REGGAE — v39 (item 6): the one-drop made real — kick OFF beat 1, kick + clap together on step 9 only; swing raised toward the genre's 25-35 */
+    { 0x4949, 0x5555, 0x4848, 0xFFFF, 85, 0, 0, 2, 0, 40, 70 },   /* DANCEHALL */
+    { 0x0101, 0x8888, 0x1000, 0xFFFF, 55, 0, 10, 1, 0, 75, 65 },   /* SCI-DUB */
+    { 0x0101, 0x5555, 0x1010, 0x5555, 95, 0, 0, 2, 0, 20, 70 },   /* PUNK */
+    { 0x0501, 0x5555, 0x1010, 0x5555, 90, 0, 0, 2, 0, 30, 70 },   /* ROCK */
+    { 0x0511, 0x5555, 0x1010, 0x5555, 95, 0, 0, 2, 0, 25, 70 },   /* HARD ROCK */
+    { 0x1111, 0xFFFF, 0x1010, 0x5555, 95, 0, 0, 2, 0, 20, 70 },   /* PUNK ROCK */
+    { 0x4949, 0x2222, 0x1010, 0xFFFF, 80, 0, 0, 2, 1, 30, 75 },   /* BAILE FUNK — v39 (item 16): hats sparse (offbeats only — every source agrees the tamborzao does not wear a 16th hat wall) */
+    { 0x1111, 0xFFFF, 0x8888, 0xFFFF, 90, 0, 4, 2, 1, 35, 75 },   /* TRIBAL */
+    { 0x0401, 0xBBBB, 0x1010, 0x0481, 80, 0, 24, 2, 0, 35, 70 },   /* TWO-STEP — v39 (item 10): sparse syncopated bass; the swing moves to the hats only (genre_gramx) */
+    { 0x1111, 0xBBBB, 0x1010, 0x0421, 85, 4, 20, 2, 0, 35, 70 },   /* UK GARAGE — v39 (item 10): sparse staccato sub stabs; hats-only swing (genre_gramx); ORGAN is home at the BASS palette's head again */
+    { 0x0481, 0xFFFF, 0x1010, 0xFFFF, 90, 4, 16, 2, 0, 30, 70 },   /* FUNK */
+    { 0x1111, 0x6666, 0x1010, 0x2222, 90, 3, 6, 2, 0, 30, 70 },   /* DISCO */
+    { 0x0000, 0x0000, 0x0000, 0xFFFF, 0, 2, 0, 0, 0, 85, 60 },   /* CLASSICAL */
+    { 0x1001, 0x8888, 0x0000, 0xFFFF, 40, 2, 0, 1, 0, 80, 55 },   /* NEOCLASSICAL */
+    { 0x0101, 0x5555, 0x0000, 0xFFFF, 70, 1, 28, 1, 0, 55, 75 },   /* JAZZ */
+    { 0x0000, 0x0000, 0x0000, 0xFFFF, 0, 0, 0, 0, 0, 90, 60 },   /* AMBIENT */
+    { 0x1001, 0x8888, 0x0000, 0xFFFF, 45, 2, 0, 1, 0, 75, 55 },   /* SOUNDTRACK */
+    { 0x1111, 0xFFFF, 0x1010, 0x5555, 100, 0, 4, 2, 0, 10, 75 },   /* HYPERPOP */
+};
+
+/* v39: the grammar extension — the genre-truth audit's second
+ * layer. Everything here defaults to 0 = the v38 behaviour; a
+ * row opts into exactly the machinery its genre was missing:
+ * a scale/mode and a chord loop for the line and bass to follow
+ * (item 7), the ride's own pattern + triplet swing for jazz
+ * (item 9), hats-only swing for the garage rows (item 10), the
+ * ghost-snare layer (items 3/5), the LINE polyrhythm (item 14),
+ * the bass-lead arrangement (item 13), and the 4-bar break
+ * grids (items 2/5 + the Amen workstream: BREAKBEAT carries
+ * the canonical grid, JUNGLE its chopped re-ordering, RAVE the
+ * grid's snare/hat layers over its own four-floor kick).
+ * The Amen masks are the published transcription (see
+ * part_macro.cpp's PAT_AMEN note for the sources): kick
+ * {0x0C05, 0x0C05, 0x0405, 0x040C}, snare mains {0x1010,
+ * 0x1010, 0x4010, 0x4010}, ghosts {0x8280, 0x8280, 0x0280,
+ * 0x0282}, ride {0x5555, 0x5555, 0x5555, 0x5155}. */
+typedef struct {
+    uint8_t mode, swing_mode, swing_hats, line_poly, bass_lead, pat4;
+    int8_t chord[4];
+    uint16_t ghost_mask, ride_mask;
+    uint16_t p4_kick[4], p4_snare[4], p4_hat[4], p4_ghost[4];
+} genre_gramx_t;
+static const genre_gramx_t genre_gramx[GENRE_N] = {
+    [1]  = { .line_poly = 12 },   /* PSYTRANCE — the lead layers a 12-cycle against the bar */
+    [2]  = { .line_poly = 12 },   /* GOA — polyrhythmic lead layers (Ian's ground truth) */
+    [11] = { .mode = 2, .chord = { 0, 5, 7, 9 } },   /* DETROIT */
+    [16] = { .mode = 2, .chord = { 0, 5, 0, 7 } },   /* CHICAGO */
+    [18] = { .pat4 = 1,   /* RAVE — the break over the four-floor kick */
+             .p4_kick = { 0x1111, 0x1111, 0x1111, 0x1111 },
+             .p4_snare = { 0x1010, 0x1010, 0x4010, 0x4010 },
+             .p4_hat = { 0x5555, 0x5555, 0x5555, 0x5155 },
+             .p4_ghost = { 0x8280, 0x8280, 0x0280, 0x0282 } },
+    [23] = { .mode = 1, .chord = { 0, 8, 10, 0 } },   /* DEEP HOUSE */
+    [26] = { .mode = 1, .bass_lead = 1, .chord = { 0, 0, 8, 10 } },   /* GOTH — bass-lead, i-VI-VII */
+    [27] = { .mode = 1, .chord = { 0, 8, 0, 10 } },   /* DARKWAVE — the moving synth twin (item 13: separated from GOTH) */
+    [28] = { .mode = 1, .chord = { 0, 0, 8, 0 } },   /* POST-PUNK */
+    [30] = { .chord = { 0, 0, 1, 0 } },   /* DOOM METAL — the flat-II lurch */
+    [32] = { .pat4 = 1,   /* BREAKBEAT — the Amen, canonical 4-bar form */
+             .p4_kick = { 0x0C05, 0x0C05, 0x0405, 0x040C },
+             .p4_snare = { 0x1010, 0x1010, 0x4010, 0x4010 },
+             .p4_hat = { 0x5555, 0x5555, 0x5555, 0x5155 },
+             .p4_ghost = { 0x8280, 0x8280, 0x0280, 0x0282 } },
+    [33] = { .ghost_mask = 0x8480 },   /* UK DRUM AND BASS — ghost snares on steps 8, 11, 16: the two-step rolls */
+    [34] = { .pat4 = 1,   /* JUNGLE — the Amen CHOPPED: bar 4's figure arrives a bar early (the 2-bar chop variation) */
+             .p4_kick = { 0x0C05, 0x0C05, 0x040C, 0x0405 },
+             .p4_snare = { 0x1010, 0x1010, 0x4010, 0x4010 },
+             .p4_hat = { 0x5555, 0x5555, 0x5155, 0x5555 },
+             .p4_ghost = { 0x8280, 0x8280, 0x0282, 0x0280 } },
+    [35] = { .mode = 3, .chord = { 0, 7, 9, 5 } },   /* LIQUID — I-V-vi-IV */
+    [51] = { .swing_hats = 1 },   /* TWO-STEP — hats shuffle, kick/snare straight */
+    [52] = { .swing_hats = 1 },   /* UK GARAGE — hats shuffle, kick/snare straight */
+    [53] = { .mode = 2, .chord = { 0, 0, 0, 5 } },   /* FUNK */
+    [54] = { .mode = 4, .chord = { 0, 0, 5, 7 } },   /* DISCO — I-I-IV-V */
+    [55] = { .mode = 3, .chord = { 0, 5, 7, 0 } },   /* CLASSICAL — I-IV-V-I (item 15's rename call stays Ian's) */
+    [56] = { .mode = 5, .chord = { 0, 5, 7, 0 } },   /* NEOCLASSICAL — harmonic minor */
+    [57] = { .mode = 2, .swing_mode = 1, .ride_mask = 0xDDDD, .chord = { 0, 5, 7, 0 } },   /* JAZZ — Dorian, triplet swing, spang-a-lang (0xDDDD: steps 1,3,4 of every beat), i-iv-V-i */
+};
+
+/* v36: one voice palette per genre — three preferred engines
+ * per part (TRK_ENGINES indices), drawn with weights 3/2/1
+ * when the palette wins the spread roll; the rest of the
+ * time the draw is the full unified list. Preferences,
+ * never fences. Rows are in the genre table's part order
+ * (K/B/L/P/E/A); genre_palette_engine maps PART_* onto them. */
+static const uint8_t genre_pal[GENRE_N][6][3] = {
+    { { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 } },   /* OFF */
+    { { 29, 30, 25 }, { 31, 11, 10 }, { 2, 11, 14 }, { 29, 24, 18 }, { 17, 19, 13 }, { 12, 6, 21 } },   /* PSYTRANCE */
+    { { 29, 30, 25 }, { 31, 11, 10 }, { 3, 4, 5 }, { 29, 24, 18 }, { 17, 19, 13 }, { 13, 15, 12 } },   /* GOA */
+    { { 29, 22, 25 }, { 31, 10, 11 }, { 2, 11, 14 }, { 29, 24, 18 }, { 17, 19, 13 }, { 12, 6, 21 } },   /* FULL-ON */
+    { { 30, 25, 29 }, { 10, 18, 31 }, { 18, 2, 11 }, { 29, 24, 18 }, { 18, 16, 19 }, { 12, 18, 6 } },   /* DARK PSY */
+    { { 29, 24, 22 }, { 31, 11, 10 }, { 8, 14, 13 }, { 24, 29, 23 }, { 19, 17, 16 }, { 12, 6, 21 } },   /* HI-TECH */
+    { { 30, 27, 29 }, { 20, 21, 11 }, { 11, 6, 20 }, { 29, 24, 18 }, { 19, 33, 17 }, { 12, 21, 6 } },   /* FOREST */
+    { { 29, 30, 25 }, { 31, 14, 11 }, { 14, 2, 15 }, { 29, 24, 18 }, { 17, 19, 13 }, { 12, 13, 6 } },   /* PROGRESSIVE PSY */
+    { { 22, 29, 23 }, { 31, 10, 18 }, { 2, 9, 11 }, { 23, 29, 22 }, { 18, 16, 19 }, { 12, 18, 21 } },   /* PUNK TECHNO */
+    { { 29, 30, 22 }, { 31, 10, 18 }, { 2, 9, 11 }, { 29, 23, 24 }, { 18, 19, 17 }, { 12, 18, 21 } },   /* TECHNO */
+    { { 29, 22, 30 }, { 31, 18, 10 }, { 2, 9, 11 }, { 29, 24, 23 }, { 18, 19, 17 }, { 12, 18, 21 } },   /* HARD TECHNO */
+    { { 30, 29, 27 }, { 14, 31, 15 }, { 39, 15, 3 }, { 27, 29, 24 }, { 13, 15, 17 }, { 7, 15, 12 } },   /* DETROIT — v39 (item 8): EP stabs head LINE */
+    { { 30, 29, 0 }, { 31, 20, 11 }, { 6, 21, 2 }, { 29, 18, 24 }, { 12, 19, 17 }, { 12, 6, 21 } },   /* DUB TECHNO */
+    { { 22, 29, 30 }, { 10, 31, 18 }, { 9, 2, 8 }, { 23, 29, 24 }, { 18, 19, 17 }, { 12, 18, 21 } },   /* EBM */
+    { { 22, 30, 29 }, { 18, 31, 10 }, { 18, 2, 10 }, { 29, 23, 24 }, { 18, 19, 16 }, { 18, 12, 33 } },   /* INDUSTRIAL TECHNO */
+    { { 29, 30, 22 }, { 31, 10, 11 }, { 31, 2, 11 }, { 29, 23, 24 }, { 18, 19, 17 }, { 12, 18, 21 } },   /* ACID TECHNO */
+    { { 30, 29, 27 }, { 14, 31, 20 }, { 39, 15, 14 }, { 27, 24, 29 }, { 13, 15, 17 }, { 7, 13, 12 } },   /* CHICAGO — v39 (item 8): the EP heads LINE (the house piano) */
+    { { 29, 25, 30 }, { 31, 14, 9 }, { 9, 39, 15 }, { 29, 24, 23 }, { 15, 13, 17 }, { 7, 13, 12 } },   /* EURO — v39 (item 8): EP stabs in the LINE palette */
+    { { 29, 22, 25 }, { 31, 11, 10 }, { 41, 39, 9 }, { 28, 29, 23 }, { 16, 19, 17 }, { 7, 13, 12 } },   /* RAVE — v39 (item 2): HOOVER + EP in the LINE palette, BREAKBEAT heads PERC (the break layer, with the pat4 grid in genre_gramx) */
+    { { 29, 30, 25 }, { 31, 14, 11 }, { 7, 14, 15 }, { 29, 24, 23 }, { 13, 17, 15 }, { 7, 13, 15 } },   /* RAVE TRANCE */
+    { { 29, 30, 25 }, { 31, 14, 11 }, { 9, 14, 7 }, { 29, 24, 23 }, { 13, 17, 15 }, { 13, 7, 12 } },   /* EUROTRANCE — v39 (item 16): VIRTUAL ANALOG heads LINE (the supersaw approximation) */
+    { { 30, 29, 27 }, { 9, 31, 14 }, { 9, 1, 14 }, { 27, 29, 24 }, { 13, 14, 17 }, { 7, 12, 13 } },   /* SYNTHWAVE */
+    { { 29, 30, 25 }, { 31, 10, 14 }, { 31, 2, 9 }, { 29, 24, 27 }, { 13, 17, 15 }, { 7, 13, 12 } },   /* ACID HOUSE */
+    { { 30, 27, 29 }, { 20, 14, 31 }, { 39, 15, 14 }, { 27, 24, 29 }, { 13, 21, 17 }, { 12, 13, 21 } },   /* DEEP HOUSE — v39 (item 8): the EP heads LINE */
+    { { 22, 30, 18 }, { 18, 10, 31 }, { 18, 10, 2 }, { 29, 23, 18 }, { 34, 18, 33 }, { 18, 33, 12 } },   /* INDUSTRIAL — v39 (item 16): SAMPLER heads EVENTS */
+    { { 22, 0, 30 }, { 20, 21, 18 }, { 21, 20, 16 }, { 29, 23, 18 }, { 33, 16, 18 }, { 12, 21, 18 } },   /* HORROR */
+    { { 29, 30, 27 }, { 20, 31, 9 }, { 40, 20, 9 }, { 27, 29, 23 }, { 19, 17, 13 }, { 7, 12, 20 } },   /* GOTH — v39 (items 12/13): GUITAR heads LINE (the chorus texture); the bass-lead flag is in genre_gramx */
+    { { 29, 30, 22 }, { 9, 31, 20 }, { 9, 20, 2 }, { 29, 23, 18 }, { 18, 16, 19 }, { 18, 12, 6 } },   /* DARKWAVE */
+    { { 27, 29, 22 }, { 20, 9, 31 }, { 40, 20, 9 }, { 27, 23, 29 }, { 19, 13, 17 }, { 18, 12, 6 } },   /* POST-PUNK — v39 (item 12): GUITAR heads LINE (the angular figures) */
+    { { 27, 29, 30 }, { 20, 14, 31 }, { 40, 7, 14 }, { 27, 29, 24 }, { 13, 17, 19 }, { 7, 12, 13 } },   /* SHOEGAZE — v39 (item 12): GUITAR heads LINE (the wall) */
+    { { 22, 27, 30 }, { 20, 18, 31 }, { 40, 20, 10 }, { 22, 27, 23 }, { 18, 19, 33 }, { 21, 12, 18 } },   /* DOOM METAL — v39 (item 12): GUITAR heads LINE (the downtuned riff voice the row always lacked) */
+    { { 25, 22, 29 }, { 36, 10, 18 }, { 10, 2, 18 }, { 28, 23, 29 }, { 19, 16, 17 }, { 12, 18, 6 } },   /* DUBSTEP — v39 (item 4): WOBBLE heads the BASS palette (additive, tempo-synced) */
+    { { 28, 27, 25 }, { 28, 11, 20 }, { 14, 9, 2 }, { 28, 23, 24 }, { 34, 19, 13 }, { 12, 7, 13 } },   /* BREAKBEAT */
+    { { 25, 28, 29 }, { 37, 11, 31 }, { 2, 10, 14 }, { 28, 24, 23 }, { 19, 17, 16 }, { 12, 18, 6 } },   /* UK DRUM AND BASS — v39 (item 3): REESE heads the BASS palette; the WAVESHAPING growl is OUT of the head slot (Ian: that growl is dubstep's) */
+    { { 28, 25, 27 }, { 37, 11, 20 }, { 14, 3, 9 }, { 28, 23, 24 }, { 34, 13, 19 }, { 12, 13, 7 } },   /* JUNGLE — v39: REESE heads the BASS palette */
+    { { 27, 28, 25 }, { 37, 20, 31 }, { 39, 15, 14 }, { 27, 24, 28 }, { 13, 15, 17 }, { 13, 12, 7 } },   /* LIQUID — v39: the gentle REESE heads BASS, the EP heads LINE */
+    { { 25, 29, 22 }, { 36, 37, 10 }, { 2, 10, 18 }, { 28, 23, 24 }, { 18, 19, 17 }, { 12, 18, 6 } },   /* NEUROFUNK — v39: WOBBLE (gentle depth = the morphing mid-bass) + REESE head the BASS palette */
+    { { 30, 25, 22 }, { 8, 31, 10 }, { 8, 2, 16 }, { 23, 29, 24 }, { 16, 19, 17 }, { 12, 18, 6 } },   /* GRIME */
+    { { 28, 27, 22 }, { 21, 20, 14 }, { 21, 14, 13 }, { 28, 24, 19 }, { 19, 13, 16 }, { 21, 12, 13 } },   /* IDM */
+    { { 28, 22, 25 }, { 18, 21, 10 }, { 18, 13, 8 }, { 24, 28, 19 }, { 19, 16, 33 }, { 12, 18, 13 } },   /* GLITCH */
+    { { 30, 25, 29 }, { 31, 11, 18 }, { 38, 16, 14 }, { 23, 29, 24 }, { 34, 16, 19 }, { 12, 18, 7 } },   /* PHONK — v39 (item 1): COWBELL heads the LINE palette — the genre's lead instrument exists now */
+    { { 30, 27, 29 }, { 20, 31, 11 }, { 32, 6, 21 }, { 27, 29, 24 }, { 34, 19, 17 }, { 12, 6, 18 } },   /* DUB */
+    { { 27, 30, 29 }, { 20, 14, 31 }, { 32, 15, 20 }, { 27, 23, 29 }, { 13, 17, 34 }, { 12, 6, 21 } },   /* REGGAE */
+    { { 30, 29, 25 }, { 20, 31, 14 }, { 9, 14, 16 }, { 23, 29, 24 }, { 17, 13, 19 }, { 12, 6, 21 } },   /* DANCEHALL */
+    { { 30, 29, 22 }, { 18, 20, 31 }, { 6, 18, 2 }, { 27, 29, 24 }, { 19, 33, 17 }, { 12, 18, 6 } },   /* SCI-DUB */
+    { { 22, 27, 23 }, { 20, 10, 9 }, { 40, 20, 9 }, { 23, 27, 22 }, { 19, 13, 17 }, { 20, 7, 12 } },   /* PUNK — v39 (item 12): GUITAR heads LINE */
+    { { 27, 22, 29 }, { 20, 9, 31 }, { 40, 20, 9 }, { 27, 23, 29 }, { 19, 13, 17 }, { 20, 7, 12 } },   /* ROCK — v39 (item 12): GUITAR heads LINE */
+    { { 22, 27, 29 }, { 20, 10, 31 }, { 40, 10, 20 }, { 27, 23, 29 }, { 19, 13, 17 }, { 20, 7, 12 } },   /* HARD ROCK — v39 (item 12): GUITAR heads LINE */
+    { { 22, 29, 27 }, { 20, 9, 10 }, { 40, 20, 9 }, { 23, 22, 27 }, { 19, 13, 17 }, { 20, 7, 12 } },   /* PUNK ROCK — v39 (item 12): GUITAR heads LINE */
+    { { 30, 25, 29 }, { 31, 18, 11 }, { 16, 9, 14 }, { 27, 30, 23 }, { 34, 17, 19 }, { 12, 7, 13 } },   /* BAILE FUNK — v39 (item 16): ACOUSTIC (the toms) heads PERC */
+    { { 30, 27, 22 }, { 20, 31, 21 }, { 21, 6, 20 }, { 27, 23, 33 }, { 33, 19, 17 }, { 12, 21, 6 } },   /* TRIBAL */
+    { { 25, 27, 30 }, { 20, 31, 14 }, { 15, 14, 9 }, { 24, 27, 29 }, { 13, 17, 15 }, { 13, 7, 12 } },   /* TWO-STEP */
+    { { 29, 30, 25 }, { 32, 31, 14 }, { 15, 14, 9 }, { 24, 29, 27 }, { 13, 15, 17 }, { 7, 12, 13 } },   /* UK GARAGE — v39 (item 10): ORGAN heads the BASS palette again (reversing the v38 re-point the audit flagged) */
+    { { 27, 29, 22 }, { 20, 31, 10 }, { 40, 32, 9 }, { 27, 23, 24 }, { 13, 17, 19 }, { 7, 13, 12 } },   /* FUNK — v39 (item 12): GUITAR heads LINE (the wah chop, via TIMBRE) */
+    { { 29, 30, 27 }, { 31, 20, 14 }, { 7, 15, 14 }, { 24, 29, 23 }, { 13, 15, 17 }, { 7, 13, 12 } },   /* DISCO */
+    { { 0, 27, 22 }, { 20, 21, 7 }, { 39, 20, 21 }, { 0, 27, 24 }, { 21, 13, 15 }, { 7, 12, 21 } },   /* CLASSICAL — v39 (item 8): the EP heads LINE; the rename-or-resource call (item 15) stays Ian's — flagged in the RELEASE, not assumed */
+    { { 27, 22, 0 }, { 20, 21, 14 }, { 39, 20, 7 }, { 27, 24, 19 }, { 21, 13, 19 }, { 12, 7, 21 } },   /* NEOCLASSICAL — v39 (item 8): the EP heads LINE */
+    { { 27, 26, 25 }, { 20, 21, 14 }, { 39, 32, 20 }, { 42, 27, 26 }, { 13, 21, 17 }, { 7, 12, 21 } },   /* JAZZ — v39 (item 9): RIDE KIT heads PERC (the ride is the timekeeper), EP heads LINE (the comping) */
+    { { 0, 27, 22 }, { 21, 20, 12 }, { 6, 21, 13 }, { 0, 24, 27 }, { 19, 13, 17 }, { 12, 6, 21 } },   /* AMBIENT */
+    { { 27, 22, 30 }, { 20, 21, 31 }, { 7, 20, 15 }, { 27, 24, 23 }, { 21, 13, 19 }, { 7, 12, 21 } },   /* SOUNDTRACK */
+    { { 29, 25, 22 }, { 31, 8, 10 }, { 35, 8, 16 }, { 24, 29, 23 }, { 16, 17, 19 }, { 13, 7, 12 } },   /* HYPERPOP — v39 (item 16): FORMANT heads LINE */
+};
+
+/* --- v36: the grammar + palette machinery. genre_apply pushes
+ * the genre's grammar into the engine (ps_grammar_set) and draws
+ * each track's engine from the genre's palette (weighted 3/2/1
+ * when the spread roll lands, the full unified list otherwise —
+ * preferences, never fences). The draw is a pure function of a
+ * random word so the unit tests can hold it to account; the
+ * rolling seed advances on every draw, so a dice re-roll draws
+ * afresh.
+ * v38 (audit F7): WHO draws is now explicit. The v36 code drew on
+ * every apply that was not a boot restore — including a plain
+ * hand pick on this page, which silently redrew all six of the
+ * performer's engines. The v36 brief scoped palette draws to
+ * generation and the dice re-roll, so from v38 the draw happens
+ * ONLY on the dice path (genre_select_draw, called by
+ * dice_full_reroll). A hand pick, a script pick and boot's
+ * restore all preserve the performer's engines: the grammar (a
+ * pure function of the genre) lands, the engines stay theirs. --- */
+static uint32_t genre_pal_seed = 0x9E3779B9u;
+static int genre_draw_engines;   /* v38 (F7): set only around the dice path's select */
+static uint32_t genre_pal_rand(void)
+{
+    genre_pal_seed = genre_pal_seed * 1664525u + 1013904223u;
+    return genre_pal_seed >> 8;
+}
+int genre_palette_engine(int g, int part, uint32_t r)
+{
+    /* the palette's rows are in the genre table's part order
+     * (K/B/L/P/E/A, as type[6] has always been), while the part
+     * arguments here are PART_* (KICK BASS PERC LINE EVENTS
+     * ATMOS) — PERC and LINE swap rows. */
+    static const uint8_t PAL_ROW[6] = { 0, 1, 3, 2, 4, 5 };
+    const genre_gram_t *gr;
+    uint32_t w;
+    if (g <= 0 || g >= GENRE_N || part < 0 || part >= 6)
+        return (int)(r % (uint32_t)ps_track_nengines(0));
+    gr = &genre_gram[g];
+    if ((r % 100u) < (uint32_t)gr->spread) {
+        w = (r / 100u) % 6u;
+        return genre_pal[g][PAL_ROW[part]][w < 3u ? 0 : w < 5u ? 1 : 2];
+    }
+    return (int)((r / 100u) % (uint32_t)ps_track_nengines(0));   /* v39: the full list is 43 now */
+}
+static void genre_roll_engines(int g)
+{
+    int p;
+    for (p = 0; p < 6; p++)
+        ps_track_engine(p, genre_palette_engine(g, p, genre_pal_rand()));
+    logmsg("genre: palette draw -> KICK=%s BASS=%s LINE=%s PERC=%s EVENTS=%s ATMOS=%s (spread %d%%)\\n",
+           ps_track_engine_name(0, ps_track_engine_now(0)), ps_track_engine_name(1, ps_track_engine_now(1)),
+           ps_track_engine_name(2, ps_track_engine_now(2)), ps_track_engine_name(3, ps_track_engine_now(3)),
+           ps_track_engine_name(4, ps_track_engine_now(4)), ps_track_engine_name(5, ps_track_engine_now(5)),
+           genre_gram[g].spread);
+}
+static void genre_grammar_apply(int g)
+{
+    const genre_gram_t *gr = &genre_gram[g];
+    const genre_gramx_t *gx = &genre_gramx[g];
+    ps_grammar_t gg;
+    int i;
+    memset(&gg, 0, sizeof gg);
+    gg.on = 1;
+    gg.swing = gr->swing;
+    gg.drum_w = gr->drum_w;
+    gg.poly = gr->poly;
+    gg.open = gr->open;
+    gg.hat_prob = gr->hat_prob;
+    gg.kick_mask = gr->kick;
+    gg.hat_mask = gr->hat;
+    gg.clap_mask = gr->clap;
+    gg.bass_mask = gr->bass;
+    for (i = 0; i < 16; i++)
+        gg.bass_off[i] = GRAM_OFFS[gr->off][i];
+    /* v39: the extension layer (all-zero for most rows) */
+    gg.mode = gx->mode;
+    gg.swing_mode = gx->swing_mode;
+    gg.swing_hats = gx->swing_hats;
+    gg.line_poly = gx->line_poly;
+    gg.bass_lead = gx->bass_lead;
+    gg.pat4 = gx->pat4;
+    gg.ghost_mask = gx->ghost_mask;
+    gg.ride_mask = gx->ride_mask;
+    for (i = 0; i < 4; i++) {
+        gg.chord[i] = gx->chord[i];
+        gg.p4_kick[i] = gx->p4_kick[i];
+        gg.p4_snare[i] = gx->p4_snare[i];
+        gg.p4_hat[i] = gx->p4_hat[i];
+        gg.p4_ghost[i] = gx->p4_ghost[i];
+    }
+    ps_grammar_set(&gg);
+    logmsg("genre: grammar %s — kick %04x hat %04x clap %04x bass %04x swing %d drumw %d poly %d open %d hatp %d\\n",
+           genre_defs[g].name, gg.kick_mask, gg.hat_mask, gg.clap_mask, gg.bass_mask,
+           gg.swing, gg.drum_w, gg.poly, gg.open, gg.hat_prob);
+    if (gx->mode || gx->pat4 || gx->ride_mask || gx->ghost_mask || gx->line_poly || gx->bass_lead || gx->swing_hats || gx->chord[0] || gx->chord[1] || gx->chord[2] || gx->chord[3])
+        logmsg("genre: grammar-x %s — mode %d swing_mode %d swing_hats %d line_poly %d bass_lead %d pat4 %d ghost %04x ride %04x chord %d/%d/%d/%d\n",
+               genre_defs[g].name, gg.mode, gg.swing_mode, gg.swing_hats, gg.line_poly, gg.bass_lead,
+               gg.pat4, gg.ghost_mask, gg.ride_mask, gg.chord[0], gg.chord[1], gg.chord[2], gg.chord[3]);
+}
+
+/* --- the families: name + first row (OFF is row 0, before PSY). --- */
+static const struct { const char *name; int first; } genre_families[GEN_FAM_N] = {
+    { "PSY", 1 }, { "TECHNO", 8 }, { "DANCE", 16 }, { "DARK", 24 }, { "BASS", 31 },
+    { "DUB", 41 }, { "ROCK", 45 }, { "GROOVE", 49 }, { "FEEL", 55 },
+};
+static const char *genre_name(int g) { return genre_defs[(g < 0 || g >= GENRE_N) ? 0 : g].name; }
+static int genre_family_of(int g)   /* -1 for OFF */
+{
+    if (g <= 0) return -1;
+    for (int f = GEN_FAM_N - 1; f >= 0; f--)
+        if (g >= genre_families[f].first) return f;
+    return 0;
+}
+static const char *genre_fit_name(int fit)
+{
+    return fit == GEN_FIT_NATIVE ? "NATIVE" : fit == GEN_FIT_STRETCH ? "STRETCH" : "SKETCH";
+}
+static uint16_t genre_fit_col(int fit)   /* NATIVE green, STRETCH white, SKETCH amber */
+{
+    return fit == GEN_FIT_NATIVE ? C_LATCH : fit == GEN_FIT_STRETCH ? C_TEXT : C_HELD;
+}
+/* A genre's effective echo values: its override if it has one, else
+ * the PAR defaults (FB 42, TIME 3/16, LEVEL 50). Used by the page
+ * (the breaks/echo line) and by the unit tests (the echo floor). */
+static int genre_ov_get(int g, int p, int dflt)
+{
+    const genre_def_t *d = &genre_defs[g];
+    for (int i = 0; i < 10 && d->ov[i].p >= 0; i++)
+        if (d->ov[i].p == p) return d->ov[i].v;
+    return dflt;
+}
+static int genre_echo_fb(int g) { return genre_ov_get(g, P_ECHO_FB, 42); }
+static int genre_echo_time(int g) { return genre_ov_get(g, P_ECHO_TIME, 0); }
+static int genre_echo_level(int g) { return genre_ov_get(g, P_ECHO_LEVEL, 50); }
+
+/* v25: the echo TIME's floor, by GET_* code (3/16, 1/8, 1/4T, 3/32),
+ * and the longest TIME that fits a given global BPM. A genre's TIME
+ * is validated against the current global BPM, never the genre's
+ * design BPM; if it does not fit, the longest TIME that does is
+ * used instead (3/32 fits any global BPM >= 48, and the range is
+ * 50..250, so there is always one). */
+static int genre_echo_time_floor(int t)
+{
+    static const int floor[4] = { 97, 65, 86, 48 };   /* GET_3_16, GET_1_8, GET_1_4T, GET_3_32 */
+    if (t < 0 || t > 3) t = 0;
+    return floor[t];
+}
+static int genre_echo_time_fit(int t, int bpm)
+{
+    static const int order[4] = { 0, 2, 1, 3 };   /* longest -> shortest: 3/16, 1/4T, 1/8, 3/32 */
+    int i;
+    if (t < 0 || t > 3) t = 0;
+    if (bpm >= genre_echo_time_floor(t)) return t;
+    for (i = 0; i < 4; i++)
+        if (bpm >= genre_echo_time_floor(order[i])) return order[i];
+    return 3;
+}
+
+/* --- GENRE-LOCK state, read by app/auto.h (patches/genre-lock.patch).
+ * Non-static by design: the unity TU (app.c -> auto.h) declares them
+ * extern. genre_lock_on is 0 when no genre is selected or the lock
+ * is off, and the chapter plan is then untouched. --- */
+int genre_lock_on = 0;
+int genre_lock_world = 2;   /* the selected genre's world */
+int genre_lock_root = 30;   /* the selected genre's root note (MIDI), 27..33 */
+int genre_lock_mac0 = 50, genre_lock_mac1 = 50, genre_lock_mac2 = 50, genre_lock_mac3 = 50;
+
+/* au_genre_apply() lives in the patched auto.h (unity TU): it moves
+ * a running AUTO PLAY set onto a genre picked mid-set (the macro
+ * glide values only — v25: the tempo base is the global BPM and is
+ * never moved). Declared here so genre_apply() can call it; the test
+ * build stubs it. */
+void au_genre_apply(const int mac[4]);
+
+/* --- state --- */
+static int genre_sel;              /* the selected row (GENRE_OFF = none) */
+static int genre_modified;         /* the user steered away from the preset (*) */
+static int genre_lock = 1;         /* GENRE-LOCK toggle, default ON */
+static int genre_scroll;           /* top visible row (0..GENRE_N-8) */
+static int genre_last_chapter = -1;   /* au.cur at the last poll (-1 = unset) */
+static int genre_active = 0;       /* also tentatively declared before render_frame() */
+static int genre_enter_page;
+static void genre_scroll_to_sel(void)
+{
+    int max_scroll = GENRE_N - GENRE_ROWS_VISIBLE;
+    if (max_scroll < 0) max_scroll = 0;
+    if (genre_sel < genre_scroll) genre_scroll = genre_sel;
+    if (genre_sel >= genre_scroll + GENRE_ROWS_VISIBLE)
+        genre_scroll = genre_sel - GENRE_ROWS_VISIBLE + 1;
+    if (genre_scroll < 0) genre_scroll = 0;
+    if (genre_scroll > max_scroll) genre_scroll = max_scroll;
+}
+/* the status line ("GENRE DARK PSY", "*" when modified) — the page,
+ * the log lines and the info blocks on every page share it. */
+static const char *genre_status_name(void)
+{
+    static char buf[32];
+    if (genre_sel == GENRE_OFF) return "OFF";
+    snprintf(buf, sizeof buf, "%s%s", genre_name(genre_sel), genre_modified ? "*" : "");
+    return buf;
+}
+static void genre_status_draw(int x, int y, int sc)
+{
+    if (genre_sel == GENRE_OFF) return;
+    char buf[40];
+    snprintf(buf, sizeof buf, "GENRE %s", genre_status_name());
+    ftext(x, y, sc, genre_defs[genre_sel].fit == GEN_FIT_SKETCH ? C_HELD : C_TEXT, buf);
+}
+
+/* --- persistence: warp.store2 (OBJ_GENRE, app.h — added by the
+ * v24 genre-lock patch, so the object number follows the enum, not
+ * a literal) — the genre index plus the GENRE-LOCK state. --- */
+#define GENRE_STORE_OBJ OBJ_GENRE
+typedef struct { uint8_t genre, lock, reserved[2]; } genre_store_t;
+static int genre_store_pack(uint8_t genre, uint8_t lock, genre_store_t *st)
+{
+    if (!st || genre >= GENRE_N) return -1;
+    st->genre = genre;
+    st->lock = lock ? 1 : 0;
+    st->reserved[0] = st->reserved[1] = 0;
+    return 0;
+}
+static int genre_store_unpack(const genre_store_t *st, size_t n, int *genre, int *lock)
+{
+    if (!st || n != sizeof(genre_store_t) || st->genre >= GENRE_N) return -1;
+    if (genre) *genre = st->genre;
+    if (lock) *lock = st->lock ? 1 : 0;
+    return 0;
+}
+static void genre_save(void)
+{
+    genre_store_t st;
+    if (genre_store_pack((uint8_t)genre_sel, (uint8_t)genre_lock, &st) != 0) return;
+    if (plat_store_save(GENRE_STORE_OBJ, &st, sizeof st) == 0)
+        logmsg("genre: saved %s (LOCK %s)\n", genre_status_name(), genre_lock ? "ON" : "OFF");
+}
+static int genre_load_saved(int *genre, int *lock)
+{
+    genre_store_t st;
+    int n = plat_store_load(GENRE_STORE_OBJ, &st, sizeof st);
+    if (n != (int)sizeof st) return -1;
+    return genre_store_unpack(&st, (size_t)n, genre, lock);
+}
+
+/* --- applying a genre: reset all P_ to PAR defaults (except the
+ * tempo — P_TEMPO is the global BPM, the user's, and a genre never
+ * touches it), then the bundle. The type/style calls are queued
+ * (ps_type/ps_line_style post a command the render drains at the
+ * next block begin, so a type takes from the next note;
+ * ps_bass_shape is immediate, from the next bar)
+ * — the log below therefore shows the intended types and the
+ * read-back of the synchronous state (BPM, world, root, macros,
+ * overrides), which is what the headless proof checks. --- */
+static void genre_apply(int g)
+{
+    const genre_def_t *d = &genre_defs[g];
+    int p, i;
+    for (p = 0; p < P_NPARAMS; p++)
+        if (p != P_TEMPO)   /* v25: the global BPM survives a genre pick */
+            ps_set(p, ps_param(p)->def);
+    ps_world(d->world);
+    /* v25: no tempo here. The global BPM is the user's (the GROOVE
+     * page TEMPO knob, 50..250, default 136); the genre's bpm is
+     * its design tempo, a reference only, never applied. */
+    ps_set(P_ROOT, d->root);
+    for (i = 0; i < 4; i++)
+        ps_set(P_ENERGY + i, d->mac[i]);
+    ps_type(PART_KICK, d->type[0]);
+    ps_type(PART_BASS, d->type[1]);
+    ps_type(PART_LINE, d->type[2]);
+    ps_type(PART_PERC, d->type[3]);
+    ps_type(PART_EVENTS, d->type[4]);
+    ps_type(PART_ATMOS, d->type[5]);
+    ps_bass_shape(d->shape);
+    ps_line_style(d->style);
+    for (i = 0; i < 10 && d->ov[i].p >= 0; i++)
+        ps_set(d->ov[i].p, d->ov[i].v);
+    ps_set(P_BREAKS, d->brk);
+    ps_set(P_BREAK_LEN, d->brk_len);
+    ps_set(P_BUILD_LEN, d->bld_len);
+    /* v25: the echo TIME is validated against the current global BPM
+     * (the genre's design BPM is never applied). A TIME that needs a
+     * higher BPM than the global one falls back to the longest TIME
+     * that fits — the genre's echo still sounds, at a subdivision the
+     * buffer holds. */
+    int applied_echo_time = ps_get(P_ECHO_TIME);
+    {
+        int fit = genre_echo_time_fit(applied_echo_time, ps_bpm());
+        if (fit != applied_echo_time) {
+            logmsg("genre: echo TIME %s needs BPM >= %d, global is %d — using %s\\n",
+                   ps_echo_time_name(applied_echo_time), genre_echo_time_floor(applied_echo_time),
+                   ps_bpm(), ps_echo_time_name(fit));
+            ps_set(P_ECHO_TIME, fit);
+            applied_echo_time = fit;
+        }
+    }
+    /* v36: the genre's rhythm grammar goes into the engine.
+     * v38 (F7): its voice palette is drawn onto the six tracks
+     * ONLY when the dice path asked for a draw (genre_draw_engines,
+     * set by genre_select_draw). A hand pick, a script pick and
+     * boot's restore preserve the performer's engines — the
+     * grammar lands, the engines stay theirs. */
+    genre_grammar_apply(g);
+    if (genre_draw_engines)
+        genre_roll_engines(g);
+    else
+        logmsg("genre: engines preserved — the performer's set stays (v38 F7)\n");
+    /* AUTO PLAY: the set owns the macros/root while it runs
+     * (au_push rewrites them every bar), so a genre picked mid-set
+     * has to move the set, not just the knobs. au_genre_apply()
+     * moves au.val to the genre's macros (and, with the lock on, the
+     * current chapter's macros too). The tempo is never moved: the
+     * set's tempo base (au.base) is the global BPM, and only the
+     * TEMPO knob moves it. The root goes through ps_auto_root (the
+     * chapter staging consumes it at the next drop; with the lock on,
+     * the plan clamps later chapters near it). With AUTO PLAY off,
+     * clear any stale auto root so P_ROOT governs. */
+    int au_on = 0;
+    r36s_expect("autoplay", &au_on);
+    int root_note = ps_world_root(d->world) + d->root;
+    if (root_note < 27) root_note = 27;
+    if (root_note > 33) root_note = 33;
+    if (au_on) {
+        ps_auto_root(root_note);
+        int mac[4] = { d->mac[0], d->mac[1], d->mac[2], d->mac[3] };
+        au_genre_apply(mac);
+    } else {
+        ps_auto_root(0);
+    }
+    logmsg("genre: applied %s (row %d/%d, %s, %s, %s) -> world %d %s design-bpm %d root %+d (note %d) mac %d/%d/%d/%d shape %s style %s types %s/%s/%s/%s/%s/%s breaks %d/%s/%s echo FB%d %s LVL%d [readback bpm=%d world=%d root=%d mac=%d/%d/%d/%d shape=%s]\n",
+           d->name, g, GENRE_N - 1, genre_families[d->family].name, genre_fit_name(d->fit),
+           d->tag == GEN_TAG_FEEL ? "feel" : "rhythm",
+           d->world, ps_world_name(d->world), d->bpm, d->root, root_note,
+           d->mac[0], d->mac[1], d->mac[2], d->mac[3],
+           ps_bass_shape_name(d->shape), ps_line_style_name(d->style),
+           ps_type_name(PART_KICK, d->type[0]), ps_type_name(PART_BASS, d->type[1]),
+           ps_type_name(PART_LINE, d->type[2]), ps_type_name(PART_PERC, d->type[3]),
+           ps_type_name(PART_EVENTS, d->type[4]), ps_type_name(PART_ATMOS, d->type[5]),
+           d->brk, ps_phase_name(P_BREAK_LEN, d->brk_len), ps_phase_name(P_BUILD_LEN, d->bld_len),
+           genre_echo_fb(g), ps_echo_time_name(applied_echo_time), genre_echo_level(g),
+           ps_bpm(), ps_world_now(), ps_get(P_ROOT),
+           ps_get(P_ENERGY), ps_get(P_DETAIL), ps_get(P_DARK), ps_get(P_DRIFT),
+           ps_bass_shape_name(ps_bass_shape_now()));
+}
+/* keep the GENRE-LOCK globals (auto.h) in step with the selection:
+ * the lock constrains chapters only while a genre is selected and
+ * the toggle is on. */
+static void genre_lock_sync(void)
+{
+    if (genre_sel == GENRE_OFF || !genre_lock) {
+        genre_lock_on = 0;
+        return;
+    }
+    const genre_def_t *d = &genre_defs[genre_sel];
+    genre_lock_on = 1;
+    genre_lock_world = d->world;
+    int root_note = ps_world_root(d->world) + d->root;
+    if (root_note < 27) root_note = 27;
+    if (root_note > 33) root_note = 33;
+    genre_lock_root = root_note;
+    genre_lock_mac0 = d->mac[0];
+    genre_lock_mac1 = d->mac[1];
+    genre_lock_mac2 = d->mac[2];
+    genre_lock_mac3 = d->mac[3];
+}
+/* v36: read-backs for the DICE page (part_macro.c): the selected
+ * genre, and whether GENRE-LOCK currently binds (a genre selected
+ * AND the lock on — genre_lock_on already encodes exactly that). */
+int genre_current(void) { return genre_sel; }
+int genre_locked_now(void) { return genre_lock_on && genre_sel != GENRE_OFF; }
+static void genre_select(int sel)
+{
+    if (sel < 0 || sel >= GENRE_N) return;
+    /* max2frames: a hand pick clears the dice roll's register
+     * offset — rolled states sound two octaves down, hand-picked
+     * states sound as written. (The dice path re-sets it after
+     * its own select returns; see dice_full_reroll.) */
+    if (ps_roll_oct_now() != 0) {
+        ps_roll_oct(0);
+        logmsg("genre: hand pick — the dice roll's -2 octave register is cleared\n");
+    }
+    genre_sel = sel;
+    genre_scroll_to_sel();
+    genre_modified = 0;
+    genre_last_chapter = -1;   /* re-arm the chapter-change rule */
+    genre_lock_sync();
+    if (sel == GENRE_OFF) {
+        ps_grammar_set(NULL);   /* v36: OFF means the native groove too — no grammar lingers */
+        logmsg("genre: OFF (the engine is as the user left it)\n");
+    } else {
+        genre_apply(sel);
+    }
+    genre_save();
+    live_dirty = 1;
+}
+/* v38 (audit F7): the DICE path's select — the one caller allowed
+ * to draw the genre's palette onto the tracks (a re-roll is a
+ * regeneration; a pick is not). dice_full_reroll (part_macro.c)
+ * calls this instead of genre_select. */
+static void genre_select_draw(int sel)
+{
+    genre_draw_engines = 1;
+    genre_select(sel);
+    genre_draw_engines = 0;
+}
+/* A toggles GENRE-LOCK (default ON). Only on the GENRE page with a
+ * genre selected: with OFF there is nothing to lock. */
+static void genre_lock_toggle(void)
+{
+    if (!genre_active || genre_sel == GENRE_OFF) return;
+    genre_lock = !genre_lock;
+    genre_lock_sync();
+    genre_save();
+    logmsg("genre: LOCK %s\n", genre_lock ? "ON (chapters stay in the genre)" : "OFF (chapters roam)");
+    live_dirty = 1;
+}
+/* D-pad U/D on the GENRE page cycles the genre, with wrap; anywhere
+ * else it still drives the PRESET encoder. Returns 1 when consumed. */
+static int genre_cycle_enc(int d)
+{
+    if (!genre_active) return 0;
+    genre_select((genre_sel + d + GENRE_N) % GENRE_N);
+    return 1;
+}
+/* L1/R1 on the GENRE page jump by family: the next/previous family's
+ * first genre, wrapping (FEEL -> PSY, PSY -> FEEL; from OFF, R1 goes
+ * to PSY's first, L1 to FEEL's first). Anywhere else they still
+ * drive the ALGO encoder. Returns 1 when consumed. */
+static int genre_family_enc(int d)
+{
+    if (!genre_active) return 0;
+    int fam = genre_family_of(genre_sel);
+    int next;
+    if (fam < 0) next = d > 0 ? GEN_FAM_PSY : GEN_FAM_FEEL;
+    else next = (fam + d + GEN_FAM_N) % GEN_FAM_N;
+    genre_select(genre_families[next].first);
+    return 1;
+}
+/* --- navigation: GENRE sits one SELECT step past CALIB (GLOBAL ->
+ * VIS -> HOOKS -> CALIB -> GENRE in this copy; after DICE at merge
+ * — see the page-order note at the top). SELECT left from GENRE goes
+ * back to DICE, right opens CONTROLS (v29d — the cycle wraps from
+ * CONTROLS back to MAIN), and any firmware
+ * page change closes it (genre_poll, after every app_frame). Leaving
+ * GENRE does not un-apply the genre. --- */
+static void genre_open(void)
+{
+    genre_active = 1;
+    genre_enter_page = r36s_page_now();
+    live_dirty = 1;
+    logmsg("genre: GENRE page on (SELECT right past DICE)\n");
+}
+static void genre_close(void)
+{
+    genre_active = 0;
+    live_dirty = 1;
+    logmsg("genre: GENRE page off\n");
+}
+/* v24 (merge): the DICE page's right turn opens GENRE through this
+ * hook. part_macro.c declares it weak — part 1's contract was that
+ * part 3 would define it, but part 3 wired GENRE at CALIB instead,
+ * so the merge adds it here. DICE calls it with d > 0 while GENRE
+ * is not active; it returns 1 when GENRE opened (DICE then closes),
+ * 0 when there is nothing to do. */
+int genre_select_enc(int d)
+{
+    if (d > 0 && !genre_active) {
+        genre_open();
+        return 1;
+    }
+    return 0;
+}
+static void genre_poll(void)
+{
+    if (genre_active && r36s_page_now() != genre_enter_page) {
+        genre_close();
+        logmsg("genre: GENRE page off (firmware page changed to %s)\n", r36s_page_name());
+    }
+    if (genre_sel == GENRE_OFF) return;
+    const genre_def_t *d = &genre_defs[genre_sel];
+    int au_on = 0, chap = -1;
+    r36s_expect("autoplay", &au_on);
+    if (au_on) {
+        r36s_expect("chapter", &chap);
+        if (genre_last_chapter >= 0 && chap != genre_last_chapter && !genre_lock_on) {
+            /* LOCK OFF: the first chapter change moves the engine on
+             * from the preset. */
+            genre_modified = 1;
+            logmsg("genre: modified (*) — chapter %d moved on from %s (LOCK OFF)\n", chap, d->name);
+        }
+        genre_last_chapter = chap;
+        return;   /* AUTO PLAY on + LOCK on: chapters stay in-genre by
+                   * construction; a hand change is transient (AU_HOLD)
+                   * and does not mark the genre modified. */
+    }
+    /* AUTO PLAY off: an exact comparison against the applied bundle
+     * — a hand change to the world, macros or root marks the
+     * genre modified. The tempo is not compared: it is the global
+     * BPM, the user's, and a genre never sets it. */
+    if (!genre_modified &&
+        (ps_world_now() != (int)d->world ||
+         ps_get(P_ENERGY) != (int)d->mac[0] || ps_get(P_DETAIL) != (int)d->mac[1] ||
+         ps_get(P_DARK) != (int)d->mac[2] || ps_get(P_DRIFT) != (int)d->mac[3] ||
+         ps_get(P_ROOT) != (int)d->root)) {
+        genre_modified = 1;
+        logmsg("genre: modified (*) — the user steered away from %s (world=%d bpm=%d root=%d mac=%d/%d/%d/%d)\n",
+               d->name, ps_world_now(), ps_bpm(), ps_get(P_ROOT),
+               ps_get(P_ENERGY), ps_get(P_DETAIL), ps_get(P_DARK), ps_get(P_DRIFT));
+    }
+}
+/* Boot: re-apply the stored genre, if any (called from main(), after
+ * app_init, so it lands before AUTO PLAY's default start). */
+static void genre_boot(void)
+{
+    int g = GENRE_OFF, lock = 1;
+    if (genre_load_saved(&g, &lock) != 0) return;
+    genre_lock = lock ? 1 : 0;
+    if (g == GENRE_OFF) {
+        logmsg("genre: stored OFF (LOCK %s)\n", genre_lock ? "ON" : "OFF");
+        return;
+    }
+    logmsg("genre: restoring stored %s (LOCK %s)\n", genre_name(g), genre_lock ? "ON" : "OFF");
+    genre_select(g);   /* v38 (F7): a plain select preserves engines — the saved engines stay the performer's */
+}
+/* --- the page itself: a scrollable list of the 60 genres (OFF at
+ * the top), the selected one in red, the fit tag in its colour
+ * (NATIVE green, STRETCH white, SKETCH amber), the family header,
+ * the selected genre's preset detail, the SKETCH "needs" note, the
+ * LOCK state, and the shared chrome (BPM, AUTO PLAY — the v13
+ * knob-select works here too: the right stick drives the selected
+ * knob on GENRE, like VIS/HOOKS/CALIB). --- */
+static void render_genre(void)
+{
+    frect(0, 0, 640, 480, r36s_vis_part_col(1, 14));   /* v32: the theme's list plate */
+    hostpage_frame();   /* v38 (F5): the framed field, as the firmware pages have */
+    /* max2frames: the HEADER FRAME (4,4,464,54) — the title,
+     * world, subtitle, family header and the BEAT readout all
+     * live inside it, clipped at its right edge (468), which is
+     * the preview frame's left edge: nothing reaches under the
+     * preview any more, structurally. */
+    frm_push_clip(4, 4, 464, 54);
+    ftext(8, 6, 2, C_TEXT, "GENRE");
+    {
+        const char *w = ps_world_name(ps_world_now());
+        int x = 8 + ftext_w("GENRE", 2) + 8;
+        ftext(x, 6, 2, C_DIMT, page_pos_text());   /* v29d: the page-cycle position */
+        x += ftext_w(page_pos_text(), 2) + 8;
+        for (int i = 0; w[i]; i++, x += 8)
+            ftext(x, 6, 2, r36s_vis_world_col(i), (char[]){ w[i], 0 });
+    }
+    el_beat_readout(468, 6);   /* max2frames: the shared BEAT element, right-aligned to the header frame's edge */
+    ftext(8, 44, 2, C_DIMT, "SIXTY GENRES - PICK ONE, STEER IT");   /* v36: size 2 (was 1); max2tess: shortened to end left of the mini-viz strip */
+    /* the family header + the window readout, top right. The rows are
+     * numbered as the log numbers them (OFF = 0, PSYTRANCE = 1, ...),
+     * so the window is scroll .. scroll+7, not 1-based. */
+    {
+        char fh[48];
+        int fam = genre_family_of(genre_sel);
+        int lo = genre_scroll;
+        int hi = genre_scroll + GENRE_ROWS_VISIBLE - 1;
+        if (hi > GENRE_N - 1) hi = GENRE_N - 1;
+        if (fam < 0)
+            snprintf(fh, sizeof fh, "FAMILY: -  ROWS %d-%d OF %d", lo, hi, GENRE_N);
+        else
+            snprintf(fh, sizeof fh, "FAMILY: %s %d/9  ROWS %d-%d OF %d",
+                     genre_families[fam].name, fam + 1, lo, hi, GENRE_N);
+        ftext(468 - ftext_w(fh, 2), 44, 2, C_DIMT, fh);   /* max2tess: kept left of the mini-viz strip */   /* v36: size 2 (was 1) */
+    }
+    frm_pop();
+    /* max2frames: the LIST FRAME (4,56,462,240) — the rows are
+     * clipped at x 466, the preview frame's edge; the list is
+     * sized to the space actually left, not painted under. */
+    frm_push_clip_box(4, 56, 462, 240);   /* v38 (F5): the list's frame (rows end at 294) */
+    /* the visible rows: 8 rows, 34 px each, from y 60. Name (size 2)
+     * on the first line, BPM + world + fit + tag (size 1) below it. */
+    for (int i = 0; i < GENRE_ROWS_VISIBLE; i++) {
+        int g = genre_scroll + i;
+        if (g >= GENRE_N) break;
+        int y = 60 + i * 34;
+        int sel = (g == genre_sel);
+        if (sel) ftext(8, y, 2, 0xF800u, ">");
+        if (g == GENRE_OFF) {
+            ftext(32, y, 2, sel ? 0xF800u : C_DIMT, "OFF");
+            ftext(32, y + 20, 2, C_DIMT, "generative only, as the user left it");   /* v36: size 2 (was 1) */
+        } else {
+            const genre_def_t *d = &genre_defs[g];
+            ftext(32, y, 2, sel ? 0xF800u : C_DIMT, d->name);
+            /* detail: "design 150 BPM - FROSTWIRE - " + fit (its colour)
+             * + " - RHYTHM". The BPM shown is the genre's design tempo;
+             * the music plays at the global BPM (the info block below). */
+            char pre[64], post[16];
+            int dx = 32;
+            snprintf(pre, sizeof pre, "design %d BPM - %s - ", d->bpm, ps_world_name(d->world));
+            ftext(dx, y + 20, 2, C_DIMT, pre);   /* v36: the row detail is size 2 (was 1) — it fits the 34 px row like HOOKS' */
+            dx += ftext_w(pre, 2);
+            ftext(dx, y + 20, 2, genre_fit_col(d->fit), genre_fit_name(d->fit));
+            dx += ftext_w(genre_fit_name(d->fit), 2);
+            snprintf(post, sizeof post, " - %s", d->tag == GEN_TAG_FEEL ? "FEEL" : "RHYTHM");
+            ftext(dx, y + 20, 2, C_DIMT, post);
+        }
+    }
+    /* scroll markers at the right edge: ^ when more above, v when
+     * more below (the ROWS readout above says the same thing). */
+    if (genre_scroll > 0)
+        ftext(456, 60, 2, C_DIMT, "^");   /* max2tess: was 624, under the mini-viz */
+    if (genre_scroll + GENRE_ROWS_VISIBLE < GENRE_N)
+        ftext(456, 60 + (GENRE_ROWS_VISIBLE - 1) * 34, 2, C_DIMT, "v");
+    frm_pop();
+    /* max2frames: the PRESET FRAME (4,300,632,72) — full width:
+     * it starts below the preview frame's bottom edge (296). */
+    frm_push_clip_box(4, 300, 632, 72);   /* v38 (F5): the preset block's frame (lines end at 372) */
+    /* the selected genre's preset, in full. */
+    if (genre_sel == GENRE_OFF) {
+        ftext(8, 306, 2, C_TEXT, "OFF - generative only");   /* v29e: was 340 */
+    } else {
+        const genre_def_t *d = &genre_defs[genre_sel];
+        char det[96], pre[80];
+        int dx = 8;
+        snprintf(pre, sizeof pre, "%s - design %d BPM - %s - ", d->name, d->bpm, ps_world_name(d->world));
+        ftext(dx, 306, 2, C_TEXT, pre);
+        dx += ftext_w(pre, 2);
+        ftext(dx, 306, 2, genre_fit_col(d->fit), genre_fit_name(d->fit));
+        dx += ftext_w(genre_fit_name(d->fit), 2);
+        snprintf(det, sizeof det, " - %s%s", d->tag == GEN_TAG_FEEL ? "FEEL" : "RHYTHM",
+                 genre_modified ? "  *" : "");
+        ftext(dx, 306, 2, C_TEXT, det);
+        /* the six part types. */
+        snprintf(det, sizeof det, "K %s  B %s  L %s  P %s  E %s  A %s",
+                 ps_type_name(PART_KICK, d->type[0]), ps_type_name(PART_BASS, d->type[1]),
+                 ps_type_name(PART_LINE, d->type[2]), ps_type_name(PART_PERC, d->type[3]),
+                 ps_type_name(PART_EVENTS, d->type[4]), ps_type_name(PART_ATMOS, d->type[5]));
+        ftext(8, 326, 2, C_DIMT, det);   /* v29e: was 360; v35: size 2 (worst case 54 chars = 430 px — every type name is <= 7 chars) */
+        /* SKETCH: the honest note. Anything else: breaks + echo. */
+        if (d->fit == GEN_FIT_SKETCH) {
+            snprintf(det, sizeof det, "SKETCH - needs: %s", d->needs ? d->needs : "?");
+            ftext(8, 344, 2, C_HELD, det);   /* v29e: was 378; v35: size 2 */
+        } else {
+            static const char *const BLN[5] = { "WORLD", "4", "8", "16", "32" };
+            static const char *const BDN[3] = { "2", "4", "8" };
+            snprintf(det, sizeof det, "BREAKS %d - BREAK %s - BUILD %s - ECHO FB %d %s LVL %d",
+                     d->brk, BLN[d->brk_len], BDN[d->bld_len],
+                     genre_echo_fb(genre_sel), ps_echo_time_name(ps_get(P_ECHO_TIME)),
+                     genre_echo_level(genre_sel));
+            ftext(8, 344, 2, C_DIMT, det);   /* v35: size 2 (was 1) */
+        }
+    }
+    /* GENRE-LOCK state. */
+    {
+        char lb[72];
+        if (genre_sel == GENRE_OFF)
+            snprintf(lb, sizeof lb, "LOCK %s - no genre selected", genre_lock ? "ON" : "OFF");
+        else if (genre_lock)
+            snprintf(lb, sizeof lb, "LOCK ON - chapters stay in %s", genre_name(genre_sel));
+        else
+            snprintf(lb, sizeof lb, "LOCK OFF - chapters roam");
+        ftext(8, 360, 2, genre_lock ? C_LATCH : C_DIMT, lb);   /* v29e: was 396. max2frames: 360, not 362 — the PRESET frame's bottom border sits at 370 and must not touch the glyphs */
+    }
+    hook_status_draw(372, 360, 2, 30);   /* the hook status joins the LOCK line's right side (drawn inside the PRESET frame) */
+    frm_pop();
+    /* info block: BPM, AUTO PLAY, the hook. v36: the block is
+     * size 2 throughout (it was this page's last size-1 holdout);
+     * AUTO PLAY and the hook move to their own line at 402 to
+     * make room — the strip still owns the band below. */
+    {
+        char buf[32];
+        int au_on = 0;
+        r36s_expect("autoplay", &au_on);
+        /* max2frames: the INFO FRAME (4,372,632,10) — the BPM
+         * line moved up from 380 to 372 so it abuts the PRESET
+         * frame and clears the strip frame (382). */
+        frm_push_clip(4, 372, 632, 10);
+        snprintf(buf, sizeof buf, "%d BPM global", ps_bpm());
+        ftext(8, 372, 2, C_TEXT, buf);   /* v36: size 2 (was 1) */
+        /* v20: play/pause state indicator, right of the battery. */
+        {
+            char bb[20];
+            int px = 8 + ftext_w(buf, 2) + 16;
+            battery_text(bb, sizeof bb);
+            if (bb[0]) { ftext(px, 372, 2, C_TEXT, bb); px += ftext_w(bb, 2) + 16; }
+            play_ind_draw(px, 372, 2);
+            /* the genre, right of the play indicator (as on VIS /
+             * HOOKS / CALIB — the status line on every page). */
+            genre_status_draw(px + 8 + ftext_w("PLAYING", 2) + 16, 372, 2);
+        }
+        /* v36: AUTO PLAY rides the right end of the BPM line (the
+         * strip's label row owns the band below 400 — a second
+         * line there collided with it), and the hook status joins
+         * the LOCK line's right side, also size 2. */
+        ftext(470, 372, 2, au_on ? C_LATCH : 0xF800u, au_on ? "AUTO PLAY ON" : "AUTO PLAY OFF");
+        frm_pop();
+        frm_push_clip(4, 442, 632, 20);   /* max2frames: the HINT FRAME */
+        ftext(8, 448, 2, C_DIMT, "D-PAD U/D GENRE   A LOCK   L1/R1 FAMILY   D-PAD L/R PAGE   R3 ECHO");   /* v35: size 2 (was 1) */
+        frm_pop();
+        el_knob_strip();   /* v29e: the frame */
+    }
+}
+/* ============================================================
+ * R36S port — part_controls.c: the CONTROLS page (v29d)
+ *
+ * A pure-HUD text page in the CALIB mould that teaches the whole
+ * instrument: the two-step quit first and prominent, then play,
+ * pages, worlds, knobs, flippers, buttons, AUTO PLAY, the page
+ * list and the screensaver. It is the LAST page of the SELECT
+ * cycle — one step past GENRE — so no existing page moved when it
+ * arrived; the cycle wraps from CONTROLS back to MAIN (the wrap
+ * itself lives in hostpage_select_enc, part_hooks.c). The content
+ * is longer than one screen, so D-pad U/D scrolls it
+ * (controls_scroll_enc, in the U/D dispatch chain after HOOKS /
+ * GENRE / CALIB, like the other list pages). Any firmware page
+ * change closes it (controls_poll, after every app_frame). Like
+ * GENRE it is not parked by the idle screensaver — render
+ * priority puts the idle VIS over it and it is still there on
+ * wake, so the screensaver's pure-picture rule is untouched.
+ *
+ * v35: the type doubles (Ian: "info page maybe larger font —
+ * at least double"). Body and headers render at FONT35 size 2
+ * (was 1), pitch 16, 18 rows in the window; the subtitle and
+ * the LINES readout double too. All 104 lines stay reachable
+ * by the same D-pad U/D scroll — nothing was deleted to make
+ * it fit — and a scrollbar at the right edge (dim track, theme
+ * accent thumb) shows where the window sits.
+ *
+ * v36: doubled AGAIN (Ian on v35, on the device: the type was
+ * still "very very very difficult to read"). The body and the
+ * section headers render at size 4 (20 px glyphs), the subtitle
+ * and the quit banner at size 3; the whole text is re-wrapped
+ * to 38 columns for the wider face (105 -> 168 lines, wording
+ * unchanged, two v36 paragraphs added: the dice's full
+ * regeneration and the genres' own rhythms), pitch 24, 14 rows
+ * in the window, and the scroll steps three lines a press.
+ * ============================================================ */
+static int controls_active = 0;   /* also tentatively declared before render_frame() */
+static int controls_enter_page;
+static int controls_scroll;
+
+/* v39: the audio watcher lives in part_main.c; the CONTROLS page
+ * shows its reset count and carries the manual AUDIO RESET. */
+int audio_resets_total(void);
+void audio_reset_manual(void);
+static char controls_counter_buf[48];
+static const char *controls_counter_text(void)
+{
+    snprintf(controls_counter_buf, sizeof controls_counter_buf,
+             "  AUDIO RESETS SO FAR: %d", audio_resets_total());
+    return controls_counter_buf;
+}
+/* A on CONTROLS: the manual audio reset (the BTN_SOUTH dispatch
+ * routes here while the page is open). */
+static void controls_audio_reset(void)
+{
+    if (!controls_active) return;
+    audio_reset_manual();
+    live_dirty = 1;
+}
+
+static void controls_open(void)
+{
+    controls_active = 1;
+    controls_enter_page = r36s_page_now();
+    controls_scroll = 0;
+    live_dirty = 1;
+    logmsg("controls: CONTROLS page on (SELECT right past GENRE)\n");
+}
+static void controls_close(void)
+{
+    controls_active = 0;
+    live_dirty = 1;
+    logmsg("controls: CONTROLS page off\n");
+}
+static void controls_poll(void)
+{
+    if (!controls_active) return;
+    if (r36s_page_now() != controls_enter_page) {
+        controls_close();
+        logmsg("controls: CONTROLS page off (firmware page changed to %s)\n", r36s_page_name());
+    }
+}
+
+/* the text: head = a section header (red, the house accent),
+ * otherwise a body line in the normal text colour. Indented
+ * continuation lines start with two spaces. */
+struct ctl_line { const char *s; int head; };
+static const struct ctl_line controls_lines[] = {
+    { "TO QUIT", 1 },
+    { "THE RED LINE AT THE TOP OF THIS", 0 },
+    { "  PAGE. PRESS THEM TOGETHER,", 0 },
+    { "THEN TOGETHER AGAIN WITHIN 5 S. ANY", 0 },
+    { "  OTHER KEY (OR LETTING", 0 },
+    { "THE 5 S RUN OUT) CANCELS. FROM THE", 0 },
+    { "  SCREENSAVER, THE FIRST", 0 },
+    { "PRESS WAKES IT INSTEAD OF QUITTING.", 0 },
+    { "THE BASICS", 1 },
+    { "START - PLAY / PAUSE", 0 },
+    { "THE PLAY INDICATOR IS A TINY DANCER", 0 },
+    { "  (THE SAME DANCER AS THE DANCER VIS", 0 },
+    { "  MODE, SMALL): GREEN AND DANCING", 0 },
+    { "  MEANS PLAYING; RED AND FROZEN", 0 },
+    { "  MID-STEP MEANS STOPPED. THE WORD", 0 },
+    { "  BESIDE HER SAYS IT TOO.", 0 },
+    { "SELECT (ON THE GLOBAL PAGE) - SAVE", 0 },
+    { "D-PAD LEFT / RIGHT - PAGE. THE PAGES", 0 },
+    { "  LOOP ROUND: AFTER CONTROLS COMES", 0 },
+    { "  MAIN AGAIN, AND BACKWARDS TOO.", 0 },
+    { "D-PAD UP / DOWN - WORLD (THE", 0 },
+    { "  PRESET). ON HOOKS AND GENRE IT MOVES", 0 },
+    { "  THE LIST; ON THIS PAGE IT SCROLLS.", 0 },
+    { "VOLUME + / - - MASTER VOLUME", 0 },
+    { "FN - JUMP STRAIGHT TO THE GLOBAL", 0 },
+    { "  PAGE", 0 },
+    { "KNOBS", 1 },
+    { "L2 / R2 - CHOOSE THE KNOB (K1 K2 K3", 0 },
+    { "  K4, AND ROUND AGAIN) (ON A TRACK", 0 },
+    { "  PAGE THERE IS A FIFTH: K5 ENGINE.)", 0 },
+    { "RIGHT STICK UP / DOWN - TURN THE", 0 },
+    { "  CHOSEN KNOB", 0 },
+    { "RIGHT STICK LEFT / RIGHT - ON A TRACK", 0 },
+    { "  PAGE, STEP THE VOICE INSIDE THE", 0 },
+    { "  ENGINE: THE CORE TYPE, A SIXOP PATCH", 0 },
+    { "  BY NAME, A CHORD, A SPEECH GROUP, A", 0 },
+    { "  SAMPLER BED, OR IT SAYS ONE VOICE.", 0 },
+    { "LEFT STICK - NAVIGATION: ON ECHO IT", 0 },
+    { "  MOVES THE GRID CURSOR - A PUNCHES", 0 },
+    { "  THE CELL. ON LINE-SEQ IT STEPS THE", 0 },
+    { "  LINE STYLE. ELSEWHERE IT WORKS", 0 },
+    { "  LIKE THE D-PAD: LEFT / RIGHT TURN", 0 },
+    { "  THE PAGE, UP / DOWN MOVE THROUGH", 0 },
+    { "  THE PAGE. ON CALIB IT JUST READS.", 0 },
+    { "TRACK ENGINES", 1 },
+    { "EVERY TRACK PAGE (KICK BASS PERC", 0 },
+    { "  EVENTS ATMOS LINE) HAS A FIFTH KNOB:", 0 },
+    { "  K5 ENGINE. CHOOSE IT WITH L2 / R2", 0 },
+    { "  LIKE THE OTHERS - THE STRIP SCROLLS", 0 },
+    { "  TO SHOW IT - AND TURN IT WITH THE", 0 },
+    { "  RIGHT STICK. CORE IS THE TRACK'S OWN", 0 },
+    { "  VOICE; THE REST LEND IT A BANK VOICE", 0 },
+    { "  - THE SAME FULL LIST ON EVERY TRACK:", 0 },
+    { "  ALL 42 BANK ENGINES, DRUMS AND NOISE", 0 },
+    { "  INCLUDED, NOT JUST THE TWELVE THE", 0 },
+    { "  MACRO PAGE OFFERS. THE PATTERN NEVER", 0 },
+    { "  CHANGES, ONLY THE VOICE - AND A", 0 },
+    { "  CHANGE CROSSFADES OVER TWO BEATS,", 0 },
+    { "  NEVER A CUT. GENRES, THE DICE AND", 0 },
+    { "  AUTO PLAY NEVER TOUCH IT: ONLY YOU", 0 },
+    { "  DO.", 0 },
+    { "310 VOICES - EVERY VOICE ON EVERY", 0 },
+    { "  TRACK (NOTES)", 0 },
+    { "PERFORMANCE", 1 },
+    { "GLOBAL K3 IS PERFORMANCE: FULL NEVER", 0 },
+    { "  SLOWS THE RENDER DOWN, AUTO LIGHTENS", 0 },
+    { "  IT WHEN IT RUNS HOT (AS IT ALWAYS", 0 },
+    { "  HAS), ECONOMY HOLDS THE LIGHTER", 0 },
+    { "  RENDER ON. THE NUMBERS BESIDE IT ARE", 0 },
+    { "  THE LOAD AND ITS PEAK - ! MEANS IT", 0 },
+    { "  IS RUNNING LIGHT. IT IS NOT SAVED:", 0 },
+    { "  IT STARTS AT AUTO.", 0 },
+    { "THEMES", 1 },
+    { "GLOBAL K2 CHOOSES THE THEME: TEN OF", 0 },
+    { "  THEM - NEON ACID INFRA ICE MONO", 0 },
+    { "  EMBER VIOLET FOREST BLOOD SOLAR. A", 0 },
+    { "  THEME IS NOW THE WHOLE LOOK, NOT", 0 },
+    { "  JUST A COLOUR: ITS OWN TYPEFACE ON", 0 },
+    { "  THE FIRMWARE PAGES, ITS OWN COLOURS", 0 },
+    { "  IN THE STRIP AND ON THE HOST PAGES,", 0 },
+    { "  AND ITS OWN BACKDROP ARTWORK UNDER", 0 },
+    { "  THE PAGES. THE ARTWORK LIVES IN THE", 0 },
+    { "  PLATES FOLDER BESIDE THE PROGRAM - A", 0 },
+    { "  MISSING PLATE JUST MEANS THE PLAIN", 0 },
+    { "  BACKGROUND, NEVER A FAILURE. THE", 0 },
+    { "  PICTURE MODES THAT PAINT THEIR OWN", 0 },
+    { "  SCREEN (THE DANCER, GOOM, THE", 0 },
+    { "  SCENES) WEAR NO ART - THEY ARE THE", 0 },
+    { "  PICTURE. THE THEME IS SAVED WITH THE", 0 },
+    { "  OTHER GLOBAL SETTINGS.", 0 },
+    { "THE FLIPPERS (L1 / R1)", 1 },
+    { "L1 / R1 - THE ALGO ENCODER, ON MOST", 0 },
+    { "  PAGES", 0 },
+    { "ON HOOKS - CYCLE THE HOOK VOICE", 0 },
+    { "  (LUSH, THE DX9 VOICES)", 0 },
+    { "ON GLOBAL - CYCLE THE MACRO TRACK'S", 0 },
+    { "  ENGINE (THE PANEL SAYS WHICH, NEXT", 0 },
+    { "  TO 'L1/R1 ENGINE')", 0 },
+    { "ON GENRE - JUMP A WHOLE FAMILY", 0 },
+    { "THE BUTTONS (A B X Y)", 1 },
+    { "A B X Y - ONE-SHOT NOTES (F3 G3 A3", 0 },
+    { "  B3)", 0 },
+    { "ON THE ECHO PAGE - PUNCH THE FX GRID", 0 },
+    { "  INSTEAD (A QUICK CLICK LATCHES THE", 0 },
+    { "  CELL, HOLDING IS MOMENTARY)", 0 },
+    { "ON VIS - A CYCLES THE PICTURE. ON", 0 },
+    { "  HOOKS - A TOGGLES ROTATE. ON GENRE -", 0 },
+    { "  A TOGGLES GENRE-LOCK. ON MACRO AND", 0 },
+    { "  DICE - A ROLLS THE DICE.", 0 },
+    { "ON VIS - B TURNS CYCLE ON / OFF (THE", 0 },
+    { "  VIS PAGE'S STRIP SAYS WHICH - SEE", 0 },
+    { "  LEAVE IT ALONE, BELOW).", 0 },
+    { "R3 - JUMP STRAIGHT TO THE ECHO PAGE", 0 },
+    { "L3 - THE LIVE LAYER: GRID / MACRO", 0 },
+    { "AUTO PLAY", 1 },
+    { "THE AUTO PAGE DRIVES ITSELF: K1 ON /", 0 },
+    { "  OFF, K2 HOW LONG (30 / 60 / 90", 0 },
+    { "  MINUTES), K3 SEED, K4 PERFORM.", 0 },
+    { "IT PLAYS CHAPTERS - PARTS, FILLS AND", 0 },
+    { "  EFFECTS CHANGE BY THEMSELVES. THE", 0 },
+    { "  TEMPO IS ALWAYS THE ONE GLOBAL BPM:", 0 },
+    { "  SET IT WITH THE TEMPO KNOB ON THE", 0 },
+    { "  GROOVE PAGE AND EVERYTHING FOLLOWS -", 0 },
+    { "  HOOKS AND GENRES INCLUDED. ONLY YOU", 0 },
+    { "  CHANGE IT.", 0 },
+    { "THE DICE", 1 },
+    { "A ON DICE (OR ON MACRO) ROLLS IT,", 0 },
+    { "  AND THE FACE THAT LANDS SEEDS THE", 0 },
+    { "  NEW WORLD. THE K1 SLOT IN THE DICE", 0 },
+    { "  PAGE'S STRIP SETS ITS SIDES: 4, 6,", 0 },
+    { "  8, 12 OR 20 - FEWER SIDES, FEWER", 0 },
+    { "  WORLDS THAT COME ROUND AGAIN; MORE", 0 },
+    { "  SIDES, MORE WORLDS. IT REMEMBERS ITS", 0 },
+    { "  SIDES.", 0 },
+    { "A ROLL RE-DRAWS EVERY TRACK'S ENGINE", 0 },
+    { "  AND ITS RHYTHM TOO, INSIDE THE", 0 },
+    { "  ACTIVE GENRE'S RULES - WITH", 0 },
+    { "  GENRE-LOCK ON THE ROLL STAYS IN THE", 0 },
+    { "  LOCKED GENRE. THE TEMPO NEVER MOVES.", 0 },
+    { "THE GENRES", 1 },
+    { "EACH OF THE SIXTY HAS ITS OWN", 0 },
+    { "  RHYTHM, ITS OWN SWING AND ITS OWN", 0 },
+    { "  FAVOURITE VOICES, DRAWN FROM THE", 0 },
+    { "  WHOLE BANK WHEN YOU PICK IT. SOME", 0 },
+    { "  HAVE NO DRUMS AT ALL. OFF IS THE", 0 },
+    { "  PLAIN ENGINE, AS YOU LEFT IT.", 0 },
+    { "THE TEMPLATES (8, DSv1)", 1 },
+    { "SEQ TRACK MIX FX GEN TESS SCOPE SYS", 0 },
+    { "  VIS - THE OLD PAGES LIVE ON AS", 0 },
+    { "SUB-PAGES OF THEIR TEMPLATE: MAIN", 0 },
+    { "  GROOVE BREAK BUILD UNDER SEQ,", 0 },
+    { "THE SIX TRACKS UNDER TRACK, ECHO", 0 },
+    { "  UNDER FX, GLOBAL UNDER SYS.", 0 },
+    { "THE FOOTER OF EVERY PAGE NAMES", 0 },
+    { "  ITS TEMPLATE AND ITS PLACE:", 0 },
+    { "SEQ IS 1/8, SYS IS 7/8, THIS", 0 },
+    { "  MANUAL IS A SYS SUB-PAGE.", 0 },
+    { "LEAVE IT ALONE", 1 },
+    { "NO INPUT FOR A WHILE AND THE", 0 },
+    { "  SCREENSAVER SHOWS ONE", 0 },
+    { "FRAMELESS PICTURE - NO FRAME, NO", 0 },
+    { "  TEXT (GLOBAL K1 SETS", 0 },
+    { "HOW LONG FIRST). IT CHANGES PICTURE", 0 },
+    { "  BY ITSELF ONLY", 0 },
+    { "WHEN CYCLE IS ON (SET IT WITH B ON", 0 },
+    { "  THE VIS PAGE) -", 0 },
+    { "OFF, IT STAYS ON THE ONE PICTURE FOR", 0 },
+    { "  AS LONG AS YOU", 0 },
+    { "LEAVE IT. IN THE SCREENSAVER, A AND", 0 },
+    { "  B BOTH STEP THE", 0 },
+    { "PICTURE BY HAND AND STAY IN THE", 0 },
+    { "  PICTURE; ANY OTHER", 0 },
+    { "KEY WAKES IT, BACK WHERE YOU WERE.", 0 },
+    { "AUDIO", 1 },
+    { "IF THE SOUND EVER DIES WHILE THE", 0 },
+    { "  MUSIC IS PLAYING, WARP NOW", 0 },
+    { "RESETS ITS OWN AUDIO IN PLACE -", 0 },
+    { "  THE MUSIC KEEPS ITS PLACE.", 0 },
+    { "YOU CAN FORCE A RESET YOURSELF:", 0 },
+    { "  PRESS A ON THIS PAGE.", 0 },
+    { "THE FRAME", 1 },
+    { "EVERY PAGE SITS IN THE SAME GRID:", 0 },
+    { "  HEADER, FIELD, KNOB STRIP, FOCUS", 0 },
+    { "BAR, FOOTER. ONE LOOK ONLY - THE", 0 },
+    { "  THEME SYSTEM IS RETIRED. THE", 0 },
+    { "  WINDOW TOP RIGHT IS VIS, LIVE.", 0 },
+    { "TESSERACT (TEMPLATE 6/8)", 1 },
+    { "A CHAOS PAD ON TOP OF A CHAOS PAD.", 0 },
+    { "  LEFT STICK: X IS WARP, Y IS", 0 },
+    { "REVERB. RIGHT STICK: W IS GLITCH,", 0 },
+    { "  Z IS ECHO FEEDBACK. THE STICKS", 0 },
+    { "DRIVE THE SOUND WHILE YOU ARE ON", 0 },
+    { "  THE PAGE; LEAVING KEEPS THE", 0 },
+    { "VALUES, LIKE A KNOB TURN.", 0 },
+    { "FN CHANGES THE FORM: HYPERCUBE,", 0 },
+    { "  FIELDS, 24-CELL, ORGANIC. L2 / R2", 0 },
+    { "  CHOOSE THE KNOB HERE, AS ON", 0 },
+    { "  EVERY OTHER PAGE.", 0 },
+    { "ON THE DICE PAGE, D-PAD UP/DOWN", 0 },
+    { "  PICKS A TRACK AND X ARMS OR", 0 },
+    { "HOLDS IT: A ROLL ONLY RE-ROLLS", 0 },
+    { "  THE ARMED TRACKS.", 0 },
+    { NULL, 0 },   /* v39: the live counter line (controls_counter_text) */
+};
+#define CONTROLS_NLINES ((int)(sizeof controls_lines / sizeof controls_lines[0]))
+#define CONTROLS_ROWS_VISIBLE 12   /* v36: 12 rows of the size-4 face fill the window, clear of the strip's label row (v35: 18 at size 2). max2frames: 12 rows of the size-3 face at pitch 20 in the narrower window frame */
+#define CONTROLS_TOP_Y 92
+#define CONTROLS_PITCH 20          /* v36: the size-4 face is 20 px tall; 24 pitch (v35: 16 at size 2). max2frames: 20 — the size-3 face is 15 px tall */
+
+static int controls_scroll_max(void)
+{
+    int m = CONTROLS_NLINES - CONTROLS_ROWS_VISIBLE;
+    return m > 0 ? m : 0;
+}
+/* D-pad U/D on CONTROLS scrolls the text; anywhere else it falls
+ * through to the PRESET encoder (see the dispatch chain). */
+static int controls_scroll_enc(int d)
+{
+    if (!controls_active) return 0;
+    int s = controls_scroll + (d > 0 ? 3 : -3);   /* v36: three lines a press — the text is 168 lines now */
+    if (s < 0) s = 0;
+    if (s > controls_scroll_max()) s = controls_scroll_max();
+    controls_scroll = s;
+    live_dirty = 1;
+    return 1;
+}
+
+static void render_controls(void)
+{
+    frect(0, 0, 640, 480, r36s_vis_part_col(1, 14));   /* v32: the theme's list plate */
+    hostpage_frame();   /* v38 (F5): the framed field, as the firmware pages have */
+    /* title row: CONTROLS + position + the world name in the
+     * firmware's rainbow, beat count at the right (the house
+     * chrome, as on CALIB).
+     * max2frames: the HEADER FRAME (4,4,464,56). */
+    frm_push_clip(4, 4, 464, 56);
+    ftext(8, 6, 3, C_TEXT, "CONTROLS");   /* v36: size 3 (was 2) */
+    {
+        int mx = 8 + ftext_w("CONTROLS", 3) + 8;
+        ftext(mx, 6, 2, C_DIMT, page_pos_text());   /* v29d: the page-cycle position */
+        mx += ftext_w(page_pos_text(), 2) + 8;
+        const char *w = ps_world_name(ps_world_now());
+        for (int i = 0; w[i]; i++, mx += 8)
+            ftext(mx, 6, 2, r36s_vis_world_col(i), (char[]){ w[i], 0 });
+    }
+    el_beat_readout(468, 6);   /* max2frames: the shared BEAT element */
+    ftext(8, 44, 3, C_DIMT, "HOW TO PLAY IT");   /* v36: size 3 (was 2). max2frames: shortened again — at size 3 the old subtitle ran into the LINES readout (they share the row); the manual itself teaches the scrolling */
+    /* the window readout, top right of the subtitle line (the
+     * HOOKS/GENRE convention). */
+    {
+        char rows[32];
+        int lo = controls_scroll + 1;
+        int hi = controls_scroll + CONTROLS_ROWS_VISIBLE;
+        if (hi > CONTROLS_NLINES) hi = CONTROLS_NLINES;
+        snprintf(rows, sizeof rows, "LINES %d-%d OF %d", lo, hi, CONTROLS_NLINES);
+        ftext(468 - ftext_w(rows, 2), 44, 2, C_DIMT, rows);   /* max2tess: kept left of the mini-viz strip */
+    }
+    frm_pop();
+    /* max2frames: the BANNER FRAME (4,60,462,22) — the quit,
+     * first and prominent: its own banner line under the
+     * subtitle, in the alert red, before the text starts. */
+    frm_push_clip(4, 60, 462, 22);
+    ftext(8, 62, 3, 0xF800u, "START+SELECT X2 = QUIT TO MENU");   /* v36: size 3 (was 2) */
+    frm_pop();
+    /* max2frames: the WINDOW FRAME (4,86,462,296) — sized to the
+     * space actually left beside the preview frame; the manual
+     * reflows inside it: size 3 (was 4) at pitch 20, the same
+     * 38-column wrap (456 px at size 3), the scrollbar moved
+     * inside the frame's right edge. */
+    frm_push_clip_box(4, 86, 462, 296);   /* v38 (F5): the manual window's frame (rows end at 376; the scrollbar rides just outside the right edge) */
+    /* the text window. */
+    for (int i = 0; i < CONTROLS_ROWS_VISIBLE; i++) {
+        int li = controls_scroll + i;
+        if (li >= CONTROLS_NLINES) break;
+        const struct ctl_line *L = &controls_lines[li];
+        ftext(8, CONTROLS_TOP_Y + i * CONTROLS_PITCH, 3,   /* v36: size 4 — double v35's face; the text is re-wrapped to 38 columns for it. max2frames: size 3 in the narrower frame — the same 38-column wrap fits (456 px) */
+              L->head ? 0xF800u : C_TEXT, L->s ? L->s : controls_counter_text());
+    }
+    /* v35: the scrollbar — a dim track down the right edge of
+     * the window with the thumb in the theme accent, sized and
+     * placed by the window's share of the whole text. */
+    {
+        int track_y = CONTROLS_TOP_Y;
+        int track_h = (CONTROLS_ROWS_VISIBLE - 1) * CONTROLS_PITCH + 10;
+        int smax = controls_scroll_max();
+        int thumb_h = track_h * CONTROLS_ROWS_VISIBLE / CONTROLS_NLINES;
+        int thumb_y = track_y + (smax > 0 ? (track_h - thumb_h) * controls_scroll / smax : 0);
+        if (thumb_h < 8) thumb_h = 8;
+        frect(453, track_y, 3, track_h, C_DIMT);   /* max2frames: inside the window frame (was 631, under the preview) */
+        frect(452, thumb_y, 5, thumb_h, ch_sel);
+    }
+    frm_pop();
+    el_knob_strip();   /* v29e: the frame */
+}
+/* ================================================================
+ * max2tess: the TESSERACT page, reworked (Ian, 2026-12-14;
+ * DESIGN-SYSTEM-v1.md §5.6 incl. the voice-call additions
+ * (a)-(i)). A four-dimensional chaos pad: two sticks, four
+ * BIPOLAR axes, and a shape that IS the pad.
+ *
+ * THE AXES. X = left stick left/right, Y = left stick up/down,
+ * Z = right stick left/right, W = right stick up/down — each
+ * -100..+100, centre exactly 0 (a small dead zone snaps a
+ * resting stick to 0). The axes drive the same four sound
+ * targets the max2 page drove, but as MOMENTARY OFFSETS with
+ * grab-on-entry, never as absolute values:
+ *
+ *   X -> WARP          base +/- axis x 50   (param 0..100)
+ *   Y -> REVERB        base +/- axis x 50   (param 0..100)
+ *   Z -> GLITCH        base +/- axis x 50   (param 0..100)
+ *   W -> ECHO FEEDBACK base +/- axis x 45   (param 0..90)
+ *
+ * On entering the page the four parameters' current values are
+ * snapshotted as the base. While the page is open the applied
+ * value is clamp(base + offset). On leaving, all four return
+ * to the snapshot — spring-return, like a mod wheel. Arriving
+ * with centred sticks therefore changes NOTHING: the old
+ * max2 behaviour (stick centre read as 50%, so stepping onto
+ * the page suddenly applied half the effect) is impossible by
+ * construction.
+ *
+ * THE SHAPE. The render is the resultant form, never a stick
+ * diagram. Four forms, cycled with FN while the page is
+ * open (tess_fn, below). L2/R2 are NOT the form's — they
+ * switch the knob selection on this page exactly as on every
+ * other page (max2framesfix: Ian's ruling — the max2tess
+ * build gave L2/R2 the form here, which left this one page
+ * with no way to switch knobs. FN takes the form on this
+ * page only; everywhere else FN keeps its GLOBAL jump, and
+ * SELECT is not touched at all):
+ *
+ *   HYPERCUBE — a true tesseract (16 vertices, 32 edges),
+ *     rotated in 4D (W drives the XW fold), projected
+ *     4D->3D->2D, rear segments culled, depth-shaded.
+ *     reapproach-morph: before any rotation, dimension k of
+ *     every vertex is scaled by (1 + 0.45*axis_k/100) — the
+ *     axes DEFORM the tesseract, not merely spin it (Ian,
+ *     2026-12-16: "a form that actually morphs and not just
+ *     spins"). HYBRID inherits the deformation.
+ *   FIELDS — an organic wireframe surface from interfering
+ *     spherical fields (the mock renderer's five centres),
+ *     rear segments culled. reapproach-morph: the field
+ *     configuration itself (source positions, strengths —
+ *     sign included — and interference frequency) is a
+ *     function of the axes, so a sweep reorganises the
+ *     interference pattern instead of just tilting the body.
+ *   24-CELL — (wf11: replaces HYBRID) the tesseract fused
+ *     with its dual, the 16-cell: 24 vertices (the permutations
+ *     of (±1,±1,0,0)), 96 edges, the regular polytope that
+ *     exists only in 4D. Same treatment as HYPERCUBE: 4D
+ *     rotation, projection, w shading, painter order, glow —
+ *     and the same axis deformation (centre = true zero).
+ *     The persisted form byte is unchanged: an old HYBRID
+ *     selection (byte 3) lands on this form.
+ *   ORGANIC — NOT wireframe: a shaded metaball body (seven
+ *     Wyvill blobs) raymarched into a small internal buffer
+ *     and upscaled. wf11: the blobs sit FURTHER APART (up to
+ *     fully separate orbs), the live-Goom-frame skin is GONE
+ *     (that skin is why it read "Goom") — the body is shaded
+ *     by its own gradient and given the wireframe forms'
+ *     glow (a halo pass in the upscale). It evolves on its
+ *     own: blob strengths ride the six track meters and the
+ *     beat envelope; the axes steer the cluster.
+ *
+ * The three wireframe forms GLOW: every segment is drawn as a
+ * faint four-neighbour halo pass under the crisp core line.
+ * All forms tumble slowly (an idle rotation the axes
+ * modulate) and breathe with the beat (vis_beat_update's
+ * envelope scales field strengths and the glow). Star pings —
+ * small decaying stars, pooled, points only — are fired by
+ * beat changes and per-track meter onsets.
+ *
+ * The selected form persists across power-off in
+ * warp.store4's DICE record reserved byte (form + 1; 0, every
+ * pre-max2tess record, reads as unset -> the FIELDS default).
+ * part_macro.c's pack/boot carry the byte through a shadow so
+ * neither writer erases the other.
+ *
+ * While the page is open the sticks belong to the pad: the
+ * ev_abs reps gate the usual navigation / knob paths on
+ * tess_active, exactly as CALIB keeps its sticks as an
+ * exhibit. Axis values arrive from ev_abs (tess_note_abs, the
+ * calib_note_abs pattern) and from the script setters
+ * (tess_set_xy / tess_set_wz, DISPLAY convention: up is +).
+ * ================================================================ */
+
+static int tess_active = 0;   /* also tentatively declared before render_frame() */
+static int tess_enter_page;
+static float tess_ax[4];      /* raw sticks: LX, LY, RX, RY, -1..1 (right/down positive) */
+static int tess_base[4];      /* the entry snapshot: WARP, REVERB, GLITCH, ECHO FB */
+static int tess_applied[4];   /* the last values driven (sentinel -1) */
+static int tess_form = 1;     /* 0 HYPERCUBE, 1 FIELDS, 2 24-CELL (was HYBRID), 3 ORGANIC */
+static int tess_form_loaded;
+static float tess_rot;        /* the idle tumble, radians */
+static float tess_env;        /* the beat envelope, 0..1 */
+static float tess_meter_s[6]; /* the six track meters, smoothed 0..1 */
+static int tess_meter_raw[6];
+static int tess_segs;         /* segments drawn by the last wireframe render */
+static int tess_deform_pct;   /* reapproach-morph: the last form's largest
+                               * axis deformation, % (the DEFORM readout) */
+
+/* reapproach-morph bench hook: WARP_TESS_FREEZE=1 freezes the
+ * tumble/rotation phase ONLY (tess_rot stops advancing, so every
+ * rotation derived from it holds still) while the axes and their
+ * deformation stay live — the rotation-controlled morph proof.
+ * Inert when unset: one cached getenv per process, exactly the
+ * WARP_PRESENT_DUMP precedent. Never set on device. */
+static int tess_freeze(void)
+{
+    static int checked, val;
+    if (!checked) {
+        checked = 1;
+        const char *e = getenv("WARP_TESS_FREEZE");
+        val = (e && e[0] && e[0] != '0');
+    }
+    return val;
+}
+static const char *const tess_form_names[4] = {
+    "HYPERCUBE", "FIELDS", "24-CELL", "ORGANIC"
+};
+static const int tess_half[4] = { 50, 50, 50, 45 };    /* half the params' ranges */
+static const int tess_pmin[4] = { 0, 0, 0, 0 };
+static const int tess_pmax[4] = { 100, 100, 100, 90 };
+
+/* ---- small RGB565 helpers (local, so the page stays
+ * self-contained) ------------------------------------------- */
+static uint16_t tess_grey(int v)
+{
+    if (v < 0) v = 0;
+    if (v > 255) v = 255;
+    return (uint16_t)(((v >> 3) << 11) | ((v >> 2) << 5) | (v >> 3));
+}
+static uint16_t tess_scale(uint16_t c, float f)
+{
+    int r = (int)(((c >> 11) & 31) * f), g = (int)(((c >> 5) & 63) * f),
+        b = (int)((c & 31) * f);
+    if (r > 31) r = 31;
+    if (g > 63) g = 63;
+    if (b > 31) b = 31;
+    return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
+/* the display axes: X right+, Y up+, Z right+, W up+, -100..100,
+ * with the dead zone snapping a resting stick to exactly 0 */
+static void tess_axes_disp(int d[4])
+{
+    float r[4];
+    r[0] = tess_ax[0];
+    r[1] = -tess_ax[1];
+    r[2] = tess_ax[2];
+    r[3] = -tess_ax[3];
+    for (int i = 0; i < 4; i++) {
+        if (r[i] > -0.08f && r[i] < 0.08f) r[i] = 0.0f;
+        int v = (int)(r[i] * 100.0f + (r[i] < 0 ? -0.5f : 0.5f));
+        d[i] = v < -100 ? -100 : v > 100 ? 100 : v;
+    }
+}
+
+static int tess_param_now(int i)
+{
+    switch (i) {
+    case 0: return ps_warp_amt_now();
+    case 1: return ps_reverb_amt_now();
+    case 2: return ps_glitch_now();
+    default: return ps_get(P_ECHO_FB);
+    }
+}
+static void tess_param_set(int i, int v)
+{
+    switch (i) {
+    case 0: ps_warp_amt(v); break;
+    case 1: ps_reverb_amt(v); break;
+    case 2: ps_glitch(v); break;
+    default: ps_set(P_ECHO_FB, v); break;
+    }
+}
+
+/* the four axes -> the four parameters, as offsets on the
+ * entry snapshot (see the header) */
+static void tess_apply(void)
+{
+    if (!tess_active) return;
+    int d[4];
+    tess_axes_disp(d);
+    for (int i = 0; i < 4; i++) {
+        int v = tess_base[i] + d[i] * tess_half[i] / 100;
+        if (v < tess_pmin[i]) v = tess_pmin[i];
+        if (v > tess_pmax[i]) v = tess_pmax[i];
+        if (v != tess_applied[i]) {
+            tess_param_set(i, v);
+            tess_applied[i] = v;
+        }
+    }
+}
+
+static void tess_form_load(void)
+{
+    if (tess_form_loaded) return;
+    tess_form_loaded = 1;
+    int b = dice_store_reserved_shadow;
+    tess_form = (b >= 1 && b <= 4) ? b - 1 : 1;   /* unset -> FIELDS */
+}
+
+static void tess_open(void)
+{
+    if (!tess_active) {
+        /* grab-on-entry: snapshot the parameters as they are */
+        for (int i = 0; i < 4; i++) {
+            tess_base[i] = tess_param_now(i);
+            tess_applied[i] = -1;
+        }
+    }
+    tess_form_load();
+    tess_active = 1;
+    tess_enter_page = r36s_page_now();
+    live_dirty = 1;
+    logmsg("tess: TESSERACT page on (form %s, base %d/%d/%d/%d)\n",
+           tess_form_names[tess_form], tess_base[0], tess_base[1],
+           tess_base[2], tess_base[3]);
+}
+static void tess_close(void)
+{
+    if (tess_active) {
+        /* spring-return: nothing the pad did outlives the page */
+        for (int i = 0; i < 4; i++) {
+            tess_param_set(i, tess_base[i]);
+            tess_applied[i] = -1;
+        }
+        logmsg("tess: TESSERACT page off (parameters restored to base)\n");
+    }
+    tess_active = 0;
+    live_dirty = 1;
+}
+static void scope_open(void);   /* wf11: the OSCILLOSCOPE page (part_scope.c) sits after this one */
+static int tess_select_enc(int d)
+{
+    if (d < 0) {
+        tess_close();
+        genre_open();
+        logmsg("tess: TESSERACT page off (back to GENRE)\n");
+        return 1;
+    }
+    if (d > 0) {
+        tess_close();
+        scope_open();
+        logmsg("tess: TESSERACT page off (on to OSCILLOSCOPE)\n");
+        return 1;
+    }
+    return 1;
+}
+
+/* FN on this page cycles the form (max2framesfix: the form's
+ * home — see the header note. L2/R2 keep the knob selection
+ * here as everywhere; SELECT is not touched). The choice
+ * rides home in warp.store4's reserved byte, saved through
+ * the DICE record so idx/mask/magic travel with it. */
+static int tess_form_cycle(int d)
+{
+    if (!tess_active) return 0;
+    tess_form_load();
+    tess_form = (tess_form + (d > 0 ? 1 : 3)) & 3;
+    dice_store_reserved_shadow = (uint8_t)(tess_form + 1);
+    dice_sides_save();
+    logmsg("tess: form %s\n", tess_form_names[tess_form]);
+    live_dirty = 1;
+    return 1;
+}
+
+/* ev_key's FN intercept (an assemble rep routes BTN_MODE and
+ * BTN_TRIGGER_HAPPY5 here before B_GLO): while this page is
+ * open, FN cycles the form and the press AND its release are
+ * consumed, so the firmware never sees a half press.
+ * Everywhere else it returns 0 and FN keeps its one job —
+ * the GLOBAL jump — untouched. */
+static int tess_fn(int press, int release)
+{
+    if (!tess_active) return 0;
+    if (press) tess_form_cycle(+1);
+    (void)release;
+    return 1;
+}
+
+static void tess_poll(void)
+{
+    tess_apply();
+    if (!tess_active) return;
+    live_dirty = 1;   /* the forms animate: the present keeps cadence */
+    if (r36s_page_now() != tess_enter_page) {
+        tess_close();
+        logmsg("tess: TESSERACT page off (firmware page changed to %s)\n",
+               r36s_page_name());
+    }
+}
+
+/* every axis event, normalised by the device's own range (the
+ * calib_note_abs pattern; called from ev_abs by an assemble
+ * rep, next to calib_note_abs). Codes: ABS_X/ABS_Y = the left
+ * stick, ABS_RX/ABS_RY = the right stick. */
+static void tess_note_abs(int code, int value, int mn, int mx, int have)
+{
+    int ax;
+    if (!have) return;
+    switch (code) {
+    case ABS_X: ax = 0; break;
+    case ABS_Y: ax = 1; break;
+    case ABS_RX: ax = 2; break;
+    case ABS_RY: ax = 3; break;
+    default: return;
+    }
+    float centre = (float)(mn + mx) * 0.5f;
+    float half = (float)(mx - mn) * 0.5f;
+    if (half <= 0.0f) return;
+    float n = ((float)value - centre) / half;
+    if (n < -1.0f) n = -1.0f;
+    if (n > 1.0f) n = 1.0f;
+    tess_ax[ax] = n;
+    if (tess_active) live_dirty = 1;
+}
+
+/* script setters (the headless proof): DISPLAY convention,
+ * -100..100 per axis, up is + (tessxy sets X/Y, tesswz Z/W) */
+static void tess_set_xy(int x, int y)
+{
+    tess_ax[0] = (float)x / 100.0f;
+    tess_ax[1] = (float)-y / 100.0f;
+    tess_apply();
+    live_dirty = 1;
+}
+static void tess_set_wz(int w, int z)
+{
+    tess_ax[2] = (float)z / 100.0f;
+    tess_ax[3] = (float)-w / 100.0f;
+    tess_apply();
+    live_dirty = 1;
+}
+
+/* ================= the shape ================= */
+
+/* the five interfering spherical fields (the mock renderer's
+ * centres), their strengths breathing with the track meters
+ * and the beat envelope */
+static const float tess_fields[5][4] = {
+    { 0.30f,  0.80f,  0.52f,  0.50f},
+    {-0.70f,  0.20f,  0.68f,  0.42f},
+    { 0.10f, -0.85f,  0.50f, -0.36f},
+    {-0.40f, -0.30f, -0.86f,  0.36f},
+    { 0.85f, -0.35f, -0.40f, -0.20f},
+};
+/* reapproach-morph: the field CONFIGURATION is a function of
+ * the axes. Each source has a sensitivity vector (which axes it
+ * answers to) and a slide direction: as the axes move, a source
+ * slides across the sphere along its direction, its strength
+ * grows, shrinks and can change sign (a bulge becomes a dent —
+ * lobes merge and split), and the interference frequency itself
+ * rides W (with a little X). tess_field_cfg_setup() runs once
+ * per frame from the two field consumers; at centre every
+ * factor is identity and the configuration is the mock's. */
+static const float tess_fsens[5][4] = {
+    { 1.00f,  0.25f,  0.00f,  0.50f},
+    {-0.75f,  0.50f,  0.75f,  0.00f},
+    { 0.25f, -1.00f,  0.50f, -0.50f},
+    {-0.50f, -0.25f, -1.00f,  0.75f},
+    { 0.75f, -0.50f, -0.25f, -1.00f},
+};
+static const float tess_fslide[5][3] = {
+    { 0.60f,  0.20f, -0.40f},
+    {-0.30f,  0.70f,  0.20f},
+    { 0.10f, -0.60f,  0.50f},
+    {-0.50f, -0.20f, -0.60f},
+    { 0.40f, -0.40f,  0.30f},
+};
+static float tess_fcfg[5][4];   /* centre xyz (renormalised) + strength */
+static float tess_ffreq = 2.6f; /* the interference frequency */
+static int tess_fcfg_ready;
+static void tess_field_cfg_setup(const int d[4])
+{
+    float maxdev = 0.0f;
+    for (int i = 0; i < 5; i++) {
+        float s = 0.0f;
+        for (int k = 0; k < 4; k++) s += tess_fsens[i][k] * (float)d[k];
+        s /= 100.0f;                       /* the source's axis drive, ~-1..1 */
+        float fac = 1.0f + 0.60f * s;      /* strength factor (sign = bulge/dent) */
+        if (fac < -0.85f) fac = -0.85f;
+        if (fac > 2.60f) fac = 2.60f;
+        float dev = fac - 1.0f; if (dev < 0.0f) dev = -dev;
+        if (dev > maxdev) maxdev = dev;
+        float cx = tess_fields[i][0] + tess_fslide[i][0] * s * 0.45f;
+        float cy = tess_fields[i][1] + tess_fslide[i][1] * s * 0.45f;
+        float cz = tess_fields[i][2] + tess_fslide[i][2] * s * 0.45f;
+        float L0 = sqrtf(tess_fields[i][0] * tess_fields[i][0]
+                       + tess_fields[i][1] * tess_fields[i][1]
+                       + tess_fields[i][2] * tess_fields[i][2]);
+        float L1 = sqrtf(cx * cx + cy * cy + cz * cz);
+        if (L1 > 1e-6f) { cx *= L0 / L1; cy *= L0 / L1; cz *= L0 / L1; }
+        tess_fcfg[i][0] = cx; tess_fcfg[i][1] = cy; tess_fcfg[i][2] = cz;
+        tess_fcfg[i][3] = tess_fields[i][3] * fac;
+    }
+    tess_ffreq = 2.6f * (1.0f + 0.30f * (float)d[3] / 100.0f
+                              + 0.12f * (float)d[0] / 100.0f);
+    if (tess_ffreq < 1.2f) tess_ffreq = 1.2f;
+    if (tess_ffreq > 4.5f) tess_ffreq = 4.5f;
+    tess_fcfg_ready = 1;
+    tess_deform_pct = (int)(maxdev * 100.0f + 0.5f);
+}
+static float tess_field_disp(float dx, float dy, float dz, float gain)
+{
+    float r = 1.0f;
+    for (int i = 0; i < 5; i++) {
+        float str = tess_fcfg_ready ? tess_fcfg[i][3] : tess_fields[i][3];
+        float s = str
+                * (1.0f + 0.35f * tess_meter_s[i] + 0.45f * tess_env);
+        float dot = dx * (tess_fcfg_ready ? tess_fcfg[i][0] : tess_fields[i][0])
+                  + dy * (tess_fcfg_ready ? tess_fcfg[i][1] : tess_fields[i][1])
+                  + dz * (tess_fcfg_ready ? tess_fcfg[i][2] : tess_fields[i][2]);
+        r += gain * s * expf(tess_ffreq * (dot - 1.0f));
+    }
+    return r;
+}
+
+static void tess_rot4(float v[4], int i, int j, float a)
+{
+    float c = cosf(a), s = sinf(a), p = v[i], q = v[j];
+    v[i] = p * c - q * s;
+    v[j] = p * s + q * c;
+}
+static void tess_rot3(float v[3], int i, int j, float a)
+{
+    float c = cosf(a), s = sinf(a), p = v[i], q = v[j];
+    v[i] = p * c - q * s;
+    v[j] = p * s + q * c;
+}
+
+/* one glowing segment: a faint four-neighbour halo under the
+ * crisp core (the halo pass is the segment drawn four more
+ * times, offset a pixel each way, in a dimmed shade whose
+ * strength breathes with the beat) */
+static void tess_seg(int x0, int y0, int x1, int y1, uint16_t c)
+{
+    uint16_t halo = tess_scale(c, 0.16f + 0.22f * tess_env);
+    vis_line(x0 + 1, y0, x1 + 1, y1, halo);
+    vis_line(x0 - 1, y0, x1 - 1, y1, halo);
+    vis_line(x0, y0 + 1, x1, y1 + 1, halo);
+    vis_line(x0, y0 - 1, x1, y1 - 1, halo);
+    vis_line(x0, y0, x1, y1, c);
+    tess_segs++;
+}
+
+/* max2frames: the SHAPE FRAME is (121,58,398,290) [bigtext: was (89,58,462,290) before the rails widened] — the full
+ * field between the two data columns, no preview above it —
+ * so the shape centres in it and scales to it. */
+#define TESS_CX 320
+#define TESS_CY 203   /* the SHAPE FRAME (121,58,398,290) centre — bigtext: the rails widened, the centre held */
+#define TESS_SC 64.0f   /* bigtext: scaled with the narrower shape frame (74 x 398/462) so the forms keep their old margins */
+
+/* the tesseract's sixteen, projected to view space (x, y, z —
+ * z toward the viewer), with each vertex's post-fold w kept
+ * alongside (wout): the shading and the painter order read w,
+ * exactly as the reference renderer (tesseract-mock/render.py)
+ * does. fold is the XW rotation.
+ * max2frames (Amendment 2): the old s clamp is GONE. At the
+ * mock's distance d = 3.2 the folded w stays within ±sqrt(2)
+ * (the XW rotation preserves the (±1,±1) norm), so s stays in
+ * [0.69, 1.79] and never nears the pole — the clamp only ever
+ * fired on the max2tess build's larger effective fold and was
+ * part of what tore the form into shards. */
+static void tess_cube_points(const int d[4], float fold, float out[16][3], float wout[16])
+{
+    float yz = 0.40f + tess_rot + (float)d[0] * 0.004f;
+    float xy = 0.55f + (float)d[2] * 0.004f;
+    float xz = 0.30f + (float)d[1] * 0.004f;
+    /* reapproach-morph: genuine axis-driven DEFORMATION, applied
+     * to the 4D vertices BEFORE any rotation or projection —
+     * dimension k is scaled by (1 + 0.45*d[k]/100), the SAME
+     * factor on every vertex's coordinate in that dimension, so
+     * each axis literally stretches/squeezes its own dimension:
+     * edge lengths and the silhouette change, and scaling W
+     * changes the folded w magnitudes, so the projected inner
+     * cell grows/shrinks against the outer through the sweep.
+     * At centre every factor is exactly 1 (centre applies
+     * nothing). The old rotations stay — they are the tumble,
+     * no longer the whole story. */
+    float df[4], vol = 1.0f;
+    for (int k = 0; k < 4; k++) {
+        df[k] = 1.0f + 0.45f * (float)d[k] / 100.0f;
+        vol *= df[k];
+    }
+    tess_deform_pct = (int)((vol - 1.0f) * 100.0f
+                            + ((vol - 1.0f) < 0.0f ? -0.5f : 0.5f));
+    if (tess_deform_pct < 0) tess_deform_pct = -tess_deform_pct;
+    for (int n = 0; n < 16; n++) {
+        float v[4];
+        for (int k = 0; k < 4; k++) v[k] = ((n >> k) & 1 ? 1.0f : -1.0f) * df[k];
+        tess_rot4(v, 0, 3, fold);
+        tess_rot4(v, 1, 2, 0.40f);
+        float s = 3.2f / (3.2f - v[3]);
+        float p[3] = { v[0] * s, v[1] * s, v[2] * s };
+        tess_rot3(p, 1, 2, yz);
+        tess_rot3(p, 0, 1, xy);
+        tess_rot3(p, 0, 2, xz);
+        out[n][0] = p[0];
+        out[n][1] = p[1];
+        out[n][2] = p[2];
+        wout[n] = v[3];
+    }
+}
+/* the reference renderer's occlusion read: brightness from w —
+ * 235 at w = -1.5 down to 60 at w = +1.5. */
+static int tess_w_grey(float w)
+{
+    int g = 235 - (int)((w + 1.5f) / 3.0f * 175.0f);
+    if (g < 0) g = 0;
+    if (g > 255) g = 255;
+    return g;
+}
+static const int tess_cube_edges[32][2] = {
+    {0,1},{0,2},{0,4},{0,8},{1,3},{1,5},{1,9},{2,3},{2,6},{2,10},
+    {3,7},{3,11},{4,5},{4,6},{4,12},{5,7},{5,13},{6,7},{6,14},
+    {7,15},{8,9},{8,10},{8,12},{9,11},{9,13},{10,11},{10,14},
+    {11,15},{12,13},{12,14},{13,15},{14,15}
+};
+
+static void tess_draw_hypercube(const int d[4], float fold)
+{
+    float p[16][3], wv[16];
+    tess_cube_points(d, fold, p, wv);
+    /* max2frames (Amendment 2): ALL 32 edges, painter-sorted by
+     * mean w (far first), shaded by mean w — the reference
+     * renderer's construction. The old build culled every edge
+     * whose mean z was behind the centre plane (half the cube,
+     * hence the spiky shards Ian was shown); the nested-cell
+     * read comes from the w shading and the painter order, not
+     * from hiding the rear. */
+    int ord[32];
+    for (int e = 0; e < 32; e++) ord[e] = e;
+    for (int i = 1; i < 32; i++) {
+        int o = ord[i];
+        float mw = (wv[tess_cube_edges[o][0]] + wv[tess_cube_edges[o][1]]) * 0.5f;
+        int j = i - 1;
+        while (j >= 0 && (wv[tess_cube_edges[ord[j]][0]] + wv[tess_cube_edges[ord[j]][1]]) * 0.5f > mw) {
+            ord[j + 1] = ord[j];
+            j--;
+        }
+        ord[j + 1] = o;
+    }
+    for (int i = 0; i < 32; i++) {
+        int e = ord[i];
+        const float *a = p[tess_cube_edges[e][0]];
+        const float *b = p[tess_cube_edges[e][1]];
+        float mw = (wv[tess_cube_edges[e][0]] + wv[tess_cube_edges[e][1]]) * 0.5f;
+        tess_seg(TESS_CX + (int)(a[0] * TESS_SC), TESS_CY - (int)(a[1] * TESS_SC),
+                 TESS_CX + (int)(b[0] * TESS_SC), TESS_CY - (int)(b[1] * TESS_SC),
+                 tess_grey(tess_w_grey(mw)));
+    }
+}
+
+/* wf11: the 24-CELL — the tesseract (16 vertices) fused with
+ * its dual the 16-cell (8 vertices): 24 vertices in the one
+ * canonical table, the permutations of (±1,±1,0,0); 96 edges
+ * (every pair at squared distance 2 in that table). It is the
+ * only regular polytope with no 3D analogue at all. The points
+ * pipeline is the hypercube's own — the SAME axis deformation
+ * before rotation (centre = every factor exactly 1, applies
+ * nothing), the same XW fold, projection, w shading, painter
+ * order and glow — only the vertex/edge tables differ. The
+ * edge table is derived from the vertex table once, on first
+ * use, so the two can never disagree. */
+static float tess_cell24_verts[24][4];
+static int tess_cell24_edges[96][2];
+static int tess_cell24_ready;
+static void tess_cell24_setup(void)
+{
+    if (tess_cell24_ready) return;
+    tess_cell24_ready = 1;
+    int n = 0;
+    for (int a = 0; a < 4; a++)
+        for (int b = a + 1; b < 4; b++)
+            for (int sa = -1; sa <= 1; sa += 2)
+                for (int sb = -1; sb <= 1; sb += 2) {
+                    for (int k = 0; k < 4; k++) tess_cell24_verts[n][k] = 0.0f;
+                    tess_cell24_verts[n][a] = (float)sa;
+                    tess_cell24_verts[n][b] = (float)sb;
+                    n++;
+                }
+    int e = 0;
+    for (int i = 0; i < 24; i++)
+        for (int j = i + 1; j < 24; j++) {
+            float d2 = 0.0f;
+            for (int k = 0; k < 4; k++) {
+                float dd = tess_cell24_verts[i][k] - tess_cell24_verts[j][k];
+                d2 += dd * dd;
+            }
+            if (d2 > 1.9f && d2 < 2.1f && e < 96) {
+                tess_cell24_edges[e][0] = i;
+                tess_cell24_edges[e][1] = j;
+                e++;
+            }
+        }
+}
+static void tess_cell24_points(const int d[4], float fold, float out[24][3], float wout[24])
+{
+    float yz = 0.40f + tess_rot + (float)d[0] * 0.004f;
+    float xy = 0.55f + (float)d[2] * 0.004f;
+    float xz = 0.30f + (float)d[1] * 0.004f;
+    float df[4], vol = 1.0f;
+    for (int k = 0; k < 4; k++) {
+        df[k] = 1.0f + 0.45f * (float)d[k] / 100.0f;
+        vol *= df[k];
+    }
+    tess_deform_pct = (int)((vol - 1.0f) * 100.0f
+                            + ((vol - 1.0f) < 0.0f ? -0.5f : 0.5f));
+    if (tess_deform_pct < 0) tess_deform_pct = -tess_deform_pct;
+    for (int n = 0; n < 24; n++) {
+        float v[4];
+        for (int k = 0; k < 4; k++) v[k] = tess_cell24_verts[n][k] * df[k];
+        tess_rot4(v, 0, 3, fold);
+        tess_rot4(v, 1, 2, 0.40f);
+        float s = 3.2f / (3.2f - v[3]);
+        float p[3] = { v[0] * s, v[1] * s, v[2] * s };
+        tess_rot3(p, 1, 2, yz);
+        tess_rot3(p, 0, 1, xy);
+        tess_rot3(p, 0, 2, xz);
+        out[n][0] = p[0];
+        out[n][1] = p[1];
+        out[n][2] = p[2];
+        wout[n] = v[3];
+    }
+}
+static void tess_draw_cell24(const int d[4], float fold)
+{
+    tess_cell24_setup();
+    float p[24][3], wv[24];
+    tess_cell24_points(d, fold, p, wv);
+    int ord[96];
+    for (int e = 0; e < 96; e++) ord[e] = e;
+    for (int i = 1; i < 96; i++) {
+        int o = ord[i];
+        float mw = (wv[tess_cell24_edges[o][0]] + wv[tess_cell24_edges[o][1]]) * 0.5f;
+        int j = i - 1;
+        while (j >= 0 && (wv[tess_cell24_edges[ord[j]][0]] + wv[tess_cell24_edges[ord[j]][1]]) * 0.5f > mw) {
+            ord[j + 1] = ord[j];
+            j--;
+        }
+        ord[j + 1] = o;
+    }
+    for (int i = 0; i < 96; i++) {
+        int e = ord[i];
+        const float *a = p[tess_cell24_edges[e][0]];
+        const float *b = p[tess_cell24_edges[e][1]];
+        float mw = (wv[tess_cell24_edges[e][0]] + wv[tess_cell24_edges[e][1]]) * 0.5f;
+        tess_seg(TESS_CX + (int)(a[0] * TESS_SC), TESS_CY - (int)(a[1] * TESS_SC),
+                 TESS_CX + (int)(b[0] * TESS_SC), TESS_CY - (int)(b[1] * TESS_SC),
+                 tess_grey(tess_w_grey(mw)));
+    }
+}
+
+static void tess_fields_point(float u, float v, const int d[4], float out[3])
+{
+    float x = sinf(v) * cosf(u), y = cosf(v), z = sinf(v) * sinf(u);
+    float r = tess_field_disp(x, y, z, 1.45f * (1.0f + 0.25f * tess_env));
+    float p[3] = { x * r * 1.15f,
+                   y * r * (0.88f + (float)d[1] * 0.0015f),
+                   z * r };
+    tess_rot3(p, 1, 2, 0.40f + tess_rot * 0.8f + (float)d[0] * 0.004f);
+    tess_rot3(p, 0, 1, 0.55f + (float)d[2] * 0.004f);
+    out[0] = p[0]; out[1] = p[1]; out[2] = p[2];
+}
+static void tess_draw_fields(const int d[4])
+{
+    tess_field_cfg_setup(d);   /* reapproach-morph: sources/strengths/frequency follow the axes */
+    const int NU = 48, NV = 22;
+    const float R = TESS_SC * 1.30f;   /* max2frames: the reference renderer's R ratio (was 1.6 — the body overflowed its field) */
+    float prev[3], cur[3];
+    for (int j = 0; j <= NV; j++) {          /* latitude rings */
+        float v = (float)M_PI * (float)j / (float)NV;
+        tess_fields_point(0.0f, v, d, prev);
+        for (int i = 1; i <= NU; i++) {
+            float u = 2.0f * (float)M_PI * (float)i / (float)NU;
+            tess_fields_point(u, v, d, cur);
+            float mz = (prev[2] + cur[2]) * 0.5f;
+            if (mz > 0.02f) {
+                int g = 90 + (int)(150.0f * mz);
+                tess_seg(TESS_CX + (int)(prev[0] * R), TESS_CY - (int)(prev[1] * R),
+                         TESS_CX + (int)(cur[0] * R), TESS_CY - (int)(cur[1] * R),
+                         tess_grey(g));
+            }
+            prev[0] = cur[0]; prev[1] = cur[1]; prev[2] = cur[2];
+        }
+    }
+    for (int i = 0; i < NU; i += 2) {        /* longitude lines */
+        float u = 2.0f * (float)M_PI * (float)i / (float)NU;
+        tess_fields_point(u, 0.0f, d, prev);
+        for (int j = 1; j <= NV; j++) {
+            float v = (float)M_PI * (float)j / (float)NV;
+            tess_fields_point(u, v, d, cur);
+            float mz = (prev[2] + cur[2]) * 0.5f;
+            if (mz > 0.02f) {
+                int g = 90 + (int)(150.0f * mz);
+                tess_seg(TESS_CX + (int)(prev[0] * R), TESS_CY - (int)(prev[1] * R),
+                         TESS_CX + (int)(cur[0] * R), TESS_CY - (int)(cur[1] * R),
+                         tess_grey(g));
+            }
+            prev[0] = cur[0]; prev[1] = cur[1]; prev[2] = cur[2];
+        }
+    }
+}
+
+/* ================= ORGANIC: the metaball body =================
+ * Seven Wyvill blobs raymarched into a small internal buffer
+ * (tiers 160x120 / 128x96 / 96x72 — the tier steps DOWN when
+ * the measured render time says so, before any frame is
+ * dropped) and bilinear-upscaled into the shape field. The
+ * skin is the shared Goom frame (vis_goom_buf, stepped here
+ * through the same single instance the VIS page uses),
+ * sampled in object space so it rides the body as it evolves,
+ * and shaded by the field gradient. Blob strengths ride the
+ * track meters and the beat; the axes steer the cluster
+ * (X/Y shift it, Z spreads it, W fattens the merge). */
+
+#define TESS_ORG_MAXW 160
+#define TESS_ORG_MAXH 120
+#define TESS_ORG_BUDGET_MS 8.0f   /* max2framesfix: one render over this and the tier drops at once (see the render's tail) */
+static uint16_t tess_org_buf[TESS_ORG_MAXW * TESS_ORG_MAXH];
+static uint8_t tess_org_hit[TESS_ORG_MAXW * TESS_ORG_MAXH];
+static const int tess_org_tiers[3][2] = { {160, 120}, {128, 96}, {96, 72} };
+static int tess_org_tier = 1;   /* max2framesfix: START at 128x96 — the top tier is earned, not assumed (see the cost cap at the render's tail) */
+static float tess_org_ms;         /* EMA of the raymarch cost */
+static int tess_org_frames;
+static float tess_org_blob[7][4]; /* centre xyz + strength, per render */
+
+static float tess_org_field(float x, float y, float z)
+{
+    float f = 0.0f;
+    for (int i = 0; i < 7; i++) {
+        float dx = x - tess_org_blob[i][0];
+        float dy = y - tess_org_blob[i][1];
+        float dz = z - tess_org_blob[i][2];
+        float d2 = dx * dx + dy * dy + dz * dz;
+        const float R2 = 0.9025f;   /* 0.95^2 */
+        if (d2 < R2) {
+            float t = 1.0f - d2 / R2;
+            f += tess_org_blob[i][3] * t * t;
+        }
+    }
+    return f;
+}
+
+static void tess_org_setup(const int d[4])
+{
+    float rot = tess_rot;
+    /* reapproach-morph: X/Y used to shift the WHOLE cluster by
+     * one shared offset — a translation, not a deformation.
+     * Each blob now answers X and Y with its own weight, so an
+     * X/Y sweep pulls the blobs apart differentially: the
+     * cluster's internal geometry — and so the merged body's
+     * silhouette — genuinely changes, instead of the same body
+     * sliding sideways. Z spread and the W-driven iso (the
+     * merge threshold, in tess_draw_organic) were already
+     * differential and stay. */
+    static const float wx[6] = { 0.45f, 1.05f, 0.65f, 1.25f, 0.80f, 1.10f };
+    static const float wy[6] = { 1.10f, 0.55f, 1.25f, 0.45f, 0.95f, 0.65f };
+    float deform = 0.0f;
+    for (int i = 0; i < 6; i++) {
+        float a0 = (float)i * 1.0472f;
+        float wob = 0.16f * tess_meter_s[i];
+        /* wf11: the ring sits much further out (0.55 -> 0.92 in
+         * x/z, 0.35 -> 0.58 in y) — with the Wyvill radius held
+         * at 0.95 the blobs now meet only when the meters and
+         * the beat swell them, and at rest read as separate
+         * orbs around the centre blob (Ian: "further apart,
+         * even possibly separate"). */
+        float cx = cosf(a0 + rot * 0.30f) * (0.92f + wob);
+        float cy = sinf(a0 * 1.3f + rot * 0.23f) * 0.58f;
+        float cz = sinf(a0 - rot * 0.27f) * 0.92f;
+        float spread = 1.0f + (float)d[2] * 0.002f;
+        tess_org_blob[i][0] = cx * spread + (float)d[0] * 0.004f * wx[i];
+        tess_org_blob[i][1] = cy * spread + (float)d[1] * 0.004f * wy[i];
+        tess_org_blob[i][2] = cz * spread;
+        tess_org_blob[i][3] = 0.55f + 0.75f * tess_meter_s[i] + 0.50f * tess_env;
+        float dxw = (float)d[0] * 0.004f * (wx[i] - 0.8833f);
+        float dyw = (float)d[1] * 0.004f * (wy[i] - 0.8833f);
+        float dd = sqrtf(dxw * dxw + dyw * dyw) / 0.95f * 100.0f;
+        if (dd > deform) deform = dd;
+    }
+    tess_org_blob[6][0] = 0.10f * sinf(rot * 0.41f) + (float)d[0] * 0.003f;
+    tess_org_blob[6][1] = 0.10f * cosf(rot * 0.33f) + (float)d[1] * 0.003f;
+    tess_org_blob[6][2] = 0.0f;
+    tess_org_blob[6][3] = 0.85f + 0.30f * tess_env;
+    {   /* the readout: the largest of the differential X/Y pull,
+         * the Z spread and the W iso shift, in % */
+        float sp = (float)d[2] * 0.2f; if (sp < 0.0f) sp = -sp;
+        float is = (float)d[3] * 0.002f / 0.55f * 100.0f; if (is < 0.0f) is = -is;
+        if (sp > deform) deform = sp;
+        if (is > deform) deform = is;
+        tess_deform_pct = (int)(deform + 0.5f);
+    }
+}
+
+static void tess_draw_organic(const int d[4])
+{
+    struct timeval t0, t1;
+    gettimeofday(&t0, NULL);
+    /* wf11: no vis_goom_step() any more — the Goom skin is gone. */
+    tess_org_setup(d);
+    int W = tess_org_tiers[tess_org_tier][0];
+    int H = tess_org_tiers[tess_org_tier][1];
+    float iso = 0.55f - (float)d[3] * 0.002f;
+    if (iso < 0.30f) iso = 0.30f;
+    if (iso > 0.85f) iso = 0.85f;
+    float drift = tess_rot * 0.05f;
+    for (int j = 0; j < H; j++) {
+        float oy = 1.16f - 2.32f * (float)j / (float)(H - 1);
+        for (int i = 0; i < W; i++) {
+            float ox = -1.55f + 3.10f * (float)i / (float)(W - 1);
+            int idx = j * TESS_ORG_MAXW + i;
+            tess_org_hit[idx] = 0;
+            if (ox * ox + oy * oy > 3.61f) continue;   /* beyond the body's reach */
+            float z = 1.5f, pz = z, hz = 0.0f;
+            int hit = 0;
+            for (int sIdx = 0; sIdx < 31; sIdx++) {
+                float f = tess_org_field(ox, oy, z);
+                if (f >= iso) {
+                    if (sIdx == 0) { hz = z; hit = 1; break; }
+                    float lo = z, hi = pz;
+                    for (int b = 0; b < 3; b++) {
+                        float mid = (lo + hi) * 0.5f;
+                        if (tess_org_field(ox, oy, mid) >= iso) lo = mid;
+                        else hi = mid;
+                    }
+                    hz = lo;
+                    hit = 1;
+                    break;
+                }
+                pz = z; z -= 0.1f;
+            }
+            if (!hit) continue;
+            /* the normal: -gradient of the field at the hit */
+            const float E = 0.06f;
+            float f0 = tess_org_field(ox, oy, hz);
+            float gx = tess_org_field(ox + E, oy, hz) - f0;
+            float gy = tess_org_field(ox, oy + E, hz) - f0;
+            float gz = tess_org_field(ox, oy, hz + E) - f0;
+            float gl = sqrtf(gx * gx + gy * gy + gz * gz);
+            if (gl < 1e-6f) continue;
+            float nx = -gx / gl, ny = -gy / gl, nz = -gz / gl;
+            /* wf11: the body's own shading — no skin. A cool
+             * deep base (indigo) rising through teal with the
+             * diffuse light, so each separated orb reads as a
+             * lit glass ball; the rim term below adds the warm
+             * glow edge. (void)drift: the old skin's object-space
+             * drift went with the skin. */
+            (void)drift;
+            float dl = nx * 0.45f + ny * 0.75f + nz * 0.65f;
+            if (dl < 0.0f) dl = 0.0f;
+            int sr = 46 + (int)(30.0f * dl);
+            int sg = 64 + (int)(150.0f * dl);
+            int sb = 128 + (int)(110.0f * dl);
+            float diff = 0.30f + 0.70f * dl;
+            float rim = 1.0f - (nz < 0 ? -nz : nz);
+            rim = rim * rim * rim * (0.45f + 0.35f * tess_env);
+            int r = (int)(sr * diff) + (int)(rim * 255.0f);
+            int g = (int)(sg * diff) + (int)(rim * 226.0f);
+            int b = (int)(sb * diff) + (int)(rim * 160.0f);
+            if (r > 255) r = 255;
+            if (g > 255) g = 255;
+            if (b > 255) b = 255;
+            tess_org_buf[idx] = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+            tess_org_hit[idx] = 1;
+        }
+    }
+    /* bilinear upscale into the shape field (misses leave the
+     * page's own background showing through).
+     * max2frames: the box fills the SHAPE FRAME (121,58,398,290) [bigtext: was (89,58,462,290) before the rails widened],
+     * sized to the body's own aspect (the field is 3.10 x 2.32):
+     * (137,70,374,268). */
+    const int X0 = 137, Y0 = 70, OW = 374, OH = 268;
+    for (int y = 0; y < OH; y++) {
+        float fy = (float)y / (float)(OH - 1) * (float)(H - 1);
+        int j0 = (int)fy, j1 = j0 + 1 < H ? j0 + 1 : j0;
+        float ty = fy - (float)j0;
+        for (int x = 0; x < OW; x++) {
+            float fx = (float)x / (float)(OW - 1) * (float)(W - 1);
+            int i0 = (int)fx, i1 = i0 + 1 < W ? i0 + 1 : i0;
+            float tx = fx - (float)i0;
+            const int ii[4] = { i0, i1, i0, i1 };
+            const int jj[4] = { j0, j0, j1, j1 };
+            const float ww[4] = { (1.0f - tx) * (1.0f - ty), tx * (1.0f - ty),
+                                  (1.0f - tx) * ty, tx * ty };
+            float wsum = 0.0f, r = 0.0f, g = 0.0f, b = 0.0f;
+            for (int k = 0; k < 4; k++) {
+                int id2 = jj[k] * TESS_ORG_MAXW + ii[k];
+                if (!tess_org_hit[id2]) continue;
+                uint16_t c = tess_org_buf[id2];
+                r += ((c >> 11) & 31) * ww[k] * 8.226f;
+                g += ((c >> 5) & 63) * ww[k] * 4.048f;
+                b += (c & 31) * ww[k] * 8.226f;
+                wsum += ww[k];
+            }
+            if (wsum <= 0.0f) {
+                /* wf11: the GLOW halo — a miss whose internal
+                 * neighbourhood holds the body draws a dim copy
+                 * of the nearest hit's colour, so the orbs carry
+                 * the wireframe forms' halo instead of a hard
+                 * cut-out edge. One internal pixel of reach. */
+                int hx = -1, hy = -1;
+                static const int ndx[4] = { 1, -1, 0, 0 };
+                static const int ndy[4] = { 0, 0, 1, -1 };
+                int ci = (int)(fx + 0.5f), cj = (int)(fy + 0.5f);
+                for (int k = 0; k < 4 && hx < 0; k++) {
+                    int ii2 = ci + ndx[k], jj2 = cj + ndy[k];
+                    if (ii2 < 0 || jj2 < 0 || ii2 >= W || jj2 >= H) continue;
+                    if (tess_org_hit[jj2 * TESS_ORG_MAXW + ii2]) { hx = ii2; hy = jj2; }
+                }
+                if (hx < 0) continue;
+                uint16_t hc = tess_org_buf[hy * TESS_ORG_MAXW + hx];
+                int hr = (int)(((hc >> 11) & 31) * 8.226f * 0.30f);
+                int hg = (int)(((hc >> 5) & 63) * 4.048f * 0.30f);
+                int hb = (int)((hc & 31) * 8.226f * 0.30f);
+                fpx(X0 + x, Y0 + y, (uint16_t)(((hr >> 3) << 11) | ((hg >> 2) << 5) | (hb >> 3)));
+                continue;
+            }
+            int ri = (int)(r / wsum), gi = (int)(g / wsum), bi = (int)(b / wsum);
+            if (ri > 255) ri = 255;
+            if (gi > 255) gi = 255;
+            if (bi > 255) bi = 255;
+            fpx(X0 + x, Y0 + y, (uint16_t)(((ri >> 3) << 11) | ((gi >> 2) << 5) | (bi >> 3)));
+        }
+    }
+    gettimeofday(&t1, NULL);
+    float ms = (float)(t1.tv_sec - t0.tv_sec) * 1000.0f
+             + (float)(t1.tv_usec - t0.tv_usec) / 1000.0f;
+    tess_org_ms = tess_org_ms * 0.8f + ms * 0.2f;
+    /* max2framesfix: THE COST CAP (Ian, on device: with ORGANIC
+     * up, the music glitches and breaks up — the raymarch was
+     * starving the single-threaded loop on the RK3326, and the
+     * old rule only stepped down after a 20-frame average
+     * crossed 12 ms, far too late). Now: a SINGLE render over
+     * budget steps the tier down at once, so the next frame
+     * renders cheaper and one slow frame can never become a
+     * stutter train. The way back up is deliberately slower —
+     * 40 consecutive frames with the average under the cheap
+     * line earn one tier — and the form starts at 128x96, so
+     * the top tier has to be earned on whatever silicon runs
+     * it. The audio path always gets its slice: the raymarch
+     * can never hold the loop longer than one over-budget
+     * frame at a given tier. */
+    if (ms > TESS_ORG_BUDGET_MS && tess_org_tier < 2) {
+        tess_org_tier++;
+        tess_org_frames = 0;
+        logmsg("tess: ORGANIC render %.1f ms over the %.0f ms budget — internal res down to %dx%d at once\n",
+               ms, TESS_ORG_BUDGET_MS, tess_org_tiers[tess_org_tier][0],
+               tess_org_tiers[tess_org_tier][1]);
+    } else if (++tess_org_frames >= 40) {
+        tess_org_frames = 0;
+        if (tess_org_ms < 3.5f && tess_org_tier > 0) {
+            tess_org_tier--;
+            logmsg("tess: ORGANIC render %.1f ms avg — internal res up to %dx%d\n",
+                   tess_org_ms, tess_org_tiers[tess_org_tier][0],
+                   tess_org_tiers[tess_org_tier][1]);
+        }
+    }
+}
+
+/* ================= star pings =================
+ * A small pool of decaying stars fired by the beat and by
+ * per-track meter onsets. Points only — a centre and arms
+ * whose ink fades with age; no alpha blocks, no hard cut. */
+
+#define TESS_PINGS 40
+static struct { float x, y; int age, life; uint16_t col; } tess_ping[TESS_PINGS];
+static int tess_ping_next;
+static uint32_t tess_lcg = 0x2545F491u;
+static float tess_rand(void)
+{
+    tess_lcg = tess_lcg * 1103515245u + 12345u;
+    return (float)((tess_lcg >> 16) & 0x7FFF) / 32768.0f;
+}
+static void tess_ping_spawn(float x, float y, int life, uint16_t col)
+{
+    tess_ping[tess_ping_next].x = x;
+    tess_ping[tess_ping_next].y = y;
+    tess_ping[tess_ping_next].age = 0;
+    tess_ping[tess_ping_next].life = life;
+    tess_ping[tess_ping_next].col = col;
+    tess_ping_next = (tess_ping_next + 1) % TESS_PINGS;
+}
+static void tess_pings_draw(void)
+{
+    static const int dxs[8] = { 1, -1, 0, 0, 1, 1, -1, -1 };
+    static const int dys[8] = { 0, 0, 1, -1, 1, -1, 1, -1 };
+    for (int i = 0; i < TESS_PINGS; i++) {
+        if (tess_ping[i].life <= 0) continue;
+        float frac = (float)tess_ping[i].age / (float)tess_ping[i].life;
+        if (frac >= 1.0f) { tess_ping[i].life = 0; continue; }
+        float pulse = frac < 0.5f ? frac * 2.0f : (1.0f - frac) * 2.0f;
+        int arm = 1 + (int)(3.0f * pulse);
+        uint16_t c = tess_scale(tess_ping[i].col, 1.0f - frac);
+        int cx = (int)tess_ping[i].x, cy = (int)tess_ping[i].y;
+        fpx(cx, cy, c);
+        for (int k = 0; k < 8; k++) {
+            int len = k < 4 ? arm : arm - 1;
+            if (len < 1) len = 1;
+            fpx(cx + dxs[k] * len, cy + dys[k] * len, c);
+        }
+        tess_ping[i].age++;
+    }
+}
+
+/* ================= the page ================= */
+
+static void render_tess(void)
+{
+    tess_apply();
+    /* the musical state the forms feed on */
+    float env = 0.0f;
+    int beat_changed = vis_beat_update(r36s_beat_tick(), &env);
+    tess_env = env;
+    int disp[4];
+    tess_axes_disp(disp);
+    for (int i = 0; i < 6; i++) {
+        char what[12];
+        snprintf(what, sizeof what, "meter%d", i);
+        int got = 0;
+        r36s_expect(what, &got);
+        int prev = tess_meter_raw[i];
+        tess_meter_raw[i] = got;
+        float m = (float)got / 255.0f;
+        if (m > tess_meter_s[i]) tess_meter_s[i] = m;
+        else tess_meter_s[i] *= 0.92f;
+        if (got - prev > 70) {   /* a track onset: ping it */
+            float a = (float)i * 1.0472f + tess_rot;
+            tess_ping_spawn(TESS_CX + cosf(a) * TESS_SC * 1.05f,
+                            TESS_CY - sinf(a) * TESS_SC * 1.05f,
+                            22, i & 1 ? 0x07FFu : 0xF81Fu);
+        }
+    }
+    if (beat_changed) {
+        for (int k = 0; k < 2; k++) {
+            float a = tess_rand() * 6.2832f;
+            float rr = TESS_SC * (0.75f + 0.4f * tess_rand());
+            tess_ping_spawn(TESS_CX + cosf(a) * rr, TESS_CY - sinf(a) * rr,
+                            26, k ? 0xFFFFu : 0xFDE0u);
+        }
+    }
+    if (!tess_freeze()) tess_rot += 0.006f + 0.010f * env;   /* reapproach-morph bench hook: freeze the tumble only */
+
+    frect(0, 0, 640, 480, r36s_vis_part_col(1, 14));
+    hostpage_frame();
+    /* max2frames: the HEADER FRAME (4,4,632,54) — full width:
+     * this page has NO preview frame (the page is a viz in its
+     * own right, the designer's word), so nothing is reserved
+     * at the top-right. */
+    frm_push_clip(4, 4, 632, 54);
+    ftext(8, 6, 2, C_TEXT, "TESSERACT");
+    {
+        int x = 8 + ftext_w("TESSERACT", 2) + 8;
+        ftext(x, 6, 2, C_DIMT, page_pos_text());
+    }
+    ftext(8, 44, 2, C_DIMT, "FOUR AXES - THE SHAPE IS THE PAD");
+    frm_pop();
+
+    /* max2frames: the SHAPE FRAME (121,58,398,290) [bigtext: was (89,58,462,290) before the rails widened] — the full
+     * field between the data columns, below the header; the
+     * form and its star pings are clipped by it and cannot
+     * reach the columns, the header or the stick strip. */
+    frm_push_clip_box(121, 58, 398, 290);
+    tess_segs = 0;
+    float fold = 0.70f + (float)disp[3] * 0.008f + tess_rot * 0.25f;
+    switch (tess_form) {
+    case 0: tess_draw_hypercube(disp, fold); break;
+    case 1: tess_draw_fields(disp); break;
+    case 2: tess_draw_cell24(disp, fold); break;
+    default: tess_draw_organic(disp); break;
+    }
+    tess_pings_draw();
+    frm_pop();
+
+    /* the left data column — the shared data-column element in
+     * its own frame (4,58,80,296), running the full height now
+     * there is no preview above it */
+    {
+        char b[40];
+        const char *an[4] = { "X", "Y", "Z", "W" };
+        const char *pn[4] = { "WARP", "REVERB", "GLITCH", "ECHOFB" };
+        el_col_begin(4, 58, 112, 296, "AXIS DATA");
+        for (int i = 0; i < 4; i++) {
+            snprintf(b, sizeof b, "%s  %+05d", an[i], disp[i]);
+            el_col_row(C_TEXT, b);
+        }
+        el_col_gap();
+        el_col_row(0xFDE0u, "APPLIED");
+        for (int i = 0; i < 4; i++) {
+            int v = tess_applied[i] < 0 ? tess_base[i] : tess_applied[i];
+            snprintf(b, sizeof b, "%-6s %3d", pn[i], v);
+            el_col_row(C_TEXT, b);
+        }
+        el_col_gap();
+        el_col_row(0xFDE0u, "BASE");
+        for (int i = 0; i < 4; i++) {
+            snprintf(b, sizeof b, "%-6s %3d", pn[i], tess_base[i]);
+            el_col_row(C_DIMT, b);
+        }
+        el_col_gap();
+        snprintf(b, sizeof b, "BEAT %u", (unsigned)(r36s_beat_tick() / 24u));
+        el_col_row(C_DIMT, b);
+        snprintf(b, sizeof b, "ENV %d%%", (int)(env * 100.0f));
+        el_col_row(C_DIMT, b);
+        el_col_end();
+    }
+    /* the right data column — from the top of the page now:
+     * no mini-viz strip owns the top-right any more (the page
+     * is a viz in its own right) */
+    {
+        char b[40];
+        el_col_begin(524, 58, 112, 296, "FORM");
+        el_col_row(0xFDE0u, tess_form_names[tess_form]);
+        el_col_gap();
+        if (tess_form == 0) {
+            el_col_row(C_TEXT, "VERTICES 16");
+            snprintf(b, sizeof b, "EDGES %d/32", tess_segs);
+            el_col_row(C_TEXT, b);
+            el_col_row(C_DIMT, "CELLS 8");
+            el_col_row(C_DIMT, "PROJ 4D>3D>2D");
+        } else if (tess_form == 1) {
+            el_col_row(C_TEXT, "RINGS 23+24");
+            snprintf(b, sizeof b, "SEGS %d", tess_segs);
+            el_col_row(C_TEXT, b);
+            el_col_row(C_DIMT, "FIELDS 5");
+            el_col_row(C_DIMT, "PROJ SPH>3D");
+        } else if (tess_form == 2) {
+            el_col_row(C_TEXT, "VERTICES 24");
+            snprintf(b, sizeof b, "SEGS %d/96", tess_segs);
+            el_col_row(C_TEXT, b);
+            el_col_row(C_DIMT, "CELLS 24");
+            el_col_row(C_DIMT, "PROJ 4D>3D>2D");
+        } else {
+            el_col_row(C_TEXT, "BLOBS 7");
+            snprintf(b, sizeof b, "RES %dx%d", tess_org_tiers[tess_org_tier][0],
+                     tess_org_tiers[tess_org_tier][1]);
+            el_col_row(C_TEXT, b);
+            snprintf(b, sizeof b, "RENDER %.1fMS", tess_org_ms);
+            el_col_row(C_DIMT, b);
+            el_col_row(C_DIMT, "SKIN GLOW");   /* wf11: the Goom skin is gone; the body glows instead */
+        }
+        el_col_gap();
+        el_col_row(C_DIMT, "OCCLUSION ON");
+        {
+            int deg = (int)(tess_rot * 57.29578f) % 360;
+            snprintf(b, sizeof b, "ROT %d", deg);
+            el_col_row(C_DIMT, b);
+            int fd = (int)(fold * 57.29578f);
+            snprintf(b, sizeof b, "FOLD %d", fd);
+            el_col_row(C_DIMT, b);
+            snprintf(b, sizeof b, "DEFORM %d%%", tess_deform_pct);
+            el_col_row(C_DIMT, b);
+        }
+        el_col_end();
+    }
+    /* the bottom stick strip: the sticks demoted to indicators,
+     * in its own frame above the knob strip */
+    frm_push_clip(206, 352, 434, 30);
+    {
+        ftext(206, 364, 2, C_DIMT, "L X/Y");
+        ftext(398, 364, 2, C_DIMT, "R Z/W");
+        ftext(478, 364, 2, C_DIMT, "FN FORM");   /* max2framesfix: FN, not L2/R2 (they switch knobs here too) */
+        for (int sIdx = 0; sIdx < 2; sIdx++) {
+            int bx = sIdx ? 348 : 252, by = 354;
+            fborder(bx, by, 40, 26, 1, ch_border);
+            frect(bx + 20, by + 2, 1, 22, ch_dim);
+            frect(bx + 2, by + 13, 36, 1, ch_dim);
+            int dx = bx + 20 + (int)(tess_ax[sIdx * 2] * 15.0f);
+            int dy = by + 13 + (int)(tess_ax[sIdx * 2 + 1] * 8.0f);
+            frect(dx - 2, dy - 2, 5, 5, 0xFDE0u);
+        }
+    }
+    frm_pop();
+    frm_push_clip(4, 442, 632, 20);   /* max2frames: the FOOTER FRAME */
+    ftext(8, 448, 2, C_DIMT, "STICKS STEER THE SOUND - CENTRE APPLIES NOTHING");
+    frm_pop();
+    el_knob_strip();   /* v29e: the frame (GLOBAL's knobs, as everywhere) */
+}
+/* ================================================================
+ * wf11: the OSCILLOSCOPE page (Ian, 2026-12-17: "another page
+ * on from that have like an oscilloscope page... it makes it
+ * look really sciencey", "on its own page", "I'm quite keen to
+ * see that"). Its OWN page in the cycle, immediately after
+ * TESSERACT (TESSERACT 22, OSCILLOSCOPE 23, CONTROLS 24; the
+ * loop is 25 now).
+ *
+ * Two instruments, one page:
+ *   WAVEFORM — the live stereo mix as a trace (the mix bright,
+ *     the two channels faint beneath it), drawn the scope way:
+ *     a vertical stroke between consecutive samples.
+ *   LISSAJOUS — the X-Y figure: left channel against right,
+ *     the last 1024 sample pairs plotted as points; the woven
+ *     loops and knots of the stereo image itself.
+ * Both are drawn into a persistence buffer that decays toward
+ * black every frame (x0.78, with a floor cut so ghosts die) —
+ * the phosphor trail of a real CRT scope.
+ *
+ * THE COLOUR LAW (Ian's words): the trace and the Lissajous
+ * GLOW IN THE COLOUR OF THE CURRENT THEME. The implementation
+ * is one line of it: the trace colour is the active theme's
+ * own accent stop, r36s_theme_pal(4). Against the real
+ * palette table that resolves to: NEON amber, ACID and FOREST
+ * the classic phosphor green, BLOOD the red Ian wanted "if I
+ * was at night" — green and red are the theme law's own
+ * presets, not special cases here. Change the theme on
+ * GLOBAL and the scope changes its phosphor with it.
+ *
+ * Controls: FN cycles the instrument ON THIS PAGE ONLY (the
+ * Tesseract precedent — everywhere else FN keeps its GLOBAL
+ * jump). L2/R2 switch knobs here as on every page (the knob
+ * strip is GLOBAL's, as on TESSERACT). SELECT left/right walks
+ * the page cycle: left back to TESSERACT, right on to CONTROLS.
+ * The scope only READS the PCM rings the host already keeps
+ * (vis_wave_l/r) — the audio path is untouched, and the whole
+ * page costs one decay pass over the trace area plus the
+ * strokes themselves.
+ * ================================================================ */
+
+static int scope_active = 0;   /* also tentatively declared before render_frame() */
+static int scope_enter_page;
+static int scope_mode;         /* 0 WAVEFORM, 1 LISSAJOUS */
+static const char *const scope_mode_names[2] = { "WAVEFORM", "LISSAJOUS" };
+
+#define SCOPE_SX 10
+#define SCOPE_SY 60
+#define SCOPE_SW 620
+#define SCOPE_SH 276   /* wf12 s6: shortened so the label strip clears the knob strip (382) */
+static uint16_t scope_buf[SCOPE_SW * SCOPE_SH];   /* the phosphor */
+
+static void scope_open(void)
+{
+    scope_active = 1;
+    scope_enter_page = r36s_page_now();
+    live_dirty = 1;
+    logmsg("scope: OSCILLOSCOPE page on (%s, trace = theme %s)\n",
+           scope_mode_names[scope_mode], r36s_theme_name());
+}
+static void scope_close(void)
+{
+    if (scope_active) logmsg("scope: OSCILLOSCOPE page off\n");
+    scope_active = 0;
+    live_dirty = 1;
+}
+static int scope_select_enc(int d)
+{
+    if (d < 0) {
+        scope_close();
+        tess_open();
+        logmsg("scope: OSCILLOSCOPE page off (back to TESSERACT)\n");
+        return 1;
+    }
+    if (d > 0) {
+        scope_close();
+        controls_open();
+        logmsg("scope: OSCILLOSCOPE page off (on to CONTROLS)\n");
+        return 1;
+    }
+    return 1;
+}
+
+/* FN on this page cycles the instrument (the Tesseract
+ * precedent: FN takes a page-local cycle on its own page only;
+ * everywhere else it returns 0 and keeps its GLOBAL jump). */
+static int scope_fn(int press, int release)
+{
+    if (!scope_active) return 0;
+    if (press) {
+        scope_mode = (scope_mode + 1) & 1;
+        memset(scope_buf, 0, sizeof scope_buf);   /* a fresh phosphor for the new instrument */
+        logmsg("scope: instrument %s\n", scope_mode_names[scope_mode]);
+        live_dirty = 1;
+    }
+    (void)release;
+    return 1;
+}
+
+static void scope_poll(void)
+{
+    if (!scope_active) return;
+    live_dirty = 1;   /* the trace animates: the present keeps cadence */
+    if (r36s_page_now() != scope_enter_page) {
+        scope_close();
+        logmsg("scope: OSCILLOSCOPE page off (firmware page changed to %s)\n",
+               r36s_page_name());
+    }
+}
+
+/* the trace colour: the active theme's accent stop (the colour
+ * law — see the header). ACID/FOREST resolve to the phosphor
+ * green, BLOOD to the night red. */
+static uint16_t scope_trace_col(void) { return r36s_theme_pal(4); }
+
+static uint16_t scope_dim(uint16_t c, float f)
+{
+    int r = (int)(((c >> 11) & 31) * f), g = (int)(((c >> 5) & 63) * f),
+        b = (int)((c & 31) * f);
+    if (r > 31) r = 31;
+    if (g > 63) g = 63;
+    if (b > 31) b = 31;
+    return (uint16_t)((r << 11) | (g << 5) | b);
+}
+static void scope_plot(int x, int y, uint16_t c)
+{
+    if (x < 0 || y < 0 || x >= SCOPE_SW || y >= SCOPE_SH) return;
+    uint16_t *p = &scope_buf[y * SCOPE_SW + x];
+    /* max-blend per channel: the brightest ink wins, like a beam */
+    int r = (c >> 11) & 31, g = (c >> 5) & 63, b = c & 31;
+    int r0 = (*p >> 11) & 31, g0 = (*p >> 5) & 63, b0 = *p & 31;
+    if (r0 > r) r = r0;
+    if (g0 > g) g = g0;
+    if (b0 > b) b = b0;
+    *p = (uint16_t)((r << 11) | (g << 5) | b);
+}
+static void scope_vline(int x, int y0, int y1, uint16_t c)
+{
+    if (y0 > y1) { int t = y0; y0 = y1; y1 = t; }
+    for (int y = y0; y <= y1; y++) scope_plot(x, y, c);
+}
+
+static void render_scope(void)
+{
+    /* --- the phosphor decay (the fading trail) --- */
+    for (int i = 0; i < SCOPE_SW * SCOPE_SH; i++) {
+        uint16_t c = scope_buf[i];
+        if (!c) continue;
+        int r = ((c >> 11) & 31) * 25 / 32, g = ((c >> 5) & 63) * 25 / 32,
+            b = (c & 31) * 25 / 32;
+        if (r < 2 && g < 2 && b < 2) scope_buf[i] = 0;   /* ghosts die */
+        else scope_buf[i] = (uint16_t)((r << 11) | (g << 5) | b);
+    }
+
+    uint16_t tc = scope_trace_col();
+    uint16_t tc_dim = scope_dim(tc, 0.38f);
+    const int cy = SCOPE_SH / 2;
+
+    if (scope_mode == 0) {
+        /* WAVEFORM: the last SCOPE_SW samples of the rings.
+         * The mix bright; L and R faint beneath (drawn first). */
+        int prev_m = cy, prev_l = cy, prev_r = cy;
+        for (int x = 0; x < SCOPE_SW; x++) {
+            int idx = (vis_wave_wr - SCOPE_SW + x) & (VIS_WAVE_N - 1);
+            int l = vis_wave_l[idx], r = vis_wave_r[idx];
+            int mix = (l + r) / 2;
+            int yl = cy - l * (cy - 6) / 32768;
+            int yr = cy - r * (cy - 6) / 32768;
+            int ym = cy - mix * (cy - 6) / 32768;
+            if (x > 0) {
+                scope_vline(x, prev_l, yl, tc_dim);
+                scope_vline(x, prev_r, yr, tc_dim);
+                scope_vline(x, prev_m, ym, tc);
+            }
+            prev_l = yl; prev_r = yr; prev_m = ym;
+        }
+    } else {
+        /* LISSAJOUS: left against right, the last 1024 pairs. */
+        const int cx = SCOPE_SW / 2;
+        for (int i = 0; i < 1024; i++) {
+            int idx = (vis_wave_wr - 1024 + i) & (VIS_WAVE_N - 1);
+            int x = cx + vis_wave_l[idx] * (cx - 6) / 32768;
+            int y = cy - vis_wave_r[idx] * (cy - 6) / 32768;
+            scope_plot(x, y, tc);
+            scope_plot(x + 1, y, tc_dim);
+            scope_plot(x, y + 1, tc_dim);
+        }
+    }
+
+    /* --- the page --- */
+    frect(0, 0, 640, 480, r36s_vis_part_col(1, 14));
+    hostpage_frame();
+    frm_push_clip(4, 4, 632, 54);
+    ftext(8, 6, 2, C_TEXT, "OSCILLOSCOPE");
+    {
+        int x = 8 + ftext_w("OSCILLOSCOPE", 2) + 8;
+        ftext(x, 6, 2, C_DIMT, page_pos_text());
+    }
+    ftext(8, 44, 2, C_DIMT, "THE SOUND, DRAWN - TRACE IN THE THEME COLOUR");
+    frm_pop();
+
+    /* the graticule, then the phosphor over it */
+    frm_push_clip_box(SCOPE_SX - 2, SCOPE_SY - 2, SCOPE_SW + 4, SCOPE_SH + 4);
+    fborder(SCOPE_SX - 2, SCOPE_SY - 2, SCOPE_SW + 4, SCOPE_SH + 4, 1, ch_border);
+    {
+        uint16_t gr = scope_dim(tc, 0.16f);
+        for (int gx = 1; gx < 10; gx++)
+            for (int y = 0; y < SCOPE_SH; y += 4)
+                fpx(SCOPE_SX + gx * SCOPE_SW / 10, SCOPE_SY + y, gr);
+        for (int gy = 1; gy < 6; gy++)
+            for (int x = 0; x < SCOPE_SW; x += 4)
+                fpx(SCOPE_SX + x, SCOPE_SY + gy * SCOPE_SH / 6, gr);
+        for (int y = 0; y < SCOPE_SH; y++)
+            for (int x = 0; x < SCOPE_SW; x++)
+                if (scope_buf[y * SCOPE_SW + x])
+                    fpx(SCOPE_SX + x, SCOPE_SY + y, scope_buf[y * SCOPE_SW + x]);
+    }
+    frm_pop();
+
+    /* the bottom strip: the instrument and the colour's source.
+     * wf12 s6 REWORKED: WF11 drew this strip at y 398/416 — inside
+     * the frame's knob strip (which owns 382..440), so ENERGY sat
+     * on WAVEFORM and the fixed-x right block ran into DRIFT. The
+     * trace box is shortened (SCOPE_SH) and the strip now lives in
+     * the freed band 344..380, above the knob strip: one size-2
+     * row (instrument + trace theme, left; FN INSTRUMENT, right-
+     * aligned) and one size-1 row (the colour note, left; the
+     * L2/R2 note, right-aligned). scope_strip_ok() proves the two
+     * blocks can never meet, for every instrument/theme name. */
+    frm_push_clip(4, 340, 632, 42);
+    {
+        char b[64];
+        snprintf(b, sizeof b, "%s - TRACE %s", scope_mode_names[scope_mode], r36s_theme_name());
+        ftext(8, 344, 2, C_TEXT, b);
+        ftext(632 - ftext_w("FN INSTRUMENT", 2), 344, 2, C_DIMT, "FN INSTRUMENT");
+        ftext(8, 372, 1, C_DIMT, "GREEN ON ACID + FOREST - RED ON BLOOD, FOR THE NIGHT");
+        ftext(632 - ftext_w("L2 / R2 KNOBS AS EVER", 1), 372, 1, C_DIMT, "L2 / R2 KNOBS AS EVER");
+    }
+    frm_pop();
+    el_knob_strip();   /* the frame (GLOBAL's knobs, as everywhere) */
+}
+
+/* wf12 s6: 1 when the scope's bottom strip cannot overlap: for
+ * every instrument name and every theme name, the left block's
+ * right edge stays left of the right block's left edge, on both
+ * rows, and the strip band clears the knob strip below it. The
+ * suite checks this with the real strings. */
+static int scope_strip_ok(void)
+{
+    static const char *const themes[10] = { "NEON", "ACID", "INFRA", "ICE", "MONO",
+                                            "EMBER", "VIOLET", "FOREST", "BLOOD", "SOLAR" };
+    if (SCOPE_SY + SCOPE_SH > 340) return 0;   /* the trace box must clear the strip band */
+    int row1_left = 632 - ftext_w("FN INSTRUMENT", 2);
+    int row2_left = 632 - ftext_w("L2 / R2 KNOBS AS EVER", 1);
+    for (int m = 0; m < 2; m++)
+        for (int t = 0; t < 10; t++) {
+            char b[64];
+            snprintf(b, sizeof b, "%s - TRACE %s", scope_mode_names[m], themes[t]);
+            if (8 + ftext_w(b, 2) >= row1_left) return 0;
+        }
+    if (8 + ftext_w("GREEN ON ACID + FOREST - RED ON BLOOD, FOR THE NIGHT", 1) >= row2_left) return 0;
+    return 1;
+}
+/* ------------------------------------------------ max2ours: the adopted
+ * firmware pages.
+ *
+ * THE ADOPTION (designer's order, 2026-12-13): the original
+ * firmware pages lagged on the Max2 while the host's own pages
+ * did not, so the firmware pages are re-homed onto the host page
+ * system — "adopt them into the functional system, make it truly
+ * ours". This file is that re-homing: a line-by-line port of the
+ * firmware's five draw units (app.c draw_header / draw_lanes /
+ * draw_mix / draw_grid / draw_knobs incl. draw_rule) onto the
+ * host's drawing primitives (fpx / frect / ftext into frame640),
+ * at the same x2 geometry the LCD copy used (LCD px * 2, the left
+ * 480x480 field), reading the app's state through the snapshot
+ * (r36s_fw_snapshot, unity_r36s.c) and its colours through the
+ * app's own part_col / part_txt / hsv / hsv_lift forwards — so
+ * the colours, layouts, content, knob names/values and behaviour
+ * are the firmware's; only the hand that draws them changed.
+ *
+ * With fw_adopt_enable() called (once, from main), app_frame()
+ * skips draw() — every state update still runs — and
+ * render_frame()'s firmware branch calls render_fw_page() instead
+ * of copying r36s_lcd. The boot logo is not adopted: it still
+ * draws into the LCD behind the host's WARP splash, as before.
+ *
+ * Known, deliberate differences from the firmware's rendering
+ * (also in RELEASE-max2ours.md):
+ *  - Text is the host's FONT35 block font (the same primitives
+ *    every host page uses), sized per felucca role (T/XS->3,
+ *    S/B->4) matched to the felucca fonts' average advances, so
+ *    strings occupy the same widths the layout assumes. Glyph
+ *    shapes differ (blocky, monospace); every anchor (left /
+ *    right edge / centre) is computed the same way from the host
+ *    font's own width, so text lands on the same edges, and the
+ *    knob value picks the widest scale that fits its 52 px cell,
+ *    mirroring the firmware's B->S/XS->T fallback.
+ *  - Ink is opaque. The firmware anti-aliases text edges into
+ *    the background; the host font has no AA to blend.
+ *  - Where the firmware's canvas pixel is 0x0000 its blit once
+ *    showed the theme plate; the plates are retired
+ *    (max2frames), so the field fill below is the stock black,
+ *    and fw_rect() still skips pure-black rects (e.g. a muted
+ *    strip's dark meter segments, the AUTO PLAY bar's chapter
+ *    marks) — over a black field they are the same pixels. */
+
+/* HUE_MAGENTA / HUE_HOOK as app.c defines them (app.c:1332-1333);
+ * the snapshot carries the hue tables, these two scalars are the
+ * lanes' phrase-bar base and the MIX HOOK strip's hue. */
+#define FW_HUE_MAGENTA 1365
+#define FW_HUE_HOOK 1470
+
+/* the firmware's page order (app.c's PG_* enum): the snapshot
+ * carries ui.page in this numbering */
+enum { PG_MAIN_F, PG_GROOVE_F, PG_BREAK_F, PG_BUILD_F, PG_AUTO_F, PG_KICK_F, PG_BASS_F, PG_PERC_F,
+       PG_EVENTS_F, PG_ATMOS_F, PG_LINE_F, PG_LINE_SEQ_F, PG_LINE_B_F, PG_LINE_BS_F, PG_MIX_F,
+       PG_ECHO_F, PG_GLOBAL_F, NPAGE_FW };
+
+static int fw_adopt_flag;
+static void fw_adopt_enable(void)
+{
+    fw_adopt_flag = 1;
+    r36s_adopt_pages();
+    logmsg("fw: pages adopted — the host renders the firmware's 17 pages (part_fw.c)\n");
+}
+static int fw_adopted(void) { return fw_adopt_flag; }
+/* the present cadence's question: is a firmware page on screen
+ * (so the screen is animating at the app's own ~33 ms redraw
+ * cadence, as it was when lcd_writes drove the check)? */
+static int fw_pages_active(void)
+{
+    return fw_adopt_flag && !warp_splash_on() && !vis_active && !hooks_active &&
+           !calib_active && !controls_active && !genre_active && !macro_active &&
+           !dice_active && !tess_active && !idle_active;
+}
+
+static fw_state_t fw;                  /* this frame's snapshot */
+static uint16_t FW_LINE, FW_DIM, FW_GRAY, FW_AMB, FW_HI;
+#define FW_BLACK 0x0000u
+#define FW_WHITE 0xFFFFu
+
+static int fw_clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+/* text roles -> host font scales, matched to the felucca fonts'
+ * WIDTHS (their advance tables in generated/felucca_font.h: the
+ * NEON set averages T 5.1, XS 6.1, S 7.5, B 7.9 LCD px per char
+ * over A-Z/0-9 — 10.2/12.2/15/15.8 frame px; FONT35 advances
+ * 4*sc). Width is what the firmware's layout maths assumes (a
+ * lane name must end before the steps begin, a knob name inside
+ * its cell), so width wins; the heights land a little under the
+ * felucca cells' (FONT35 ink is 5*sc: 15/15/20/20 frame px). */
+enum { FW_T, FW_XS, FW_S, FW_B };
+static const int FW_SC[4] = { 3, 3, 4, 4 };
+/* a text's width in LCD px, in the host font (the firmware's
+ * anchor formulas, fed the host font's measure) */
+static int fw_w(int role, const char *s) { return ftext_w(s, FW_SC[role]) / 2; }
+/* a character CELL's advance in LCD px: ftext steps 4*sc frame
+ * px per glyph, whatever the glyph's ink width (3*sc). A chain
+ * that places one character at a time (the header's rainbow)
+ * must step by THIS, never by fw_w — fw_w is an ink width, one
+ * column narrower per character, so stepping by it parks every
+ * glyph on the previous glyph's last column and the name
+ * overprints itself into a smeared double image
+ * (max2framesfix: the MAIN/ECHO header title, pixel-matched
+ * against the proof frames before the fix). */
+static int fw_adv(int role) { return 2 * FW_SC[role]; }
+static int32_t fw_text(int32_t x, int32_t y, int role, const char *s, uint16_t c)
+{
+    ftext(x * 2, y * 2, FW_SC[role], c, s);
+    return x + fw_w(role, s);
+}
+static void fw_rect(int32_t x, int32_t y, int32_t w, int32_t h, uint16_t c)
+{
+    if (c == 0 || w <= 0 || h <= 0) return;   /* 0x0000: the field's black shows (see header) */
+    frect(x * 2, y * 2, w * 2, h * 2, c);
+}
+
+/* the field: black, the stock look. (Pre-max2frames the field
+ * was the theme plate x2 wherever the firmware's canvas was
+ * black; the plates are retired — a plate under the page is a
+ * layer — so the field paints its own ground, exactly the
+ * stock fallback the plate system always kept.) */
+static void fw_field(void)
+{
+    frect(0, 0, 480, 480, 0x0000);
+}
+
+/* draw_header (app.c), band y 0..31 */
+static void fw_header(void)
+{
+    uint32_t now = fw.now;
+    if (fw.msg_on) {                   /* a message over the header */
+        int big = 18 + fw_w(FW_B, fw.msg0) + fw_w(FW_B, fw.msg1) <= 230;
+        int role = big ? FW_B : FW_XS;
+        int32_t y = big ? 6 : 9;
+        int32_t x = fw_text(10, y, role, fw.msg0, FW_WHITE);
+        if (fw.msg_kit) {              /* a kit's: each word in its part's hue */
+            char wd[32];
+            const char *c = fw.msg1;
+            uint32_t p = 0;
+            x += 8;
+            while (*c) {
+                uint32_t k;
+                for (k = 0; c[k] && c[k] != ' ' && k + 1 < sizeof wd; k++)
+                    wd[k] = c[k];
+                wd[k] = 0;
+                while (p <= PS_KIT_GROOVE && !(fw.msg_kit >> p & 1u))
+                    p++;
+                x = fw_text(x, y, role, wd, r36s_fw_txt(fw.part_hue[p < NPART ? p : PART_BASS], 255)) + fw_w(role, " ");
+                p++;
+                c += k;
+                while (*c == ' ')
+                    c++;
+            }
+        } else {
+            fw_text(x + 8, y, role, fw.msg1, FW_HI);
+        }
+    } else {
+        uint32_t tick = fw.tick, beat = tick / PS_TPB % 4u;
+        if (fw.world_on)               /* just turned to */
+            fw_text(10, 6, FW_B, ps_world_name(ps_world_now()), FW_WHITE);
+        else if (ps_playing()) {       /* the rainbow, flowing with the beat */
+            const char *nm = ps_world_name(ps_world_now());
+            int32_t x = 10;
+            for (int i = 0; nm[i]; i++) {
+                char c2[2] = { nm[i], 0 };
+                fw_text(x, 6, FW_B, c2, r36s_fw_lift(fw.rainbow_base - i * 70, 150, 255, 255 * 110 / 255));
+                x += fw_adv(FW_B);   /* max2framesfix: the cell advance, not fw_text's ink-width return — see fw_adv */
+            }
+        } else
+            fw_text(10, 6, FW_B, ps_world_name(ps_world_now()), FW_GRAY);
+        {
+            char t[12];
+            snprintf(t, sizeof t, "%d", ps_bpm());
+            fw_text(230 - fw_w(FW_B, t) - 14, 6, FW_B, t, FW_WHITE);
+        }
+        if (ps_playing())              /* the beat lamp */
+            fw_rect(222, 12, 8, 8, tick % PS_TPB < 6u ? (beat == 0u ? FW_WHITE : r36s_fw_col(fw.lane_hue[beat + 1u], 255))
+                                                      : r36s_fw_col(fw.lane_hue[beat + 1u], 60));
+    }
+}
+
+/* draw_grid (app.c), band y 32..179: the performance's sixteen,
+ * the parts row, the black keys' state line */
+static void fw_grid(void)
+{
+    static const char *const FX_ROW[4] = { "REPEAT", "FILTER", "SPACE", "MOTION" };
+    static const char *const PART_NAME_F[NPART] = { "KICK", "BASS", "PERC", "LINE", "EVENTS", "ATMOS" };
+    int32_t r, c, i;
+    for (r = 0; r < 4; r++) {
+        int32_t y = 32 + 6 + r * 24;
+        fw_text(8, y + 4, FW_XS, FX_ROW[r], r36s_fw_txt(fw.lane_hue[r], 220));
+        for (c = 0; c < 4; c++) {
+            int id = (int)(r * 4 + c), on = fw.fx_held >> id & 1u;
+            int32_t x = 56 + c * 46, tw = fw_w(FW_XS, ps_fx_name(id));
+            fw_rect(x, y, 44, 18, r36s_fw_col(fw.lane_hue[r] + c * 40, on ? 255 : c == 0 ? 105 : 60));
+            fw_text(x + (44 - tw) / 2, y + 4, FW_XS, ps_fx_name(id), on ? FW_BLACK : FW_WHITE);
+        }
+    }
+    for (i = 0, c = 8; i < 6; i++) {   /* the parts, in the black keys' order */
+        int pt = fw.bk_part[i], mu = fw.muted >> pt & 1u;
+        int32_t tw = fw_w(FW_XS, PART_NAME_F[pt]);
+        fw_text(c, 32 + 106, FW_XS, PART_NAME_F[pt], mu || (ps_stat(10) >> pt & 1) ? FW_LINE : r36s_fw_txt(fw.part_hue[pt], 240));
+        if (mu)
+            fw_rect(c, 32 + 110, tw, 1, FW_GRAY);
+        c += tw + 10;
+    }
+    {   /* the other black keys, lit while they work */
+        static const char *const T[9] = { "BLACK: MUTE  ", "FILL", " ", "HALF", " ", "GAP", "  ", "OUT", "  ALL" };
+        int st = ps_stat(8), doing = ps_stat(11), low = 1 << PART_KICK | 1 << PART_BASS,
+            on[9] = { 0, doing & 2, 0, (st & 4) | (doing & 1), 0, st & 3, 0, ps_stat(7) || (ps_stat(10) & low) == low, 0 };
+        for (i = 0, c = 8; i < 9; i++) {
+            fw_text(c, 32 + 126, FW_XS, T[i], on[i] ? FW_WHITE : FW_DIM);
+            c += fw_w(FW_XS, T[i]);
+        }
+    }
+}
+
+/* draw_mix (app.c), band y 32..179: seven strips, the six parts +
+ * HOOK. (The meter smoothing draw_mix ran is done in the snapshot
+ * gather — see r36s_fw_snapshot — so meter_s here is its output.) */
+static void fw_mix(void)
+{
+    static const char *const SHORT[7] = { "KICK", "BASS", "PERC", "EVT", "ATM", "LINE", "HOOK" };
+    uint32_t now = fw.now;
+    int sel = fw.mix_track % 7,
+        lit = (fw.turned_at[1] && now - fw.turned_at[1] < 600u) ||
+              (fw.turned_at[2] && now - fw.turned_at[2] < 600u);
+    int32_t i, j;
+    for (i = 0; i < 7; i++) {
+        int is_hook = (i == 6);
+        int pt = is_hook ? -1 : fw.track_part[i];
+        int32_t x = 11 + i * 33, y0 = 32 + 8, h = 96, cap, lit_n;
+        int32_t hue = is_hook ? FW_HUE_HOOK : fw.part_hue[pt];
+        int mu = is_hook ? ps_hook_mute_now() : fw.muted >> pt & 1u, f = i == sel,
+            sp = is_hook ? -1 : fw.track_send[i];
+        int32_t v = f ? 255 : 150;     /* the chosen brighter */
+        float db = fw.meter_s[i] > 0.0001f ? 6.0206f * log2f(fw.meter_s[i]) : -99.0f;
+        lit_n = mu ? 0 : fw_clamp((int32_t)((db + 36.0f) / 36.0f * 23.0f + 0.5f), 0, 23);
+        if (f) {                       /* the chosen: framed */
+            fw_rect(x - 3, y0 - 4, 31, 1, FW_HI);
+            fw_rect(x - 3, 32 + 134, 31, 1, FW_HI);
+            fw_rect(x - 3, y0 - 4, 1, 131, FW_HI);
+            fw_rect(x + 27, y0 - 4, 1, 131, FW_HI);
+        }
+        for (j = 0; j < 23; j++)       /* the meter: 23 segments up the hue */
+            fw_rect(x, y0 + h - 4 - j * 4, 12, 3,
+                    j < lit_n ? r36s_fw_col(hue + j * 10, j >= 21 ? 255 : v * 9 / 10)
+                              : mu ? FW_BLACK : r36s_fw_col(hue + j * 10, f ? 40 : 26));
+        fw_rect(x + 18, y0, 2, h, mu ? FW_LINE : r36s_fw_col(hue, f ? 90 : 55));   /* the level's slot */
+        cap = is_hook ? ps_hook_level_now() : fw_clamp(fw.par_level[i], 0, 100);
+        if (!is_hook && pt == PART_ATMOS)
+            cap = cap * ps_stat(14) / 100;   /* (as AUTO PLAY rides it) */
+        cap = y0 + h - 2 - cap * (h - 4) / 100;
+        fw_rect(x + 14, cap, 10, 3, f && lit ? FW_WHITE : mu ? FW_GRAY : r36s_fw_txt(hue, v));
+        {
+            const char *nm = SHORT[i];
+            int32_t tw = fw_w(FW_XS, nm);
+            fw_text(x + 12 - tw / 2, 32 + 110, FW_XS, nm, mu ? FW_LINE : f ? FW_WHITE : r36s_fw_txt(hue, 190));
+            if (mu)
+                fw_rect(x + 12 - tw / 2, 32 + 114, tw, 1, FW_GRAY);
+        }
+        if (sp >= 0) {                 /* the send: a short bar under the name */
+            int32_t len = fw.par_send[i] * 24 / 100;
+            fw_rect(x, 32 + 126, 24, 2, FW_LINE);
+            if (len > 0)
+                fw_rect(x, 32 + 126, len, 2, mu ? FW_GRAY : r36s_fw_col(hue + 60, f ? 255 : 170));
+        }
+    }
+}
+
+/* draw_lanes (app.c), band y 32..179: the five lanes, the phrase
+ * bars, the cue / LIGHTER line, the event + rhythm boxes */
+static void fw_lanes(void)
+{
+    static const int8_t ROW_LANE[NLANE] = { LANE_KICK, LANE_BASS, LANE_PERC, LANE_EVENTS, LANE_LINE };
+    static const char *const LANE_NAME_F[NLANE] = { "KICK", "BASS", "PERC", "LINE", "EVENTS" };
+    uint32_t now = fw.now;
+    uint32_t tick = fw.tick ? fw.tick - 1u : 0u;
+    int32_t range = ps_line_range();
+    int focus = fw.focus_lane, shed_now = ps_shedding(), b_gone = fw.shed_b_gone;
+    uint8_t st[24];
+    int32_t row, i;
+    for (row = 0; row < NLANE; row++) {
+        int32_t lane = ROW_LANE[row], y = 32 + 4 + row * 21, base = y + 15;
+        int n = ps_lane((int)lane, st), per = n / 4;
+        int f = lane == focus, muted = fw.muted >> lane & 1u;
+        int32_t cur = ps_playing() ? (int32_t)(n == 24 ? tick / 4u % 24u : tick / 6u % 16u) : -1;
+        int flare = now - fw.struck_at[lane] < 90u;
+        int32_t v = f ? 255 : 210;     /* the page's lane brightest */
+        fw_text(8, y + 3, FW_XS, LANE_NAME_F[lane], muted ? FW_LINE : r36s_fw_txt(fw.lane_hue[lane], f ? 255 : 210));
+        if (per <= 0) continue;        /* ps_lane returns 16/24; the guard is ours alone */
+        for (i = 0; i < n; i++) {
+            int32_t x = 62 + i * (n == 24 ? 20 : 30) / 3 + i / per * 2, w = n == 24 ? 5 : 8;
+            int here = i == cur;
+            uint16_t c = here ? (muted ? FW_GRAY : FW_WHITE) : muted ? FW_LINE : r36s_fw_col(fw.lane_hue[lane] + i * 96 / per, v);
+            if (!st[i]) {
+                fw_rect(x, base - 1, w, 1, here ? FW_GRAY : muted ? FW_LINE : r36s_fw_col(fw.lane_hue[lane] + i * 96 / per, 55));
+            } else if (lane == LANE_LINE) {
+                int b = st[i] >> 7, h = ((st[i] & 0x7F) - 1) * 11 / (range > 0 ? range : 1);
+                fw_rect(x, base - 3 - (h > 11 ? 11 : h), w, b ? 2 : 3,
+                        b && (!here || b_gone) ? (muted || b_gone ? FW_LINE : r36s_fw_col(fw.lane_hue[lane] + i * 96 / per, f ? 150 : 110)) : c);
+            } else {
+                int32_t h = st[i] == 1 ? 5 : st[i] == 2 ? 9 : 13;
+                if (here && flare && !muted)
+                    h += 2;
+                fw_rect(x, base - h, w, h, c);
+            }
+        }
+    }
+    {   /* the phrase's eight bars; in a break / build, its bars */
+        static const char *const SEC_NAME[3] = { "PHRASE", "BREAK", "BUILD" };
+        int sec = fw.section, sb = fw.sec_bar, nb = sec == SEC_BUILD && fw.sec_len ? fw.sec_len : 8,
+            inph = sec == SEC_BREAK ? sb % 8 : sb;
+        fw_text(8, 32 + 112, FW_XS, SEC_NAME[fw_clamp(sec, 0, 2)], sec == SEC_MAIN ? FW_GRAY : FW_WHITE);
+        for (i = 0; i < nb; i++) {     /* a bar a hue round the circle */
+            int now_bar = i == inph && ps_playing();
+            fw_rect(62 + i * (168 / nb), 32 + (now_bar ? 114 : 116), 168 / nb - 4, now_bar ? 6 : 3,
+                    r36s_fw_hsv(FW_HUE_MAGENTA + fw.hue_shift - i * fw.hue_full / nb, fw.hue_sat, now_bar ? 255 : 70));
+        }
+        if (fw.cued)                   /* a cue waiting for the next bar */
+            fw_text(8, 32 + 126, FW_XS, fw.cued == PS_CUE_DROP ? "DROP >" : fw.cued == PS_CUE_BUILD ? "BUILD >" : "BREAK >", FW_WHITE);
+        if (shed_now)                  /* lighter: some of the rest not heard */
+            fw_text(fw.cued ? 62 : 8, 32 + 126, FW_XS, "LIGHTER", FW_HI);
+    }
+    {   /* a key's event, named at the right; the rhythm a black key holds, left of it */
+        int32_t xr = 236;
+        if (fw.thrown_at && now - fw.thrown_at < 900u && fw.thrown_type >= 0) {
+            const char *n = ps_event_name(fw.thrown_type);
+            int32_t w = fw_w(FW_B, n);
+            fw_rect(xr - w - 12, 32 + 126, w + 8, 20, FW_LINE);
+            fw_text(xr - w - 8, 32 + 128, FW_B, n, FW_WHITE);
+            xr -= w + 16;
+        }
+        if (ps_rhythm() >= 0 && !fw.echo_page) {
+            const char *n = ps_rhythm_name(ps_rhythm());
+            int32_t w = fw_w(FW_B, n);
+            fw_rect(xr - w - 12, 32 + 126, w + 8, 20, FW_LINE);
+            fw_text(xr - w - 8, 32 + 128, FW_B, n, r36s_fw_txt(fw.lane_hue[LANE_EVENTS], 255));
+        }
+    }
+}
+
+/* draw_rule (app.c): the line over the knobs — context at its
+ * left, the page's name and the page dots at its right */
+static void fw_rule(void)
+{
+    const char *ctx = 0, *name = fw.page_name;
+    static char rec_t[16];
+    int32_t xd = 231 - NPAGE_FW * 5, xt = xd - 6 - fw_w(FW_XS, name), xs = 0, i;
+    int au_rule = 0;
+    if (ps_rec_state() == 1)
+        ctx = "REC: NEXT BAR";
+    else if (ps_rec_state() == 2) {    /* taking: its bar, of its bars */
+        int of, b = ps_rec_bar(&of);
+        memcpy(rec_t, "REC: BAR 1/4", 13);
+        rec_t[9] = (char)('0' + (b > 9 ? 9 : b));
+        rec_t[11] = (char)('0' + of);
+        ctx = rec_t;
+    }
+    else if (fw.page == PG_GLOBAL_F && fw.set_dirty)
+        ctx = "SAVE: KEEP IT";
+    else if (fw.au_on && (fw.page == PG_MAIN_F || fw.page == PG_BREAK_F || fw.page == PG_AUTO_F))
+        ctx = fw.au_text, au_rule = 1;
+    if (ctx)
+        xs = fw_text(6, 180, FW_XS, ctx, FW_AMB) + 6;
+    if (au_rule && ps_playing() && !fw.au_closing)   /* (the time's room as wide as it grows) */
+        xs = 6 + fw_w(FW_XS, fw.au_endless ? "0:00:00" : "00:00") + 6;
+    else if (fw.page == PG_BUILD_F && fw.section == SEC_BUILD && fw.build_kind > 0) {
+        xs = fw_text(6, 180, FW_XS, "NOW", FW_GRAY) + 6;
+        xs = fw_text(xs, 180, FW_XS, ps_build_name(fw.build_kind), FW_HI) + 6;
+        xs = fw_text(xs, 180, FW_XS, ps_end_name(fw.build_end), FW_HI) + 6;
+    } else if (fw.page == PG_GROOVE_F || fw.page == PG_ECHO_F) {   /* the bass's shape; the echo's kind */
+        xs = 6;
+        xs = fw_text(xs, 180, FW_XS, fw.page == PG_GROOVE_F ? ps_bass_shape_name(ps_bass_shape_now())
+                                                            : ps_echo_kind_name(ps_echo_kind_now()), FW_HI) + 6;
+    } else if (((fw.page >= PG_KICK_F && fw.page <= PG_LINE_BS_F) || fw.page == PG_MIX_F) && ps_ntypes(fw.algo_part) > 1) {
+        /* a part's page, or MIX's track: its type (ps_ntypes(-1) is 1:
+         * the HOOK track takes the plain rule, as in the firmware) */
+        int part = fw.algo_part;
+        xs = 6;
+        xs = fw_text(xs, 180, FW_XS, fw.page == PG_LINE_B_F ? ps_line_b_type_name(ps_line_b_type_now())
+                                      : fw.page == PG_LINE_SEQ_F ? ps_line_style_name(ps_line_style_now())
+                                                                 : ps_type_name(part, ps_type_now(part)),
+                     r36s_fw_txt(fw.part_hue[part], 255)) + 6;
+    }
+    if (au_rule && xt - 6 > xs) {      /* AUTO PLAY's: the line a bar, lit as far as the set has come */
+        int w = xt - 6 - xs, lit = (int)(fw.au_prog * (float)w + 0.5f);
+        fw_rect(xs, 180 + 5, w, 1, FW_LINE);
+        if (lit > 0)
+            fw_rect(xs, 180 + 4, lit, 3, FW_AMB);
+        for (i = 0; i < fw.au_nends; i++) {
+            int x = xs + (int)(fw.au_ends[i] * (float)w + 0.5f);
+            if (x > xs && x < xs + w - 1)
+                fw_rect(x, 180 + 3, 1, 5, x < xs + lit ? FW_BLACK : FW_GRAY);
+        }
+    } else if (xt - 6 > xs)
+        fw_rect(xs, 180 + 5, xt - 6 - xs, 1, FW_LINE);
+    fw_text(xt, 180, FW_XS, name, FW_HI);
+    for (i = 0; i < NPAGE_FW; i++) {
+        int cur = i == fw.page, group = fw.page_btn[i] == fw.page_btn[fw.page];
+        fw_rect(xd + i * 5, 180 + (cur ? 2 : 3), 3, cur ? 7 : 5, cur ? FW_HI : group ? FW_GRAY : FW_LINE);
+    }
+}
+
+/* draw_knobs (app.c), band y 180..239: the rule, then four knob
+ * cells windowed over the page's knobs (r36s_knob_window — the
+ * app's own app_knob_window). The selected knob's name is redrawn
+ * in red over cell by render_live(), exactly as it was over the
+ * LCD copy: the name sits at the same frame position. */
+static void fw_knobs(void)
+{
+    uint32_t now = fw.now;
+    int koff = r36s_knob_window();
+    int32_t i;
+    fw_rule();
+    for (i = 0; i < 4; i++) {
+        int32_t x = 6 + i * 59, w = 52, pos, span;
+        int ki = (int)i + koff;
+        int lit = fw.turned_at[ki] && now - fw.turned_at[ki] < 600u;
+        const char *name = r36s_knob_name(ki);
+        char t[32];
+        if (!name || !name[0])
+            continue;
+        r36s_knob_value(ki, t, sizeof t);
+        r36s_knob_bar(ki, &pos, &span);
+        if (fw.page == PG_GLOBAL_F && ki == 1) {
+            /* DSv1: the retired THEME knob's cell reads as the
+             * one look (see part_theme.c / part_macro.c) */
+            name = "LOOK";
+            snprintf(t, sizeof t, "ONE");
+            span = 0;
+        }
+        fw_text(x, 180 + 14, FW_XS, name, lit ? FW_WHITE : FW_GRAY);
+        {   /* the value: the widest host scale that fits the cell —
+             * the firmware's B -> S/XS -> T fallback, by the same
+             * 52 px rule; the smallest scale sits 3 px lower, as
+             * FONT_T did */
+            int sc = 4;
+            while (sc > 2 && ftext_w(t, sc) > w * 2) sc--;
+            ftext(x * 2, (180 + (sc <= 2 ? 32 : 29)) * 2, sc, lit ? FW_WHITE : FW_HI, t);
+        }
+        fw_rect(x, 180 + 51, w, 2, FW_LINE);
+        if (span > 0) {                /* the value: a run of hues, from the knob's own */
+            int32_t len = w * pos / span, j;
+            for (j = 0; j < len; j += 4)
+                fw_rect(x + j, 180 + 51, len - j < 4 ? len - j : 4, 2,
+                        lit ? FW_WHITE : r36s_fw_hsv(fw.lane_hue[i] + fw.hue_shift + j * 12, fw.hue_sat, 255));
+        }
+    }
+}
+
+/* render_frame()'s firmware branch, adopted: the whole 240x240
+ * page at x2 in the frame's left field, band by band, in draw()'s
+ * own order. render_live() and the panel status lines run after
+ * this, untouched. */
+static void render_fw_page(void)
+{
+    r36s_fw_snapshot(&fw);
+    FW_LINE = r36s_theme_pal(0);
+    FW_DIM = r36s_theme_pal(1);
+    FW_GRAY = r36s_theme_pal(2);
+    FW_AMB = r36s_theme_pal(3);
+    FW_HI = r36s_theme_pal(4);
+    fw_field();
+    fw_header();
+    if (fw.au_show)
+        fw_grid();
+    else if (fw.page == PG_MIX_F)
+        fw_mix();
+    else if (fw.echo_page)
+        fw_grid();
+    else
+        fw_lanes();
+    fw_knobs();
+}
+/* ================================================================
+ * REAPPROACH / DESIGN SYSTEM v1: THE BRUTALIST TECH INTERFACE.
+ *
+ * Presentation ONLY. This part is called from frame_compose()
+ * (part_frame.c) at present time, after the page renderer and
+ * the mini-viz: it repaints the presented frame into the single
+ * design-system look — one palette, one grid skeleton on every
+ * page — from the LIVE state the existing accessors expose.
+ * It never writes engine, DSP, tempo, persistence or control
+ * state: every value below is read through the same getters
+ * the old pages used (r36s_knob_name/value/bar, the fw
+ * snapshot, ps_*_now). The audio path never sees this code.
+ *
+ * THE GRID (640x480, every paged page):
+ *   HEADER   y 0..20    template name / BPM / play state
+ *   FIELD    y 21..381  the template's data (frames, clipped)
+ *   STRIP    y 382..441 the existing unified knob strip
+ *   FOCUS    y 442..467 focused knob: name, value, R-stick job
+ *   FOOTER   y 468..479 hints + template x of 8
+ * The mini-viz keeps its own fixed strip at the top-right of
+ * the FIELD (472..640 x 21..147, drawn by the compositor);
+ * field content is laid out in x 0..468 and the panel column
+ * beneath the strip — nothing is ever underneath the viz.
+ * VIS and the idle saver are exempt (full-screen performance);
+ * TESSERACT gets the skeleton bands only — its field, forms
+ * and furniture are untouched (it has NO mini-viz, by ruling).
+ *
+ * THE 8 TEMPLATES replace the 24-page ring at presentation
+ * level: the underlying firmware/host page (which owns the
+ * controls and their semantics, unchanged) is shown as a
+ * sub-page of its template. Mapping (see the build report):
+ *   SEQ   <- MAIN GROOVE BREAK BUILD (+ AUTO's arrangement kin)
+ *   TRACK <- KICK BASS PERC EVENTS ATMOS LINE (+ LINE_SEQ /
+ *            LINE_B / LINE_BS as TRACK sub-pages)
+ *   MIX   <- MIX        FX <- ECHO     GEN <- AUTO + GENRE /
+ *            MACRO / DICE host pages   SYS <- GLOBAL (+ the
+ *            CONTROLS manual as a SYS sub-page)
+ *   TESSERACT, VIS as themselves; CALIB stays its own page.
+ * ================================================================ */
+
+/* the single palette (DESIGN-SYSTEM-v1 §2), RGB565 via C565 */
+#define BR_FIELD  C565(0x0B, 0x0E, 0x11)
+#define BR_PANEL  C565(0x14, 0x18, 0x1D)
+#define BR_RULE   C565(0x2A, 0x31, 0x38)
+#define BR_INK    C565(0xD7, 0xDE, 0xE6)
+#define BR_DIM    C565(0x6B, 0x76, 0x83)
+#define BR_AMBER  C565(0xFF, 0xB0, 0x00)
+/* the six track hues (§2): tags, meters, step cursors only */
+static const uint16_t BR_HUE[6] = {
+    C565(0xFF, 0x54, 0x70),   /* KICK  */
+    C565(0xB1, 0x8C, 0xFF),   /* BASS  */
+    C565(0x39, 0xC2, 0xD7),   /* PERC  */
+    C565(0xFF, 0xB0, 0x00),   /* EVENTS */
+    C565(0x7B, 0xD8, 0x8F),   /* LINE  */
+    C565(0xFF, 0x8A, 0x5C),   /* ATMOS / HOOK */
+};
+/* display order for SEQ/MIX rows: KICK BASS PERC EVENTS LINE ATMOS */
+static const int BR_PART[6] = { PART_KICK, PART_BASS, PART_PERC, PART_EVENTS, PART_LINE, PART_ATMOS };
+static const char *const BR_PNAME[6] = { "KICK", "BASS", "PERC", "EVENTS", "LINE", "ATMOS" };
+static const int BR_LEVEL_PAR[6] = { P_KICK_LEVEL, P_BASS_LEVEL, P_PERC_LEVEL, P_EV_LEVEL, P_LINE_LEVEL, P_ATMOS_LEVEL };
+static const int BR_LANE[6] = { LANE_KICK, LANE_BASS, LANE_PERC, LANE_EVENTS, LANE_LINE, -1 };
+
+enum { TPL_SEQ, TPL_TRACK, TPL_MIX, TPL_FX, TPL_GEN, TPL_TESS, TPL_SYS, TPL_VIS, TPL_CALIB, NTPL_MAIN = 8 };
+static const char *const TPL_NAME[9] = { "SEQ", "TRACK", "MIX", "FX", "GEN", "TESSERACT", "SYS", "VIS", "CALIB" };
+
+static fw_state_t br_fw;
+
+/* which template the current underlying page presents as, and
+ * its sub-page label (the old page's name — nothing is hidden) */
+static int brutal_template(const char **sub)
+{
+    *sub = r36s_page_name();
+    if (vis_active || idle_active) { *sub = "VIS"; return TPL_VIS; }
+    if (tess_active) { *sub = "TESSERACT"; return TPL_TESS; }
+    if (scope_active) { *sub = "OSCILLOSCOPE"; return TPL_TESS; }   /* wf11: the scope wears the TESSERACT template's skeleton */
+    if (calib_active) { *sub = "CALIB"; return TPL_CALIB; }
+    if (controls_active) { *sub = "CONTROLS"; return TPL_SYS; }
+    if (genre_active || macro_active || dice_active) {
+        *sub = genre_active ? "GENRE" : macro_active ? "MACRO" : "DICE";
+        return TPL_GEN;
+    }
+    if (hooks_active) { *sub = "HOOKS"; return TPL_GEN; }
+    switch (r36s_page_now()) {
+    case 0: case 1: case 2: case 3: return TPL_SEQ;            /* MAIN GROOVE BREAK BUILD */
+    case 4: return TPL_GEN;                                    /* AUTO */
+    case 5: case 6: case 7: case 8: case 9: case 10:
+    case 11: case 12: case 13: return TPL_TRACK;               /* tracks + LINE_SEQ/B/BS */
+    case 14: return TPL_MIX;
+    case 15: return TPL_FX;                                    /* ECHO */
+    case 16: return TPL_SYS;                                   /* GLOBAL */
+    }
+    return TPL_SEQ;
+}
+
+/* one data row inside the FIELD frame (x 0..468): LABEL at the
+ * left, VALUE right-aligned, NUMBER+BAR where ranged (§2) */
+static void br_row(int y, const char *label, const char *value, float frac, uint16_t tag, int focused)
+{
+    if (focused) {
+        frect(0, y - 2, 468, 24, BR_PANEL);
+        frect(0, y - 2, 3, 24, BR_AMBER);
+    }
+    if (tag) frect(8, y + 3, 6, 10, tag);
+    ftext(20, y, 2, focused ? BR_AMBER : BR_INK, label);
+    if (value && value[0]) {
+        int w = ftext_w(value, 2);
+        ftext(300 - w, y, 2, BR_INK, value);
+    }
+    if (frac >= 0.0f) {
+        if (frac > 1.0f) frac = 1.0f;
+        frect(312, y + 4, 148, 8, BR_RULE);
+        if (frac > 0.0f) frect(312, y + 4, (int)(148.0f * frac), 8, tag ? tag : BR_AMBER);
+    }
+}
+
+/* the current firmware page's knobs as data rows, from y down;
+ * returns the next free y. skip_k >= 0 omits one knob (SYS uses
+ * it to omit the retired THEME knob). */
+static int br_knob_rows(int y, int skip_k)
+{
+    int n = r36s_knob_count();
+    if (n > 5) n = 5;
+    for (int k = 0; k < n; k++) {
+        if (k == skip_k) continue;
+        const char *nm = r36s_knob_name(k);
+        char val[40];
+        int pos = 0, span = 0;
+        if (!nm || !nm[0]) continue;
+        r36s_knob_value(k, val, sizeof val);
+        r36s_knob_bar(k, &pos, &span);
+        br_row(y, nm, val, span > 0 ? (float)pos / (float)span : -1.0f, 0, k == knob_sel);
+        y += 26;
+    }
+    return y;
+}
+
+/* SEQ field: six track rows (tag, engine, type, level bar,
+ * live meter) over the underlying page's own knob rows */
+static void br_field_seq(void)
+{
+    uint32_t tick = r36s_beat_tick();
+    int cur = ps_playing() ? (int)((tick / 6u) % 16u) : -1;
+    int y = 28;
+    for (int i = 0; i < 6; i++) {
+        int part = BR_PART[i];
+        char val[64];
+        snprintf(val, sizeof val, "%s", ps_track_engine_name(part, ps_track_engine_now(part)));
+        br_row(y, BR_PNAME[i], val, (float)ps_get(BR_LEVEL_PAR[i]) / 100.0f, BR_HUE[i], 0);
+        /* the step cursor row under each track row */
+        if (BR_LANE[i] >= 0) {
+            uint8_t st[24];
+            int n = ps_lane(BR_LANE[i], st);
+            if (n > 16) n = 16;
+            for (int s = 0; s < n; s++) {
+                int x = 312 + s * 9;
+                uint16_t c = s == cur ? BR_HUE[i] : st[s] ? BR_DIM : BR_RULE;
+                frect(x, y + 16, 6, 5, c);
+            }
+        }
+        /* live meter at the row's right edge of the label zone */
+        {
+            int m = br_fw.meter_raw[part];
+            frect(268, y + 16, 32, 5, BR_RULE);
+            if (m > 0) frect(268, y + 16, m * 32 / 255, 5, BR_HUE[i]);
+        }
+        y += 34;
+    }
+    frect(8, y + 2, 452, 1, BR_RULE);
+    y += 10;
+    ftext(8, y, 2, BR_DIM, "PAGE DATA");
+    y += 14;
+    br_knob_rows(y, -1);
+}
+
+/* TRACK field: this track's engine/type, its knob rows, its
+ * step pattern as a mini-grid, its live meter */
+static void br_field_track(void)
+{
+    int pg = r36s_page_now();
+    int part = pg == 5 ? PART_KICK : pg == 6 ? PART_BASS : pg == 7 ? PART_PERC
+             : pg == 8 ? PART_EVENTS : pg == 9 ? PART_ATMOS : PART_LINE;
+    int ti = part == PART_KICK ? 0 : part == PART_BASS ? 1 : part == PART_PERC ? 2
+           : part == PART_EVENTS ? 3 : part == PART_LINE ? 4 : 5;
+    int y = 28;
+    {
+        char val[64];
+        snprintf(val, sizeof val, "%s", ps_track_engine_name(part, ps_track_engine_now(part)));
+        br_row(y, "ENGINE", val, -1.0f, BR_HUE[ti], 0);
+        y += 26;
+        snprintf(val, sizeof val, "%s", ps_type_name(part, ps_type_now(part)));
+        br_row(y, "TYPE", val, -1.0f, BR_HUE[ti], 0);
+        y += 30;
+    }
+    y = br_knob_rows(y, -1);
+    y += 6;
+    frect(8, y, 452, 1, BR_RULE);
+    y += 8;
+    ftext(8, y, 2, BR_DIM, "STEPS");
+    y += 14;
+    if (BR_LANE[ti] >= 0) {
+        uint8_t st[24];
+        int n = ps_lane(BR_LANE[ti], st);
+        uint32_t tick = r36s_beat_tick();
+        int cur = ps_playing() ? (int)((tick / 6u) % 16u) : -1;
+        for (int s = 0; s < n && s < 24; s++) {
+            int x = 20 + s * 18, yy = y + (s >= 16 ? 22 : 0);
+            if (s >= 16) x = 20 + (s - 16) * 18;
+            uint16_t c = s == cur ? BR_AMBER : st[s] ? BR_HUE[ti] : BR_PANEL;
+            frect(x, yy, 13, 16, c);
+            if (!st[s]) fborder(x, yy, 13, 16, 1, BR_RULE);
+        }
+        y += 48;
+    }
+    {
+        char val[24];
+        int m = br_fw.meter_raw[part];
+        snprintf(val, sizeof val, "%d", m * 100 / 255);
+        br_row(y, "METER", val, (float)m / 255.0f, BR_HUE[ti], 0);
+    }
+}
+
+/* MIX field: seven channel rows (6 tracks + HOOK strip) */
+static void br_field_mix(void)
+{
+    int y = 28;
+    for (int i = 0; i < 6; i++) {
+        char val[32];
+        int lvl = (i < 6) ? br_fw.par_level[i] : 0;
+        /* par_level is indexed by track order; BR rows use part order via snapshot arrays */
+        (void)lvl;
+        snprintf(val, sizeof val, "%d %s", ps_get(BR_LEVEL_PAR[i]),
+                 (br_fw.muted >> BR_PART[i]) & 1 ? "MUTE" : "");
+        br_row(y, BR_PNAME[i], val, (float)ps_get(BR_LEVEL_PAR[i]) / 100.0f, BR_HUE[i],
+               br_fw.mix_track == i);
+        y += 30;
+    }
+    {
+        char val[48];
+        snprintf(val, sizeof val, "%d %s %s", ps_hook_level_now(),
+                 ps_hook_voice_name(ps_hook_voice_now()), ps_hook_mute_now() ? "MUTE" : "");
+        br_row(y, "HOOK", val, (float)ps_hook_level_now() / 100.0f, BR_HUE[5], br_fw.mix_track == 6);
+        y += 34;
+    }
+    frect(8, y + 2, 452, 1, BR_RULE);
+    y += 12;
+    ftext(8, y, 2, BR_DIM, "SELECTED TRACK DATA (KNOB ROW BELOW)");
+    y += 14;
+    br_knob_rows(y, -1);
+}
+
+
+/* ================================================================
+ * wf12 s2: THE FX PAGE'S BIG GRID + THE MASTER-BUS FX.
+ *
+ * The bus (fx_mix) sits on the host's master path after macro_mix,
+ * before gain_apply — the hook_mix seat. It keeps a stereo capture
+ * ring of the last ~4 s of the bus. When no stutter is latched and
+ * no gesture is running, fx_mix copies the block into the ring and
+ * returns the samples UNTOUCHED (the gate render is bit-identical;
+ * the capture is a memcpy-class tap, no processing). All state is
+ * session-only and defaults OFF.
+ *
+ * STUTTERS (14): beat-repeat — while latched, the most recent
+ * slice of the cell's length, captured at punch-in, loops. Only
+ * one stutter at a time: punching a second replaces the first;
+ * punching the active one releases it.
+ * GESTURES (4, one-shot, never latch): RISER (2-bar build of
+ * filtered noise + rising sweep under the music, releasing at
+ * full level at the end), DROP (the bus ducks out with a falling
+ * sweep for one beat, then slams back), BABY SCRATCH (one bar of
+ * forward/back-per-8th scrub over the capture), SPINBACK (the
+ * capture's rate ramps fast negative for ~half a bar, then live
+ * resumes clean).
+ * ================================================================ */
+#define FXRING_N 176400   /* 4 s at 44.1 kHz */
+static float fxring[2][FXRING_N];
+static uint32_t fxring_wr;
+static int fx_stut_idx = -1;          /* the latched stutter cell (0..13), -1 = none */
+static uint32_t fx_stut_start;        /* ring index of the captured slice's start */
+static uint32_t fx_stut_len;          /* the slice's length in frames */
+static uint32_t fx_stut_age;          /* frames since punch-in */
+static int fx_gest = -1;              /* the running gesture (0..3), -1 = none */
+static uint32_t fx_gest_t, fx_gest_total;
+static float fx_gest_pos;             /* scratch/spinback read position (ring frames, float) */
+static uint32_t fx_gest_nz = 0x2545F491u;
+static float fx_gest_lp, fx_gest_hp;
+static const char *const fx_stut_names[14] = {
+    "1/1", "1/2", "1/4", "1/8", "1/16", "1/32", "1/64",
+    "1/1T", "1/2T", "1/4T", "1/8T", "1/16T", "1/32T", "1/64T"
+};
+static const char *const fx_gest_names[4] = { "RISER", "DROP", "SCRATCH", "SPINBACK" };
+/* a stutter cell's length in frames at a BPM: cell i is the note
+ * value 1/2^(i%7) of a whole note (4 beats); T cells are triplets. */
+static uint32_t fx_stut_frames(int idx, int bpm)
+{
+    if (bpm < 50) bpm = 50;
+    if (bpm > 250) bpm = 250;
+    double beats = 4.0 / (double)(1 << (idx % 7));
+    if (idx >= 7) beats *= 2.0 / 3.0;
+    uint32_t f = (uint32_t)(beats * 60.0 / (double)bpm * 44100.0 + 0.5);
+    return f ? f : 1;
+}
+static uint32_t fx_beat_frames(int bpm)
+{
+    if (bpm < 50) bpm = 50;
+    if (bpm > 250) bpm = 250;
+    return (uint32_t)(60.0 / (double)bpm * 44100.0 + 0.5);
+}
+static void fxbus_stutter_set(int idx)   /* -1 = release */
+{
+    if (idx < 0) { fx_stut_idx = -1; return; }
+    fx_stut_len = fx_stut_frames(idx, ps_bpm());
+    fx_stut_start = (fxring_wr + FXRING_N - (fx_stut_len % FXRING_N)) % FXRING_N;
+    fx_stut_age = 0;
+    fx_stut_idx = idx;
+}
+static int fxbus_stutter_now(void) { return fx_stut_idx; }
+static void fxbus_fire(int gest)
+{
+    uint32_t beat = fx_beat_frames(ps_bpm());
+    fx_gest = gest;
+    fx_gest_t = 0;
+    fx_gest_lp = fx_gest_hp = 0.0f;
+    switch (gest) {
+    case 0: fx_gest_total = beat * 8; break;   /* RISER: 2 bars */
+    case 1: fx_gest_total = beat; break;       /* DROP: 1 beat */
+    case 2: fx_gest_total = beat * 4; fx_gest_pos = (float)fxring_wr; break;   /* SCRATCH: 1 bar */
+    default: fx_gest_total = beat * 2; fx_gest_pos = (float)fxring_wr; break;  /* SPINBACK: ~half a bar */
+    }
+}
+static int fxbus_gesture_now(void) { return fx_gest; }
+static float fx_noise(void)
+{
+    fx_gest_nz ^= fx_gest_nz << 13; fx_gest_nz ^= fx_gest_nz >> 17; fx_gest_nz ^= fx_gest_nz << 5;
+    return (float)(fx_gest_nz >> 8) * (1.0f / 8388608.0f) - 1.0f;
+}
+static float fx_ring_at(int ch, float pos)
+{
+    int i0 = (int)pos;
+    float fr = pos - (float)i0;
+    i0 %= FXRING_N; if (i0 < 0) i0 += FXRING_N;
+    int i1 = i0 + 1 < FXRING_N ? i0 + 1 : 0;
+    return fxring[ch][i0] * (1.0f - fr) + fxring[ch][i1] * fr;
+}
+static void fx_mix(int16_t *pcm, uint32_t frames)
+{
+    /* capture first: the ring always holds the last ~4 s of the
+     * dry bus, whatever the FX state (stutters punch in on the
+     * MOST RECENT slice). */
+    for (uint32_t i = 0; i < frames; i++) {
+        fxring[0][fxring_wr] = (float)pcm[2 * i] * (1.0f / 32768.0f);
+        fxring[1][fxring_wr] = (float)pcm[2 * i + 1] * (1.0f / 32768.0f);
+        fxring_wr = fxring_wr + 1 < FXRING_N ? fxring_wr + 1 : 0;
+    }
+    if (fx_stut_idx < 0 && fx_gest < 0) return;   /* bypass: samples untouched */
+    for (uint32_t i = 0; i < frames; i++) {
+        float l = (float)pcm[2 * i] * (1.0f / 32768.0f);
+        float r = (float)pcm[2 * i + 1] * (1.0f / 32768.0f);
+        if (fx_stut_idx >= 0) {
+            uint32_t pos = fx_stut_age % fx_stut_len;
+            uint32_t ri = fx_stut_start + pos;
+            if (ri >= FXRING_N) ri -= FXRING_N;
+            l = fxring[0][ri];
+            r = fxring[1][ri];
+            fx_stut_age++;
+        }
+        if (fx_gest >= 0) {
+            float t = fx_gest_total ? (float)fx_gest_t / (float)fx_gest_total : 1.0f;
+            switch (fx_gest) {
+            case 0: {   /* RISER: filtered noise + rising sweep under the music */
+                float nz = fx_noise();
+                float fc = 300.0f + 5000.0f * t * t;
+                float c = 1.0f - expf(-6.2831853f * fc / 44100.0f);
+                fx_gest_lp += c * (nz - fx_gest_lp);
+                fx_gest_hp += 0.02f * ((fx_gest_lp - fx_gest_hp) - fx_gest_hp);
+                float bp = fx_gest_lp - fx_gest_hp;
+                float sw = sinf(6.2831853f * (150.0f + 1400.0f * t) * (float)fx_gest_t / 44100.0f);
+                float g = t * t * 0.55f;
+                l += (bp * 0.8f + sw * 0.25f) * g;
+                r += (bp * 0.8f - sw * 0.25f) * g;
+                break;
+            }
+            case 1: {   /* DROP: duck out with a falling sweep, slam back at the end */
+                float env = t < 0.25f ? 1.0f - t / 0.25f : 0.0f;
+                float sw = sinf(6.2831853f * (1800.0f * (1.0f - t) + 60.0f) * (float)fx_gest_t / 44100.0f);
+                l = l * env + sw * (1.0f - env) * 0.3f * (t < 0.9f ? 1.0f : 0.0f);
+                r = r * env + sw * (1.0f - env) * 0.3f * (t < 0.9f ? 1.0f : 0.0f);
+                break;
+            }
+            case 2: {   /* BABY SCRATCH: per-8th forward/back scrub over the capture */
+                float eighth = (float)fx_gest_total / 8.0f;
+                float ph = fmodf((float)fx_gest_t, eighth) / eighth;         /* 0..1 in the 8th */
+                float tri = ph < 0.5f ? ph * 2.0f : 2.0f - ph * 2.0f;        /* forward, back */
+                float base = (float)fx_gest_t - fmodf((float)fx_gest_t, eighth);
+                float pos = (float)((int)fx_gest_pos - (int)fx_gest_total) + base + tri * eighth;
+                l = fx_ring_at(0, pos);
+                r = fx_ring_at(1, pos);
+                break;
+            }
+            default: {   /* SPINBACK: rate ramps fast negative, then live resumes */
+                float rate = -6.0f * (0.3f + 0.7f * t);
+                fx_gest_pos += rate;
+                l = fx_ring_at(0, fx_gest_pos);
+                r = fx_ring_at(1, fx_gest_pos);
+                break;
+            }
+            }
+            fx_gest_t++;
+            if (fx_gest_t >= fx_gest_total) fx_gest = -1;
+        }
+        int32_t sl = (int32_t)(l * 32767.0f), sr = (int32_t)(r * 32767.0f);
+        if (sl > 32767) sl = 32767; else if (sl < -32768) sl = -32768;
+        if (sr > 32767) sr = 32767; else if (sr < -32768) sr = -32768;
+        pcm[2 * i] = (int16_t)sl;
+        pcm[2 * i + 1] = (int16_t)sr;
+    }
+}
+
+/* ---- the grid: 34 active cells (16 held + 14 stutters + 4
+ * gestures) in labelled family rows of 8 slots; spare slots are
+ * labelled blanks, never fake effects. ---- */
+enum { FXC_HELD, FXC_STUT, FXC_GEST, FXC_BLANK };
+typedef struct { int8_t kind, id; const char *label; } fxcell_t;
+static const fxcell_t fx_grid[5][8] = {
+    { {FXC_STUT,0,"1/1"},{FXC_STUT,1,"1/2"},{FXC_STUT,2,"1/4"},{FXC_STUT,3,"1/8"},
+      {FXC_STUT,4,"1/16"},{FXC_STUT,5,"1/32"},{FXC_STUT,6,"1/64"},{FXC_BLANK,0,"SPARE"} },
+    { {FXC_STUT,7,"1/1T"},{FXC_STUT,8,"1/2T"},{FXC_STUT,9,"1/4T"},{FXC_STUT,10,"1/8T"},
+      {FXC_STUT,11,"1/16T"},{FXC_STUT,12,"1/32T"},{FXC_STUT,13,"1/64T"},{FXC_BLANK,0,"SPARE"} },
+    { {FXC_GEST,0,"RISER"},{FXC_GEST,1,"DROP"},{FXC_GEST,2,"SCRATCH"},{FXC_GEST,3,"SPINBACK"},
+      {FXC_BLANK,0,"SPARE"},{FXC_BLANK,0,"SPARE"},{FXC_BLANK,0,"SPARE"},{FXC_BLANK,0,"SPARE"} },
+    { {FXC_HELD,0,""},{FXC_HELD,1,""},{FXC_HELD,2,""},{FXC_HELD,3,""},
+      {FXC_HELD,4,""},{FXC_HELD,5,""},{FXC_HELD,6,""},{FXC_HELD,7,""} },
+    { {FXC_HELD,8,""},{FXC_HELD,9,""},{FXC_HELD,10,""},{FXC_HELD,11,""},
+      {FXC_HELD,12,""},{FXC_HELD,13,""},{FXC_HELD,14,""},{FXC_HELD,15,""} },
+};
+static const char *const fx_row_names[5] = { "STUTTER", "STUTTER T", "GESTURES", "HELD 1-8", "HELD 9-16" };
+static int fx_cur_row, fx_cur_col;            /* the FX-page cursor */
+static uint16_t fx_host_held;                 /* held cells punched from this page */
+static int fxgrid_cell_count(void)
+{
+    int n = 0;
+    for (int r = 0; r < 5; r++)
+        for (int c = 0; c < 8; c++)
+            if (fx_grid[r][c].kind != FXC_BLANK) n++;
+    return n;
+}
+static void fxgrid_cursor_move(int dx, int dy)
+{
+    fx_cur_col += dx;
+    fx_cur_row += dy;
+    if (fx_cur_col < 0) fx_cur_col = 0;
+    if (fx_cur_col > 7) fx_cur_col = 7;
+    if (fx_cur_row < 0) fx_cur_row = 0;
+    if (fx_cur_row > 4) fx_cur_row = 4;
+}
+static const char *fxgrid_cell_name(const fxcell_t *cell, char *buf, int n)
+{
+    if (cell->kind == FXC_HELD) return ps_fx_name(cell->id);
+    if (cell->kind == FXC_BLANK) { snprintf(buf, (size_t)n, "SPARE"); return buf; }
+    return cell->label;
+}
+static void fxgrid_punch_cell(int row, int col)
+{
+    const fxcell_t *cell;
+    char nb[24];
+    if (row < 0 || row > 4 || col < 0 || col > 7) return;
+    cell = &fx_grid[row][col];
+    switch (cell->kind) {
+    case FXC_HELD: {
+        int on = (fx_host_held >> cell->id) & 1;
+        fx_host_held = (uint16_t)(on ? (fx_host_held & ~(1u << cell->id))
+                                     : (fx_host_held | (1u << cell->id)));
+        ps_fx(cell->id, !on);
+        app_say(ps_fx_name(cell->id), !on ? "HELD" : "OFF");
+        logmsg("fxgrid: held %s %s\n", ps_fx_name(cell->id), !on ? "on" : "off");
+        break;
+    }
+    case FXC_STUT:
+        if (fxbus_stutter_now() == cell->id) {
+            fxbus_stutter_set(-1);
+            app_say(fx_stut_names[cell->id], "STUTTER OFF");
+            logmsg("fxgrid: stutter %s off\n", fx_stut_names[cell->id]);
+        } else {
+            fxbus_stutter_set(cell->id);
+            app_say(fx_stut_names[cell->id], "STUTTER ON");
+            logmsg("fxgrid: stutter %s on (%u frames at %d BPM)\n",
+                   fx_stut_names[cell->id], (unsigned)fx_stut_len, ps_bpm());
+        }
+        break;
+    case FXC_GEST:
+        fxbus_fire(cell->id);
+        app_say(fx_gest_names[cell->id], "FIRED");
+        logmsg("fxgrid: gesture %s fired\n", fx_gest_names[cell->id]);
+        break;
+    default:
+        app_say("SPARE", "BLANK CELL");
+        break;
+    }
+    (void)nb;
+    live_dirty = 1;
+}
+static void fxgrid_punch(void) { fxgrid_punch_cell(fx_cur_row, fx_cur_col); }
+/* the FX page is firmware page 15 (ECHO) with no host overlay up */
+static int fxgrid_active(void)
+{
+    return fw_pages_active() && r36s_page_now() == 15 &&
+           !macro_active && !dice_active && !hooks_active && !genre_active &&
+           !calib_active && !controls_active && !tess_active && !scope_active;
+}
+/* left-stick cursor drive, FX page only (called from ev_abs via an
+ * assembler rep): a deflection past the deadzone moves the cursor
+ * one cell (edge-latched per axis, like the voice stepper) and the
+ * event is consumed; inside the deadzone nothing is consumed and
+ * the stick keeps its ordinary jobs.
+ * wf12fix: the second argument is the NORMALISED deflection (-1..1)
+ * that ev_abs computes from the current device's EVIOCGABS range —
+ * the same value the VIS steering rides, one source of truth for
+ * the range. WF12 took the raw evdev value and tested it against
+ * ±12000, a scale the R36S's sticks can never reach (the ADC
+ * layout reports 0..4095, centre ~2047; some units report small
+ * signed ranges like -1800..1800), so dir was always 0 on hardware
+ * and the cursor never moved. The deadzone is 0.3 of full travel,
+ * the v18 path's proportion. */
+static int fxgrid_stick(int code, float snorm)
+{
+    static int lat_x, lat_y;
+    int dir = snorm > 0.3f ? 1 : snorm < -0.3f ? -1 : 0;
+    if (!fxgrid_active()) { lat_x = lat_y = 0; return 0; }
+    if (code == 0) {   /* ABS_X */
+        if (dir && !lat_x) fxgrid_cursor_move(dir, 0);
+        lat_x = dir;
+    } else if (code == 1) {   /* ABS_Y */
+        if (dir && !lat_y) fxgrid_cursor_move(0, dir);
+        lat_y = dir;
+    } else return 0;
+    if (dir) { idle_note_input(); live_dirty = 1; return 1; }
+    return 0;
+}
+
+/* FX field: the ECHO page's knobs + the uncontrolled-until-now
+ * readouts the audit listed as live state (kind, reverb, glitch) */
+static void br_field_fx(void)
+{
+    /* wf12 s2 layout: the whole field is 21..381 and the big grid
+     * must fit under the knob + readout rows, so this page uses a
+     * compact 22 px row pitch (the other pages keep theirs). */
+    int y = 26;
+    {
+        int n = r36s_knob_count();
+        if (n > 5) n = 5;
+        for (int k = 0; k < n; k++) {
+            const char *nm = r36s_knob_name(k);
+            char val[40];
+            int pos = 0, span = 0;
+            if (!nm || !nm[0]) continue;
+            r36s_knob_value(k, val, sizeof val);
+            r36s_knob_bar(k, &pos, &span);
+            br_row(y, nm, val, span > 0 ? (float)pos / (float)span : -1.0f, 0, k == knob_sel);
+            y += 22;
+        }
+    }
+    y += 2;
+    frect(8, y, 452, 1, BR_RULE);
+    y += 6;
+    {
+        char val[32];
+        snprintf(val, sizeof val, "%s", ps_echo_kind_name(ps_echo_kind_now()));
+        br_row(y, "ECHO KIND", val, -1.0f, 0, 0);
+        y += 22;
+        snprintf(val, sizeof val, "%d", ps_reverb_amt_now());
+        br_row(y, "REVERB", val, (float)ps_reverb_amt_now() / 100.0f, 0, 0);
+        y += 22;
+        snprintf(val, sizeof val, "%d", ps_glitch_now());
+        br_row(y, "GLITCH", val, (float)ps_glitch_now() / 100.0f, 0, 0);
+        y += 22;
+        snprintf(val, sizeof val, "%d", ps_warp_amt_now());
+        br_row(y, "WARP", val, (float)ps_warp_amt_now() / 100.0f, 0, 0);
+        y += 26;
+    }
+    /* the big grid: 34 active cells at 40x20 (the old cells were
+     * 20x16), family rows labelled at the left, the left-stick
+     * cursor outlined in amber, the cell under it named below. */
+    ftext(8, y, 2, BR_DIM, "FX GRID - L-STICK MOVES, A PUNCHES");
+    y += 15;
+    for (int r = 0; r < 5; r++) {
+        int yy = y + r * 24;
+        ftext(8, yy + 5, 1, BR_DIM, fx_row_names[r]);
+        for (int c = 0; c < 8; c++) {
+            const fxcell_t *cell = &fx_grid[r][c];
+            int x = 92 + c * 47, on = 0;
+            uint16_t fill = BR_PANEL;
+            if (cell->kind == FXC_HELD) on = (int)(((br_fw.fx_held | fx_host_held) >> cell->id) & 1);
+            else if (cell->kind == FXC_STUT) on = fxbus_stutter_now() == cell->id;
+            else if (cell->kind == FXC_GEST) on = fxbus_gesture_now() == cell->id;
+            if (on) fill = BR_AMBER;
+            if (cell->kind == FXC_BLANK) fill = BR_FIELD;
+            frect(x, yy, 40, 20, fill);
+            if (!on) fborder(x, yy, 40, 20, 1, BR_RULE);
+            {
+                char nb[24];
+                const char *nm = fxgrid_cell_name(cell, nb, sizeof nb);
+                int tw = ftext_w(nm, 1);
+                if (tw <= 38)
+                    ftext(x + (40 - tw) / 2, yy + 6, 1, on ? BR_FIELD : BR_DIM, nm);
+            }
+            if (r == fx_cur_row && c == fx_cur_col)
+                fborder(x - 2, yy - 2, 44, 24, 2, BR_AMBER);
+        }
+    }
+    y += 5 * 24 + 2;
+    if (y + 12 <= 381) {
+        char b[64], nb[24];
+        const fxcell_t *cell = &fx_grid[fx_cur_row][fx_cur_col];
+        const char *nm = fxgrid_cell_name(cell, nb, sizeof nb);
+        const char *st = cell->kind == FXC_HELD ? (((br_fw.fx_held | fx_host_held) >> cell->id) & 1 ? "HELD" : "OFF")
+                       : cell->kind == FXC_STUT ? (fxbus_stutter_now() == cell->id ? "LATCHED" : "READY")
+                       : cell->kind == FXC_GEST ? "ONE-SHOT" : "BLANK";
+        snprintf(b, sizeof b, "CURSOR %s - %s", nm, st);
+        ftext(8, y, 2, BR_AMBER, b);
+    }
+}
+
+/* SYS field (GLOBAL): settings in the open + the persistence
+ * table printed (§1.5 / §5.7). The THEME knob (K2) is RETIRED:
+ * it is not drawn as a control; one look is hard-coded. */
+static void br_field_sys(void)
+{
+    int y = 28;
+    y = br_knob_rows(y, 1 /* skip THEME */);
+    {
+        char val[32];
+        snprintf(val, sizeof val, "%s", br_fw.set_dirty ? "UNSAVED" : "SAVED");
+        br_row(y, "SAVE (SELECT)", val, -1.0f, 0, 0);
+        y += 26;
+        br_row(y, "THEME", "RETIRED - ONE LOOK", -1.0f, 0, 0);
+        y += 26;
+        /* wf12 s5: the render mode (session-only, boots native;
+         * toggled on the CONTROLS page with X, or --render640) */
+        br_row(y, "RENDER", warp_render640_now() ? "640X480" : "NATIVE", -1.0f, 0, 0);
+        y += 34;
+    }
+    ftext(8, y, 2, BR_DIM, "PERSISTENCE - WHAT SAVES WHERE");
+    y += 14;
+    {
+        static const char *const lines[] = {
+            "STORE0  SETTINGS + PICKS    ON SAVE (SELECT)",   /* bigtext-save: the picks (engines + voices) save with the settings now */
+            "STORE2  GENRE + LOCK        IMMEDIATE",
+            "STORE3  TIMEOUT             IMMEDIATE",
+            "STORE4  DICE SIDES          IMMEDIATE",
+            "SESSION HOOK MACRO          LOST AT POWER-OFF",
+            "SESSION PERF WARP REVERB GLITCH MUTES",
+        };
+        for (unsigned i = 0; i < sizeof lines / sizeof *lines; i++) {
+            ftext(8, y, 2, BR_INK, lines[i]);
+            y += 14;
+        }
+    }
+    y += 6;
+    ftext(8, y, 2, BR_DIM, "BUILD WF12-FIX");
+    ftext(8, y + 14, 2, BR_DIM, "LOG BUFFERED - AUDIO RESET: CONTROLS PAGE (SYS SUB)");
+}
+
+/* GEN field for the AUTO firmware page (host GEN pages keep
+ * their own field; the skeleton bands still apply) */
+static void br_field_gen_fw(void)
+{
+    int y = 28;
+    y = br_knob_rows(y, -1);
+    y += 4;
+    frect(8, y, 452, 1, BR_RULE);
+    y += 10;
+    {
+        char val[32];
+        snprintf(val, sizeof val, "%s", r36s_autoplay_on() ? "ON" : "OFF");
+        br_row(y, "AUTO PLAY", val, -1.0f, 0, 0);
+        y += 26;
+        snprintf(val, sizeof val, "%s", genre_locked_now() ? "LOCKED" : "FREE");
+        br_row(y, "GENRE LOCK", val, -1.0f, 0, 0);
+    }
+}
+
+/* the panel column beneath the mini-viz strip (firmware pages):
+ * world / genre / hook / section as data, in their own frame */
+static void br_panel(void)
+{
+    frm_push_clip(472, 148, 168, 233);
+    frect(472, 148, 168, 233, BR_FIELD);
+    frect(472, 148, 168, 1, BR_RULE);
+    ftext(480, 156, 2, BR_DIM, "WORLD");
+    ftext(480, 170, 2, BR_INK, ps_world_name(ps_world_now()));
+    ftext(480, 192, 2, BR_DIM, "GENRE");
+    if (genre_sel != GENRE_OFF) {
+        /* bigtext: the name alone under its GENRE label (the stacked
+         * label is the prefix now) — the full "GENRE <name>" line no
+         * longer fits this column at sc2; the GENRE page keeps it. */
+        char b[40];
+        snprintf(b, sizeof b, "%s%s", genre_status_name(),
+                 genre_defs[genre_sel].fit == GEN_FIT_SKETCH ? " *" : "");
+        ftext(480, 206, 2, genre_defs[genre_sel].fit == GEN_FIT_SKETCH ? BR_AMBER : BR_INK, b);
+    }
+    ftext(480, 228, 2, BR_DIM, "HOOK");
+    if (hook_sel != HOOK_OFF) {
+        /* bigtext: the name alone, as GENRE above. A muted hook keeps
+         * its MUTED suffix — the name is what gives, trimmed a glyph
+         * at a time to the column. */
+        char nm[32], b[48];
+        int muted = ps_hook_mute_now();
+        snprintf(nm, sizeof nm, "%s", hook_name(hook_sel));
+        for (;;) {
+            snprintf(b, sizeof b, "%s%s", nm, muted ? " MUTED" : "");
+            if (ftext_w(b, 2) <= 152 || strlen(nm) <= 1) break;
+            nm[strlen(nm) - 1] = 0;
+        }
+        ftext(480, 242, 2, muted ? BR_DIM : BR_INK, b);
+    }
+    ftext(480, 264, 2, BR_DIM, "SECTION");
+    {
+        static const char *const SEC[3] = { "PHRASE", "BREAK", "BUILD" };
+        char b[32];
+        snprintf(b, sizeof b, "%s %d/%d", SEC[br_fw.section < 0 ? 0 : br_fw.section > 2 ? 2 : br_fw.section],
+                 br_fw.sec_bar, br_fw.sec_len);
+        ftext(480, 278, 2, BR_INK, b);
+    }
+    ftext(480, 300, 2, BR_DIM, "BEAT");
+    {
+        char b[24];
+        snprintf(b, sizeof b, "%u", (unsigned)(r36s_beat_tick() / 24u));
+        ftext(480, 314, 2, BR_INK, b);
+    }
+    if (br_fw.msg_on) {
+        ftext(480, 336, 2, BR_AMBER, br_fw.msg0);
+        ftext(480, 352, 2, BR_AMBER, br_fw.msg1);
+    }
+    frm_pop();
+}
+
+static void brutal_compose(void)
+{
+    if (vis_active || idle_active || warp_splash_on()) return;   /* VIS: no skeleton */
+    const char *sub = "";
+    int tpl = brutal_template(&sub);
+    int fw_page = !tess_active && !scope_active && !calib_active && !controls_active && !genre_active &&
+                  !macro_active && !dice_active && !hooks_active;
+    r36s_fw_snapshot(&br_fw);
+
+    if (fw_page) {
+        /* FIELD frame: repaint x 0..468, y 21..381 in the one look */
+        frm_push_clip(0, 21, 468, 360);
+        frect(0, 21, 468, 360, BR_FIELD);
+        switch (tpl) {
+        case TPL_SEQ: br_field_seq(); break;
+        case TPL_TRACK: br_field_track(); break;
+        case TPL_MIX: br_field_mix(); break;
+        case TPL_FX: br_field_fx(); break;
+        case TPL_SYS: br_field_sys(); break;
+        case TPL_GEN: br_field_gen_fw(); break;
+        default: br_field_seq(); break;
+        }
+        frm_pop();
+        if (tpl == TPL_SYS) {
+            /* the strip's K2 cell, repainted at present time so
+             * the live layer's selected-name redraw (which still
+             * knows the knob as THEME) cannot resurrect the
+             * retired theme on this page */
+            frm_push_clip(124, 386, 112, 52);
+            frect(124, 386, 112, 52, 0x0000u);
+            ftext(130, 390, 2, knob_sel == 1 ? BR_AMBER : BR_DIM, "LOOK");
+            ftext(130, 418, 2, BR_INK, "ONE");
+            frm_pop();
+        }
+        br_panel();
+        /* the panel column's strip-zone cell (x 472..640, y 382..441):
+         * the old status cluster painted its play indicator over its
+         * own MACRO label here. DSv1 repaints the cell and redraws
+         * the two facts as data. The four knob cells (x < 472) are
+         * untouched — the strip keeps its own frame. */
+        frm_push_clip(472, 382, 168, 60);
+        frect(472, 382, 168, 60, BR_FIELD);
+        frect(472, 382, 168, 1, BR_RULE);
+        ftext(480, 390, 2, BR_DIM, "STATUS");
+        ftext(480, 404, 2, r36s_playing() ? BR_AMBER : BR_DIM, r36s_playing() ? "PLAYING" : "STOPPED");
+        ftext(480, 426, 2, BR_DIM, page_pos_text());
+        frm_pop();
+    }
+
+    /* HEADER frame */
+    frm_push_clip(0, 0, 640, 21);
+    frect(0, 0, 640, 21, BR_PANEL);
+    frect(0, 20, 640, 1, BR_RULE);
+    ftext(6, 3, 3, BR_INK, TPL_NAME[tpl]);
+    {
+        char b[48];
+        int x = 6 + ftext_w(TPL_NAME[tpl], 3) + 10;
+        ftext(x, 6, 2, BR_DIM, sub);
+        snprintf(b, sizeof b, "%d BPM", ps_bpm());
+        ftext(400, 6, 2, BR_AMBER, b);
+        ftext(520, 6, 2, r36s_playing() ? BR_AMBER : BR_DIM, r36s_playing() ? "PLAY" : "STOP");
+    }
+    frm_pop();
+
+    /* FOCUS BAR frame: the focused knob, its value, and what
+     * the right stick does to it (§3) */
+    frm_push_clip(0, 442, 640, 26);
+    frect(0, 442, 640, 26, BR_PANEL);
+    frect(0, 442, 640, 1, BR_RULE);
+    frect(0, 444, 3, 22, BR_AMBER);
+    {
+        const char *nm = r36s_knob_name(knob_sel);
+        char val[40], b[96];
+        int pos = 0, span = 0;
+        if (macro_active || dice_active) {
+            /* the strip's own cells are the focus truth here:
+             * use whichever cell the page marks selected */
+            for (int k = 0; k < 4; k++) {
+                const char *cn = NULL; char cv[40]; int cs = 0;
+                if (host_strip_cell(k, &cn, cv, sizeof cv, &cs) && cs) {
+                    snprintf(b, sizeof b, "%s  %s  R-STICK ADJUSTS - L2/R2 SELECTS", cn ? cn : "", cv);
+                    ftext(10, 448, 2, BR_INK, b);
+                    goto focus_done;
+                }
+            }
+        }
+        r36s_knob_value(knob_sel, val, sizeof val);
+        r36s_knob_bar(knob_sel, &pos, &span);
+        if (tpl == TPL_TRACK)
+            snprintf(b, sizeof b, "K%d %s  %s  R-STICK Y ADJUSTS - X STEPS VOICE", knob_sel + 1, nm ? nm : "", val);
+        else
+            snprintf(b, sizeof b, "K%d %s  %s  R-STICK ADJUSTS", knob_sel + 1, nm ? nm : "", val);
+        if (span > 0) {
+            char r[32];
+            snprintf(r, sizeof r, "  [%d..%d]", 0, span);
+            strncat(b, r, sizeof b - strlen(b) - 1);
+        }
+        ftext(10, 448, 2, BR_INK, b);
+    }
+focus_done:
+    frm_pop();
+
+    /* FOOTER frame */
+    frm_push_clip(0, 468, 640, 12);
+    frect(0, 468, 640, 12, BR_FIELD);
+    frect(0, 468, 640, 1, BR_RULE);
+    ftext(6, 470, 2, BR_DIM, "L2/R2 KNOB  DPAD PAGE  L1/R1 ALGO  FN GLOBAL/TESS/SCOPE  START PLAY");
+    {
+        char b[24];
+        if (tpl == TPL_CALIB) snprintf(b, sizeof b, "CALIB OWN PAGE");
+        else if (tpl == TPL_TESS) snprintf(b, sizeof b, "TESSERACT 6/8");
+        else snprintf(b, sizeof b, "%s %d/8", TPL_NAME[tpl], tpl + 1);
+        ftext(634 - ftext_w(b, 2), 470, 2, BR_DIM, b);
+    }
+    frm_pop();
 }
 /* ------------------------------------------------------- native render --- */
 /* One 256-frame block (APP_BLOCK) through the real engine. The app
@@ -8676,6 +18300,7 @@ static void ppm_write(const char *path)
     FILE *f = fopen(path, "wb");
     if (!f) { logmsg("cannot open %s: %s\n", path, strerror(errno)); return; }
     render_frame();
+    frame_compose();   /* max2: PPMs show the page as presented (with the mini-viz) */
     fprintf(f, "P6\n640 480\n255\n");
     for (int i = 0; i < 640 * 480; i++) {
         uint16_t px = frame640[i];
@@ -8772,6 +18397,13 @@ static size_t drm_size;
 static uint32_t drm_pitch, drm_handle, drm_fb_id;
 static int fb_drm_active;          /* a DRM dumb buffer is on screen now */
 static int fb_drm_modeset(void);   /* defined below, after the fb globals */
+/* max2fix: the flip path's state — a second dumb buffer for
+ * the non-native modes, flipped in by fb_flip (below fb_open);
+ * the modeset fills it in, fb_close releases it. */
+static uint32_t drm_crtc_id, drm_conn_id;   /* the modeset's ids, saved for flips */
+static void *drm_map2;
+static uint32_t drm_handle2, drm_fb_id2;
+static int drm_dbl, drm_front;           /* drm_front: the buffer on screen (0/1) */
 
 static int fb_fd = -1;
 static uint8_t *fb_mem;
@@ -8884,11 +18516,23 @@ static int fb_drm_modeset(void)
             continue;
         }
         int pick = -1;
-        for (uint32_t m = 0; m < gc.count_modes; m++)
-            if (modes[m].hdisplay == 640 && modes[m].vdisplay == 480) { pick = (int)m; break; }
+        /* max2: prefer the panel's NATIVE mode — the composite
+         * is scaled to the picked mode at present time, so the
+         * panel's own resolution is the sharpest choice (the
+         * Max2 is 1024x768); PREFERRED next, 640x480 last. */
+        /* wf12 s5: the 640x480 render mode asks for a 640x480 panel mode first */
+        if (warp_render640_now())
+            for (uint32_t m = 0; m < gc.count_modes; m++)
+                if (modes[m].hdisplay == 640 && modes[m].vdisplay == 480) { pick = (int)m; break; }
+        if (pick < 0)
+            for (uint32_t m = 0; m < gc.count_modes; m++)
+                if (modes[m].hdisplay == 1024 && modes[m].vdisplay == 768) { pick = (int)m; break; }
         if (pick < 0)
             for (uint32_t m = 0; m < gc.count_modes; m++)
                 if (modes[m].type & DRM_MODE_TYPE_PREFERRED) { pick = (int)m; break; }
+        if (pick < 0)
+            for (uint32_t m = 0; m < gc.count_modes; m++)
+                if (modes[m].hdisplay == 640 && modes[m].vdisplay == 480) { pick = (int)m; break; }
         if (pick < 0) pick = 0;
         logmsg("drm: connector %u connected, %u modes, %u encoders, using %ux%u \"%s\"\n",
                conns[i], gc.count_modes, gc.count_encoders, modes[pick].hdisplay, modes[pick].vdisplay, modes[pick].name);
@@ -8902,7 +18546,7 @@ static int fb_drm_modeset(void)
         logmsg("drm: no connected connector with modes\n");
         goto fail;
     }
-    cr.width = 640; cr.height = 480; cr.bpp = 32;
+    cr.width = mode.hdisplay; cr.height = mode.vdisplay; cr.bpp = 32;   /* max2: the dumb buffer matches the picked mode */
     if (ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &cr) != 0) {
         logmsg("drm: CREATE_DUMB failed: %s\n", strerror(errno));
         goto fail;
@@ -8925,7 +18569,7 @@ static int fb_drm_modeset(void)
     logmsg("drm: dumb buffer mapped ok\n");
     struct drm_mode_fb_cmd fb;
     memset(&fb, 0, sizeof fb);
-    fb.width = 640; fb.height = 480; fb.pitch = cr.pitch;
+    fb.width = mode.hdisplay; fb.height = mode.vdisplay; fb.pitch = cr.pitch;   /* max2: ditto */
     fb.bpp = 32; fb.depth = 24; fb.handle = cr.handle;
     if (ioctl(fd, DRM_IOCTL_MODE_ADDFB, &fb) != 0) {
         logmsg("drm: ADDFB failed: %s\n", strerror(errno));
@@ -8934,6 +18578,44 @@ static int fb_drm_modeset(void)
     have_fb = 1;
     fb_id = fb.fb_id;
     logmsg("drm: framebuffer %u added\n", fb_id);
+    /* max2fix: at a non-native mode (the scaled present path),
+     * create a SECOND dumb buffer so the present can draw into
+     * the hidden one and flip it in at the refresh — a single
+     * buffer tears exactly like the fbdev path did. At 640x480,
+     * the native path, nothing changes: one buffer, as every
+     * build before this one. A refused second buffer is not
+     * fatal: the modeset continues single-buffered and the
+     * present falls back to a vsync-timed copy. */
+    if (!(mode.hdisplay == 640 && mode.vdisplay == 480)) {
+        struct drm_mode_create_dumb cr2;
+        memset(&cr2, 0, sizeof cr2);
+        cr2.width = cr.width; cr2.height = cr.height; cr2.bpp = cr.bpp;
+        if (ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &cr2) == 0 &&
+            cr2.pitch == cr.pitch && cr2.size == cr.size) {
+            struct drm_mode_map_dumb mp2;
+            memset(&mp2, 0, sizeof mp2);
+            mp2.handle = cr2.handle;
+            void *map2 = MAP_FAILED;
+            if (ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &mp2) == 0)
+                map2 = mmap(NULL, cr2.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)mp2.offset);
+            struct drm_mode_fb_cmd fb2;
+            memset(&fb2, 0, sizeof fb2);
+            fb2.width = fb.width; fb2.height = fb.height; fb2.pitch = cr2.pitch;
+            fb2.bpp = 32; fb2.depth = 24; fb2.handle = cr2.handle;
+            if (map2 != MAP_FAILED && ioctl(fd, DRM_IOCTL_MODE_ADDFB, &fb2) == 0) {
+                drm_map2 = map2; drm_handle2 = cr2.handle; drm_fb_id2 = fb2.fb_id;
+                drm_dbl = 1; drm_front = 0;
+                logmsg("drm: second dumb buffer %u (fb %u) — page-flip present on\n", cr2.handle, fb2.fb_id);
+            } else {
+                if (map2 != MAP_FAILED) munmap(map2, cr2.size);
+                { struct drm_mode_destroy_dumb dd2; dd2.handle = cr2.handle; ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd2); }
+                logmsg("drm: second dumb buffer failed — single-buffer present\n");
+            }
+        } else {
+            if (cr2.handle) { struct drm_mode_destroy_dumb dd2; dd2.handle = cr2.handle; ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd2); }
+            logmsg("drm: second dumb buffer refused — single-buffer present\n");
+        }
+    }
     struct drm_mode_crtc setc;
     memset(&setc, 0, sizeof setc);
     setc.crtc_id = crtc_id;
@@ -8949,12 +18631,19 @@ static int fb_drm_modeset(void)
     }
     logmsg("drm: modeset ok — 640x480 dumb buffer on connector %u, crtc %u\n", conn_id, crtc_id);
     drm_fd = fd; drm_map = map; drm_size = cr.size; drm_pitch = cr.pitch;
+    drm_crtc_id = crtc_id; drm_conn_id = conn_id;   /* max2fix: saved for the flip path */
     drm_handle = cr.handle; drm_fb_id = fb_id;
     fb_drm_active = 1;
     fb_mem = drm_map; fb_map_len = cr.size;
-    fb_w = 640; fb_h = 480; fb_bpp = 32; fb_line = (int)cr.pitch;
+    fb_w = (int)mode.hdisplay; fb_h = (int)mode.vdisplay; fb_bpp = 32; fb_line = (int)cr.pitch;   /* max2: fb_present scales the composite to this size */
     return 0;
 fail:
+    if (drm_dbl) {   /* max2fix: unwind the second dumb buffer too */
+        if (drm_map2) { munmap(drm_map2, cr.size); drm_map2 = NULL; }
+        if (drm_fb_id2) { uint32_t id2 = drm_fb_id2; ioctl(fd, DRM_IOCTL_MODE_RMFB, &id2); drm_fb_id2 = 0; }
+        if (drm_handle2) { struct drm_mode_destroy_dumb dd2; dd2.handle = drm_handle2; ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd2); drm_handle2 = 0; }
+        drm_dbl = 0;
+    }
     if (map != MAP_FAILED) munmap(map, cr.size);
     if (have_fb) { uint32_t id = fb_id; ioctl(fd, DRM_IOCTL_MODE_RMFB, &id); }
     if (have_dumb) { struct drm_mode_destroy_dumb dd; dd.handle = cr.handle; ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd); }
@@ -8962,23 +18651,234 @@ fail:
     close(fd);
     return -1;
 }
+/* ================================================================
+ * max2fix: double buffering, a refresh-synced flip, and a
+ * hushed console cursor (see assemble_host.py for the full
+ * diagnosis). All best-effort, in tiers: fbdev virtual-y pan,
+ * fbdev/DRM vsync-timed copy, DRM page flip — a refusal at any
+ * tier lands on the next, and the last tier is the old direct
+ * write. The 640x480 native present never calls any of this.
+ * ================================================================ */
+/* WAIT_VBLANK, hand-rolled like the other DRM definitions so
+ * the flip compiles identically with or without the UAPI
+ * headers (the static assert guards the ABI, as above). */
+union drm_wait_vblank_u {
+    struct { __u32 type; __u32 sequence; __u64 signal; } request;
+    struct { __u32 type; __u32 sequence; __s64 tval_sec; __s64 tval_usec; } reply;
+};
+_Static_assert(sizeof(union drm_wait_vblank_u) == 24, "drm_wait_vblank_u must be 24 bytes");
+#define DRM_IOCTL_WAIT_VBLANK_FIX _IOWR('d', 0x3a, union drm_wait_vblank_u)
+#define DRM_VBLANK_RELATIVE_FIX 0x1   /* drm_vblank_seq_type: wait for the next blank */
+static struct fb_var_screeninfo fb_var;  /* the var the pan presents with */
+static int fb_dbl;                       /* fbdev: virtual-y double buffer live */
+static int fb_front;                     /* fbdev: the half on screen (0/1) */
+static int fb_pan_ok = 1;                /* fbdev: the pan works (0 once refused) */
+static uint8_t *fb_swback;               /* persistent software back buffer */
+static int fb_tier;                      /* what fb_back_surface chose, for fb_flip */
+static uint8_t *fb_last_surf;            /* the surface fb_flip must present */
+static int fb_cursor_old = -1;           /* saved fbcon cursor_blink (-1: none read) */
+/* max2diag: the flip, timed (hang diagnosis §3.2) — the window
+ * maxima of the FBIOPAN_DISPLAY ioctl and of the fb_vsync() wait,
+ * read and reset by the phase line in part_main.c. The flip
+ * itself is NOT changed: the suspects are measured, not touched. */
+static uint64_t fb_pan_max_ns, fb_vsync_max_ns;
+/* the flip path's DRM state (drm_crtc_id, drm_map2, drm_dbl,
+ * ...) is declared with the DRM display state above
+ * fb_drm_modeset — the modeset itself already uses it. */
+
+static void fb_cursor_hush(void)
+{
+    /* fbcon draws its blinking cursor into the same framebuffer
+     * memory the fbdev present writes: left alone, it flashes
+     * through the picture at the console's cursor cell (the
+     * top-left after a clear) — the underscore in the device
+     * video. Stop the blink (the value found is restored by
+     * fb_close) and hide the VT cursor. Every step is an
+     * attempt: no sysfs knob, no console, no permission — none
+     * of it is fatal, and the launcher attempts the same hush. */
+    FILE *f = fopen("/sys/class/graphics/fbcon/cursor_blink", "r");
+    if (f) {
+        if (fscanf(f, "%d", &fb_cursor_old) != 1) fb_cursor_old = -1;
+        fclose(f);
+    }
+    f = fopen("/sys/class/graphics/fbcon/cursor_blink", "w");
+    if (f) {
+        fputs("0", f);
+        fclose(f);
+        logmsg("fb: console cursor blink off (was %d)\n", fb_cursor_old);
+    }
+    int cfd = open("/dev/console", O_WRONLY | O_NONBLOCK);
+    if (cfd >= 0) {
+        ssize_t w = write(cfd, "\033[?25l", 6);   /* hide the VT cursor */
+        (void)w;
+        close(cfd);
+    }
+}
+static void fb_cursor_restore(void)
+{
+    if (fb_cursor_old < 0) return;
+    FILE *f = fopen("/sys/class/graphics/fbcon/cursor_blink", "w");
+    if (f) {
+        fprintf(f, "%d", fb_cursor_old);
+        fclose(f);
+    }
+    fb_cursor_old = -1;
+}
+/* wait for the next vertical blank, on whichever path is live.
+ * Best-effort: a driver that cannot wait simply returns. */
+static void fb_vsync(void)
+{
+    uint64_t vt0 = mono_ns();   /* max2diag: time the wait, whichever path is live */
+    if (fb_drm_active) {
+        union drm_wait_vblank_u w;
+        memset(&w, 0, sizeof w);
+        w.request.type = DRM_VBLANK_RELATIVE_FIX;
+        w.request.sequence = 1;
+        ioctl(drm_fd, DRM_IOCTL_WAIT_VBLANK_FIX, &w);
+    } else if (fb_fd >= 0) {
+        int arg = 0;
+        ioctl(fb_fd, FBIO_WAITFORVSYNC, &arg);
+    }
+    vt0 = mono_ns() - vt0;
+    if (vt0 > fb_vsync_max_ns) fb_vsync_max_ns = vt0;
+}
+/* the surface the scaled present draws into: never the visible
+ * buffer when any form of double buffering is available. */
+static uint8_t *fb_back_surface(void)
+{
+    fb_tier = 0;
+    fb_last_surf = fb_mem;
+    if (fb_drm_active) {
+        if (drm_dbl) {
+            fb_tier = 3;
+            fb_last_surf = (uint8_t *)(drm_front == 0 ? drm_map2 : drm_map);
+            return fb_last_surf;
+        }
+        size_t need = (size_t)fb_line * (size_t)fb_h;
+        if (!fb_swback) fb_swback = malloc(need);
+        if (fb_swback) { fb_tier = 4; fb_last_surf = fb_swback; }
+        return fb_last_surf;
+    }
+    if (fb_fd < 0) return fb_mem;   /* no device: the headless fake framebuffer */
+    if (fb_dbl) {
+        fb_tier = fb_pan_ok ? 1 : 2;
+        fb_last_surf = fb_mem + (size_t)(1 - fb_front) * (size_t)fb_h * (size_t)fb_line;
+        return fb_last_surf;
+    }
+    {
+        size_t need = (size_t)fb_line * (size_t)fb_h;
+        if (!fb_swback) fb_swback = malloc(need);
+        if (fb_swback) { fb_tier = 2; fb_last_surf = fb_swback; }
+    }
+    return fb_last_surf;
+}
+/* present the surface fb_back_surface handed out, synced to
+ * the refresh as far as the path allows. */
+static void fb_flip(void)
+{
+    disp_emit_fbdev();   /* reapproach: the deferred display line — fb_tier was just chosen by fb_back_surface */
+    size_t frame_bytes = (size_t)fb_line * (size_t)fb_h;
+    switch (fb_tier) {
+    case 1: {   /* fbdev: pan the hidden half in, then wait out the blank */
+        struct fb_var_screeninfo v = fb_var;
+        v.xoffset = 0;
+        v.yoffset = (uint32_t)(1 - fb_front) * (uint32_t)fb_h;
+        uint64_t pt0 = mono_ns();   /* max2diag: time the pan ioctl itself */
+        int pan_rc = ioctl(fb_fd, FBIOPAN_DISPLAY, &v);
+        pt0 = mono_ns() - pt0;
+        if (pt0 > fb_pan_max_ns) fb_pan_max_ns = pt0;
+        if (pan_rc == 0) {
+            fb_front = 1 - fb_front;
+            fb_vsync();
+        } else {
+            /* the driver refused the pan (some fbdev emulation
+             * layers do): copy the back half up after a vsync
+             * wait, and stay on the copy tier */
+            logmsg("fb: FBIOPAN_DISPLAY refused (%s) — vsync copy fallback\n", strerror(errno));
+            fb_pan_ok = 0;
+            fb_vsync();
+            memcpy(fb_mem, fb_last_surf, frame_bytes);
+        }
+        break;
+    }
+    case 2:   /* fbdev: a timed copy of the back surface */
+        fb_vsync();
+        memcpy(fb_mem, fb_last_surf, frame_bytes);
+        break;
+    case 3: {   /* DRM: flip to the hidden dumb buffer at the blank */
+        fb_vsync();
+        struct drm_mode_crtc setc;
+        memset(&setc, 0, sizeof setc);
+        setc.crtc_id = drm_crtc_id;
+        setc.fb_id = drm_front == 0 ? drm_fb_id2 : drm_fb_id;
+        setc.set_connectors_ptr = (uint64_t)(uintptr_t)&drm_conn_id;
+        setc.count_connectors = 1;
+        setc.mode_valid = 0;   /* same mode: just the new framebuffer */
+        if (ioctl(drm_fd, DRM_IOCTL_MODE_SETCRTC, &setc) == 0) {
+            drm_front = 1 - drm_front;
+        } else {
+            logmsg("drm: flip SETCRTC refused (%s) — copying into the live buffer\n", strerror(errno));
+            memcpy(drm_front == 0 ? drm_map : drm_map2, fb_last_surf, frame_bytes);
+            drm_dbl = 0;
+        }
+        break;
+    }
+    case 4:   /* DRM single buffer: a timed copy up */
+        fb_vsync();
+        memcpy(drm_map, fb_last_surf, frame_bytes);
+        break;
+    default:   /* tier 0: drew straight into the surface (headless) */
+        break;
+    }
+}
 static int safe_video = 0;   /* v12: --safe-video — skip the DRM modeset entirely (set by main()) */
+/* reapproach amendment A: display-route negotiation state, read by
+ * part_main.c's env fingerprint. disp_route: 0 none, 1 DRM, 2 fbdev. */
+static int disp_route;
+static unsigned long disp_smem;          /* fbdev fi.smem_len (fbdev route) */
+static const char *disp_dev_name;        /* the fb dev fb_open was given */
+static int disp_line_pending;            /* fbdev "display:" line deferred to first present */
+static void disp_emit_fbdev(void)
+{
+    if (disp_line_pending) {
+        disp_line_pending = 0;
+        logmsg("display: fbdev tier %d\n", fb_tier);
+    }
+}
 static int fb_open(const char *dev)
 {
+    disp_dev_name = dev;
+    if (!safe_video) {
+        /* reapproach: DRM FIRST — on dArkOS the fbdev buffer can be a
+         * disconnected framebuffer the panel never scans, while the
+         * DRM dumb-buffer path is proven in this code. Any failure
+         * (no card0, SET_MASTER refused, modeset refused) falls
+         * through to the fbdev body below, unchanged. */
+        logmsg("video: display negotiation: trying DRM first (/dev/dri/card0)...\n");
+        if (fb_drm_modeset() == 0) {
+            disp_route = 1;
+            logmsg("display: DRM dumb-buffer %dx%d\n", fb_w, fb_h);
+            return 0;
+        }
+        logmsg("video: display negotiation: DRM unavailable, falling back to fbdev %s\n", dev);
+    }
     fb_fd = open(dev, O_RDWR);
-    if (fb_fd < 0) { logmsg("fb: cannot open %s: %s (continuing without video)\n", dev, strerror(errno)); return -1; }
+    if (fb_fd < 0) { logmsg("fb: cannot open %s: %s (continuing without video)\n", dev, strerror(errno)); logmsg("display: none (audio-only)\n"); return -1; }
     struct fb_var_screeninfo vi;
     struct fb_fix_screeninfo fi;
     if (ioctl(fb_fd, FBIOGET_VSCREENINFO, &vi) || ioctl(fb_fd, FBIOGET_FSCREENINFO, &fi)) {
         logmsg("fb: cannot query %s: %s\n", dev, strerror(errno));
+        logmsg("display: none (audio-only)\n");
         close(fb_fd); fb_fd = -1; return -1;
     }
     fb_w = vi.xres; fb_h = vi.yres; fb_bpp = vi.bits_per_pixel; fb_line = fi.line_length;
+    disp_smem = (unsigned long)fi.smem_len;   /* reapproach: for the env fingerprint */
     logmsg("fb: %s %dx%d %dbpp line %d smem_len %u virtual %ux%u (red %u/%u green %u/%u blue %u/%u)\n", dev, fb_w, fb_h, fb_bpp, fb_line,
            fi.smem_len, vi.xres_virtual, vi.yres_virtual,
            vi.red.offset, vi.red.length, vi.green.offset, vi.green.length, vi.blue.offset, vi.blue.length);
     if (fb_bpp != 16 && fb_bpp != 32) {
         logmsg("fb: %dbpp not supported (need 16 or 32)\n", fb_bpp);
+        logmsg("display: none (audio-only)\n");
         close(fb_fd); fb_fd = -1; return -1;
     }
     /* v2 used line*height unconditionally and got EINVAL on the real
@@ -9006,26 +18906,14 @@ static int fb_open(const char *dev)
         if (fb_mem != MAP_FAILED) { fb_map_len = cands[i]; break; }
     }
     if (fb_mem == MAP_FAILED) {
-        /* v4: the v3 log proved this is not a size problem (smem_len
-         * is exactly line*height), so stop retrying sizes — go for a
-         * real DRM modeset instead, which is the only way to get a
-         * picture on this kernel 4.4 Rockchip fbdev. */
-        if (safe_video) {
-            /* v12: --safe-video — the DRM modeset is the prime suspect
-             * for the v11 reset (it is the newest kernel-touching code:
-             * it takes DRM master and flips the display on kernel
-             * 4.4.189). Skip it: fb0 mmap only, and if that failed,
-             * run video-less with audio + input still live. */
-            logmsg("fb: safe-video: skipping DRM modeset, continuing audio-only\n");
-            close(fb_fd); fb_fd = -1; return -1;
-        }
-        logmsg("fb: all mmap attempts failed, trying DRM modeset...\n");
-        if (fb_drm_modeset() == 0) {
-            logmsg("fb: DRM modeset active, video on /dev/dri/card0\n");
-            close(fb_fd); fb_fd = -1;   /* fb0 fd no longer needed */
-            return 0;
-        }
+        /* reapproach: DRM was already tried FIRST (top of fb_open)
+         * and failed — or --safe-video forbade it — so there is no
+         * second DRM attempt to make here; the old v4 retry is gone.
+         * --safe-video keeps its meaning: fb0 only, then audio-only. */
+        if (safe_video)
+            logmsg("fb: safe-video: DRM modeset skipped by flag, continuing audio-only\n");
         logmsg("fb: no usable framebuffer, continuing audio-only\n");
+        logmsg("display: none (audio-only)\n");
         close(fb_fd); fb_fd = -1; return -1;
     }
     if (fb_map_len < want) {
@@ -9033,9 +18921,59 @@ static int fb_open(const char *dev)
                fb_map_len, want);
         munmap(fb_mem, fb_map_len);
         fb_mem = NULL; fb_map_len = 0;
+        logmsg("display: none (audio-only)\n");
         close(fb_fd); fb_fd = -1; return -1;
     }
+    /* max2fix: try to make this framebuffer a double buffer.
+     * If it has (or accepts) a virtual height of two frames,
+     * the scaled present draws into the hidden half and pans
+     * it in at the refresh instead of writing the visible
+     * memory directly. Best-effort throughout: any refusal
+     * leaves the single-buffer behaviour, improved only by the
+     * vsync-timed copy tier (fb_back_surface / fb_flip). The
+     * re-map after a successful FBIOPUT is deliberate: a driver
+     * that reallocates its framebuffer on PUT leaves the old
+     * mapping stale, so the two-frame mapping is taken AFTER
+     * the new virtual height is confirmed. */
+    {
+        size_t need2 = (size_t)fb_line * (size_t)fb_h * 2;
+        struct fb_var_screeninfo chk = vi;
+        int virt_ok = chk.yres_virtual >= (uint32_t)(2 * fb_h);
+        if (!virt_ok && (size_t)fi.smem_len >= need2) {
+            struct fb_var_screeninfo v2 = vi;
+            v2.yres_virtual = (uint32_t)(2 * fb_h);
+            v2.xoffset = 0; v2.yoffset = 0;
+            if (ioctl(fb_fd, FBIOPUT_VSCREENINFO, &v2) == 0 &&
+                ioctl(fb_fd, FBIOGET_VSCREENINFO, &chk) == 0)
+                virt_ok = chk.yres_virtual >= (uint32_t)(2 * fb_h);
+        }
+        if (virt_ok && (size_t)fi.smem_len >= need2) {
+            if (fb_map_len < need2) {
+                void *m2 = fb_try_mmap(need2);
+                if (m2 != MAP_FAILED) {
+                    munmap(fb_mem, fb_map_len);
+                    fb_mem = m2; fb_map_len = need2;
+                }
+            }
+            if (fb_map_len >= need2) {
+                fb_var = chk;
+                fb_var.xoffset = 0; fb_var.yoffset = 0;
+                ioctl(fb_fd, FBIOPAN_DISPLAY, &fb_var);   /* half 0 on screen, for certain */
+                fb_dbl = 1; fb_front = 0;
+                logmsg("fb: double buffer on (virtual %ux%u) — pan flip + vsync wait\n",
+                       chk.xres_virtual, chk.yres_virtual);
+            } else {
+                logmsg("fb: double buffer refused (could not map two frames) — vsync copy fallback\n");
+            }
+        } else {
+            logmsg("fb: no double buffer (virtual height %u, smem %u) — vsync copy fallback\n",
+                   chk.yres_virtual, fi.smem_len);
+        }
+    }
+    fb_cursor_hush();
     logmsg("fb: mapped %zu bytes ok\n", fb_map_len);
+    disp_route = 2;
+    disp_line_pending = 1;   /* reapproach: "display: fbdev tier N" is emitted at the first present (fb_flip, or the native path in fb_present), the first moment fb_tier is knowable — exactly once, before the first phase line */
     return 0;
 }
 /* v9: RGB565 -> XRGB lookup table (64K entries, 256 KiB, built once).
@@ -9056,10 +18994,12 @@ static void rgb_lut_init(void)
 static void fb_present(void)
 {
     rgb_lut_init();
-    if (fb_fd < 0 && !fb_drm_active) { render_frame(); return; }   /* v14: no video device (qemu) — still render, so the VIS cost is real */
+    if (fb_fd < 0 && !fb_drm_active) { render_frame(); frame_compose(); return; }   /* v14: no video device (qemu) — still render, so the VIS cost is real; max2: the framework composes at present time */
     if (fb_w == 640 && fb_h == 480) {
         /* the R36S: the whole 640x480 composite (LCD + live panel) */
+        disp_emit_fbdev();   /* reapproach: native path never reaches fb_flip — fb_tier stays 0 here, exactly what the phase line prints */
         render_frame();
+        frame_compose();   /* max2: the mini-viz over the finished page (max2nf: no outer frame) */
         if (fb_bpp == 16) {
             for (int y = 0; y < 480; y++)
                 memcpy(fb_mem + (size_t)y * fb_line, frame640 + y * 640, 1280);
@@ -9072,7 +19012,16 @@ static void fb_present(void)
         }
         return;
     }
-    /* any other framebuffer size: the LCD alone, centred, as before */
+    /* max2: any other framebuffer size (the Max2's 1024x768
+     * panel, a TV, ...): the WHOLE composite, aspect-fit
+     * and centred. The v9 LCD-only fallback hid every host page
+     * at any other size — the doubled/cut-up picture the distro
+     * image showed on the Max2. */
+    render_frame();
+    frame_compose();
+    if (frame_present_fb()) return;
+    /* frame_present_fb cannot fail with fb_mem mapped; the
+     * LCD-only path below remains as the last resort */
     const uint16_t *lcd = r36s_lcd;
     int scale = fb_w / 240 < fb_h / 240 ? fb_w / 240 : fb_h / 240;
     if (scale < 1) scale = 1;
@@ -9098,10 +19047,16 @@ static void fb_present(void)
  * framebuffer is not restored — there is nothing safe to restore to. */
 static void fb_close(void)
 {
+    fb_cursor_restore();   /* max2fix: the console gets its blink back */
+    free(fb_swback); fb_swback = NULL;   /* max2fix: the software back buffer */
     if (fb_drm_active) {
         fb_drm_active = 0;
         if (drm_map) { memset(drm_map, 0, drm_size); munmap(drm_map, drm_size); drm_map = NULL; }
         if (drm_fb_id) { uint32_t id = drm_fb_id; ioctl(drm_fd, DRM_IOCTL_MODE_RMFB, &id); drm_fb_id = 0; }
+        if (drm_fb_id2) { uint32_t id = drm_fb_id2; ioctl(drm_fd, DRM_IOCTL_MODE_RMFB, &id); drm_fb_id2 = 0; }   /* max2fix: the flip buffer */
+        if (drm_handle2) { struct drm_mode_destroy_dumb dd; dd.handle = drm_handle2; ioctl(drm_fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd); drm_handle2 = 0; }
+        if (drm_map2) { munmap(drm_map2, drm_size); drm_map2 = NULL; }
+        drm_dbl = 0;
         if (drm_handle) { struct drm_mode_destroy_dumb dd; dd.handle = drm_handle; ioctl(drm_fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd); drm_handle = 0; }
         if (drm_fd >= 0) { ioctl(drm_fd, DRM_IOCTL_DROP_MASTER, 0); close(drm_fd); drm_fd = -1; }
         fb_mem = NULL; fb_map_len = 0;
@@ -9154,6 +19109,9 @@ static void fb_close(void)
 static int pcm_fd = -1;
 static snd_pcm_t *libpcm;   /* v8: non-NULL while the libasound route is live */
 static int alsa_backend;    /* v8: 0 none, 1 libasound, 2 direct ioctls */
+static uint32_t alsa_buffer_frames;   /* reapproach: the granted buffer, published like alsa_period_frames */
+static uint32_t alsa_granted_period;   /* reapproach: the granted period on either route (alsa_period_frames is libasound-only and declared later) */
+static char alsa_opened_name[128];    /* reapproach: the device/node actually opened (empty = none) */
 static unsigned alsa_xruns;        /* xruns since start (diagnostic) */
 /* v7: errno of the last alsa_setup_node failure, so callers can tell
  * EBUSY (retryable: another process holds the node) from other
@@ -9284,19 +19242,20 @@ static int alsa_setup_node(const char *path, int *out_fd)
         close(fd); return -1;
     }
     logmsg("alsa: PREPARE %s ...\n", path);
-    if (ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) < 0) {
+    if (alsa_prepare_fd_timed(fd) < 0) {
         alsa_last_errno = errno;
         logmsg("alsa: PREPARE %s: %s\n", path, strerror(errno));
         close(fd); return -1;
     }
-    /* Switch to blocking: the render loop writes synchronously and
-     * expects write() to pace it. If this fails we keep the
-     * non-blocking fd and alsa_write() copes with EAGAIN. */
-    int fl = fcntl(fd, F_GETFL);
-    if (fl >= 0 && fcntl(fd, F_SETFL, fl & ~O_NONBLOCK) < 0)
-        logmsg("alsa: warning: could not switch %s back to blocking mode (%s); writes may return EAGAIN\n",
-               path, strerror(errno));
+    /* max2flow: the fd STAYS non-blocking (it was opened
+     * O_NONBLOCK above). Pre-max2flow this switched back to
+     * blocking so write() paced the render loop; that pacing is
+     * the convicted stall. The loop now drains a ring through
+     * alsa_write_nb() instead (part_main.c). */
     logmsg("alsa: %s, s16 stereo %u Hz, period %u, buffer %u\n", path, got_rate, got_ch, got_per, got_buf);
+    alsa_buffer_frames = (uint32_t)got_buf;   /* reapproach: publish the ioctl route's granted buffer */
+    alsa_granted_period = (uint32_t)got_per;   /* reapproach: and its granted period */
+    snprintf(alsa_opened_name, sizeof alsa_opened_name, "%s", path);   /* reapproach: for the env fingerprint */
     *out_fd = fd;
     return 0;
 }
@@ -9654,6 +19613,9 @@ static int alsa_open_ioctl(const char *dev)
  * once with EBUSY instead of blocking in open — then switched to
  * blocking after set_params, so the render loop's writei paces to
  * real time. */
+/* darkos510: the period alsa_lib_setup() last granted, published
+ * for part_main.c's starve check (0 = none granted yet). */
+static uint32_t alsa_period_frames;
 static int alsa_lib_setup(const char *dev, snd_pcm_t **out)
 {
     logmsg("alsa: libasound open %s ...\n", dev);
@@ -9670,7 +19632,15 @@ static int alsa_lib_setup(const char *dev, snd_pcm_t **out)
      * is slack for jitter, and what the server actually grants is
      * logged (PipeWire may clamp it). Explicit hw_params, not
      * set_params, so the period/buffer are requested directly. */
-    logmsg("alsa: libasound set_params %s (s16 stereo 44100 Hz, period 4096, buffer 65536)...\n", dev);
+    /* darkos510 (branch only): period 1024 / buffer 8192, not
+     * 4096 / 65536 — the diagnosis's companion change (§5/§7).
+     * A smaller device buffer caps any buffer-proportional
+     * re-prime on the PipeWire chain and matches what WARPix
+     * already proves safe against the bare codec; it is a
+     * mitigation, not the fix (the writer thread is). What the
+     * chain actually grants is still read back and logged
+     * below, exactly as before. */
+    logmsg("alsa: libasound set_params %s (s16 stereo 44100 Hz, period 1024, buffer 8192)...\n", dev);
     snd_pcm_hw_params_t *hp = NULL;
     snd_pcm_hw_params_alloca(&hp);
     rc = snd_pcm_hw_params_any(pcm, hp);
@@ -9684,7 +19654,7 @@ static int alsa_lib_setup(const char *dev, snd_pcm_t **out)
     rc = snd_pcm_hw_params_set_rate(pcm, hp, 44100, 0);
     if (rc < 0) goto hw_fail;
     {
-        snd_pcm_uframes_t per = 4096, buf = 65536;
+        snd_pcm_uframes_t per = 1024, buf = 8192;   /* darkos510: see the set_params comment above */
         rc = snd_pcm_hw_params_set_period_size_near(pcm, hp, &per, 0);
         if (rc < 0) goto hw_fail;
         rc = snd_pcm_hw_params_set_buffer_size_near(pcm, hp, &buf);
@@ -9709,6 +19679,10 @@ static int alsa_lib_setup(const char *dev, snd_pcm_t **out)
         if (rc < 0) goto hw_fail;
         logmsg("alsa: libasound %s, s16 stereo 44100 Hz, period %lu, buffer %lu\n",
                dev, (unsigned long)got_per, (unsigned long)got_buf);
+        alsa_period_frames = (uint32_t)got_per;   /* darkos510: publish the granted period */
+        alsa_buffer_frames = (uint32_t)got_buf;   /* reapproach: publish the granted buffer too */
+        alsa_granted_period = (uint32_t)got_per;   /* reapproach: ditto the period, either-route global */
+        snprintf(alsa_opened_name, sizeof alsa_opened_name, "%s", dev);   /* reapproach: for the env fingerprint */
         goto hw_ok;
     }
 hw_fail:
@@ -9717,9 +19691,15 @@ hw_fail:
     snd_pcm_close(pcm);
     return -1;
 hw_ok:
-    rc = snd_pcm_nonblock(pcm, 0);
+    /* max2flow: the handle STAYS non-blocking (it was opened
+     * SND_PCM_NONBLOCK). Pre-max2flow this switched back to
+     * blocking so writei paced the render loop; on the Max2 that
+     * wait measured 525–543 ms per window (max2diag phase line)
+     * and froze the whole UI with it. The loop now drains a ring
+     * through alsa_write_nb() and never waits on the device. */
+    rc = snd_pcm_nonblock(pcm, 1);
     if (rc < 0)
-        logmsg("alsa: libasound warning: could not switch %s back to blocking mode (%s); writes may return EAGAIN\n",
+        logmsg("alsa: libasound warning: could not set %s non-blocking (%s); writes may block\n",
                dev, snd_strerror(rc));
     *out = pcm;
     return 0;
@@ -9828,6 +19808,128 @@ static int alsa_open(const char *dev)
  * -> prepare and carry on, EAGAIN -> brief retry then drop the
  * block, other errors -> prepare and drop the block. Partial
  * writes loop over the remainder. */
+static void alsa_write_impl(const int16_t *s, uint32_t frames);
+/* max2diag: the audio write, timed (hang diagnosis §3.4). Every
+ * alsa_write() call is measured: the window maximum rides the
+ * phase line as write_max, and a single write over 100 ms earns
+ * one rate-limited line carrying the stream's state, so a slow
+ * write on device names its own circumstances. The write itself
+ * — backends, retries, blocking behaviour — is NOT changed. */
+static uint64_t alsa_write_max_ns;
+static uint64_t alsa_write_slow_ms;   /* mono_ms of the last slow-write line */
+static void alsa_write(const int16_t *s, uint32_t frames)
+{
+    uint64_t wt0 = mono_ns();
+    alsa_write_impl(s, frames);
+    wt0 = mono_ns() - wt0;
+    if (wt0 > alsa_write_max_ns) alsa_write_max_ns = wt0;
+    if (wt0 > 100000000ull) {
+        uint64_t now = mono_ms();
+        if (now - alsa_write_slow_ms >= 5000) {
+            alsa_write_slow_ms = now;
+            if (libpcm)
+                logmsg("alsa: slow write %.1f ms (state %s, avail %ld)\n",
+                       (double)wt0 / 1e6, snd_pcm_state_name(snd_pcm_state(libpcm)),
+                       (long)snd_pcm_avail(libpcm));
+            else
+                logmsg("alsa: slow write %.1f ms (raw fd backend, fd %d)\n",
+                       (double)wt0 / 1e6, pcm_fd);
+        }
+    }
+}
+/* max2flow: the non-blocking device write — the only write the
+ * interactive loop's ring drain uses (part_main.c). ONE attempt,
+ * never a wait: it hands the device as many of the frames as it
+ * accepts right now and returns that count (0 when it accepts
+ * none; a partial count is normal operation, not an error). The
+ * frames it refuses are NOT retried here — the drain calls again
+ * next turn with whatever the ring still holds, and a full device
+ * simply means the ring keeps its samples until there is room.
+ * An xrun (EPIPE) is handled exactly as the blocking paths handle
+ * it (count, prepare, carry on) and returns 0: the stream
+ * restarts empty and the ring refills it. Timed into the same
+ * alsa_write_max_ns as alsa_write(), so the phase line's "write"
+ * field measures THESE calls in the interactive loop now — the
+ * comparison against the diag build's ~0.53 s device maxima is
+ * the fix's evidence.
+ * darkos510: the timer now wraps writei ALONE, not the whole
+ * call — an xrun's prepare inside it is timed separately into
+ * alsa_prepare_max_ns (the phase line's "prep"), because the
+ * diagnosis (DIAGNOSIS-510-AUDIO §2) showed the whole-call
+ * timer was exactly how a ~530 ms prepare came to be reported
+ * as a ~530 ms "write" on the dArkOS 5.10 chain. */
+/* darkos510: prepare, timed alone (the window maximum and the
+ * forward declarations live with the logger, above). Every
+ * prepare in the binary routes through one of these two
+ * helpers, so the phase line's "prep" field is the whole
+ * story: if a chain makes prepare expensive, "prep" shows it
+ * while "write" (writei alone) keeps its true cost. The fd
+ * helper preserves errno across the timing, because its
+ * callers log strerror(errno) after it. */
+static int alsa_prepare_timed(snd_pcm_t *p)
+{
+    uint64_t pt0 = mono_ns();
+    int rc = snd_pcm_prepare(p);
+    pt0 = mono_ns() - pt0;
+    if (pt0 > alsa_prepare_max_ns) alsa_prepare_max_ns = pt0;
+    return rc;
+}
+static int alsa_prepare_fd_timed(int fd)
+{
+    uint64_t pt0 = mono_ns();
+    int rc = ioctl(fd, SNDRV_PCM_IOCTL_PREPARE);
+    int e = errno;
+    pt0 = mono_ns() - pt0;
+    if (pt0 > alsa_prepare_max_ns) alsa_prepare_max_ns = pt0;
+    errno = e;
+    return rc;
+}
+static uint32_t alsa_write_nb(const int16_t *s, uint32_t frames)
+{
+    uint32_t done = 0;
+    if (alsa_backend == 1 && libpcm) {
+        /* darkos510: writei is timed ALONE into
+         * alsa_write_max_ns (see the header comment): the
+         * prepare below is timed separately by
+         * alsa_prepare_timed. Runs only on the writer thread
+         * (part_main.c) since darkos510. */
+        uint64_t wt0 = mono_ns();
+        snd_pcm_sframes_t n = snd_pcm_writei(libpcm, s, frames);
+        wt0 = mono_ns() - wt0;
+        if (wt0 > alsa_write_max_ns) alsa_write_max_ns = wt0;
+        if (n == -EPIPE) {
+            alsa_xruns++;
+            if (alsa_xruns <= 3 || alsa_xruns % 100 == 0)
+                logmsg("alsa: xrun #%u, preparing\n", alsa_xruns);
+            int prc = alsa_prepare_timed(libpcm);
+            if (prc < 0)
+                logmsg("alsa: prepare after xrun failed: %s\n", snd_strerror(prc));
+        } else if (n == -EAGAIN || n == -EINTR) {
+            /* no room right now: the drain retries next turn */
+        } else if (n < 0) {
+            logmsg("alsa: write error: %s\n", snd_strerror((int)n));
+            alsa_prepare_timed(libpcm);
+        } else done = (uint32_t)n;
+    } else if (pcm_fd >= 0) {
+        uint64_t wt0 = mono_ns();
+        ssize_t n = write(pcm_fd, s, (size_t)frames * 4u);
+        int e = errno;   /* captured before anything can clobber it */
+        wt0 = mono_ns() - wt0;
+        if (wt0 > alsa_write_max_ns) alsa_write_max_ns = wt0;
+        if (n < 0 && e == EPIPE) {
+            alsa_xruns++;
+            if (alsa_xruns <= 3 || alsa_xruns % 100 == 0)
+                logmsg("alsa: xrun #%u, preparing\n", alsa_xruns);
+            if (alsa_prepare_fd_timed(pcm_fd) < 0)
+                logmsg("alsa: prepare after xrun failed: %s\n", strerror(errno));
+        } else if (n < 0 && (e == EAGAIN || e == EINTR)) {
+            /* no room right now: the drain retries next turn */
+        } else if (n < 0) {
+            logmsg("alsa: write error: %s\n", strerror(e));
+        } else done = (uint32_t)n / 4u;
+    }
+    return done;
+}
 static void alsa_write_lib(const int16_t *s, uint32_t frames)
 {
     const int16_t *p = s;
@@ -9840,7 +19942,7 @@ static void alsa_write_lib(const int16_t *s, uint32_t frames)
             alsa_xruns++;
             if (alsa_xruns <= 3 || alsa_xruns % 100 == 0)
                 logmsg("alsa: xrun #%u, preparing\n", alsa_xruns);
-            int prc = snd_pcm_prepare(libpcm);
+            int prc = alsa_prepare_timed(libpcm);
             if (prc < 0)
                 logmsg("alsa: prepare after xrun failed: %s\n", snd_strerror(prc));
             continue;
@@ -9856,7 +19958,7 @@ static void alsa_write_lib(const int16_t *s, uint32_t frames)
         }
         if (n < 0) {
             logmsg("alsa: write error: %s\n", snd_strerror((int)n));
-            snd_pcm_prepare(libpcm);
+            alsa_prepare_timed(libpcm);
             return;
         }
         if (n == 0) {   /* should not happen on a blocking handle; don't spin */
@@ -9868,7 +19970,7 @@ static void alsa_write_lib(const int16_t *s, uint32_t frames)
         p += (size_t)n * 2u; left -= (uint32_t)n;
     }
 }
-static void alsa_write(const int16_t *s, uint32_t frames)
+static void alsa_write_impl(const int16_t *s, uint32_t frames)
 {
     if (alsa_backend == 1 && libpcm) { alsa_write_lib(s, frames); return; }
     if (pcm_fd < 0) return;
@@ -9886,7 +19988,7 @@ static void alsa_write(const int16_t *s, uint32_t frames)
             alsa_xruns++;
             if (alsa_xruns <= 3 || alsa_xruns % 100 == 0)
                 logmsg("alsa: xrun #%u, preparing\n", alsa_xruns);
-            if (ioctl(pcm_fd, SNDRV_PCM_IOCTL_PREPARE) < 0)
+            if (alsa_prepare_fd_timed(pcm_fd) < 0)
                 logmsg("alsa: prepare after xrun failed: %s\n", strerror(errno));
             continue;
         }
@@ -9904,7 +20006,7 @@ static void alsa_write(const int16_t *s, uint32_t frames)
         }
         if (n < 0) {
             logmsg("alsa: write error: %s\n", strerror(errno));
-            ioctl(pcm_fd, SNDRV_PCM_IOCTL_PREPARE);
+            alsa_prepare_fd_timed(pcm_fd);
             return;
         }
         if (n == 0) {   /* should not happen on a blocking fd; don't spin */
@@ -10067,7 +20169,7 @@ static void evdev_open(void)
 }
 
 static uint32_t stick_state[4];      /* 0 centre, 1 +, 2 - (per stick axis) */
-static int stick_punch_src[2] = { -1, -1 };   /* v19: which punch source the left stick holds (axis 0/1), -1 none */
+/* v19's stick_punch_src[2] is gone (v38, audit F6): the left stick fires no punches now. */
 static uint32_t held_buttons;         /* our own held set, for START+SELECT */
 
 /* button taps that release themselves (R3 -> FX page): label + release ms */
@@ -10094,6 +20196,7 @@ static void ev_key(int code, int value)
     int press = value == 1, release = value == 0;
     if (value == 2) return;
     calib_note_key(code, press);   /* v19: CALIB records every key, even an idle-swallowed one */
+    vis_trans_skip();   /* max2framesfix: any key press ends a VIS merge at once */
     /* v18: idle screensaver — any input resets the 60 s timer; while
      * idle, A cycles the VIS mode and any other input exits idle (and
      * is swallowed). idle_on_input() returns 1 when it consumed it. */
@@ -10113,29 +20216,29 @@ static void ev_key(int code, int value)
     case BTN_START: bit = 1u << 0; if (press) panel_press_button(B_PLAY); else if (release) panel_release_button(B_PLAY); break;   /* v21: 0x2c1 = START on the GO-Super Gamepad */
     case BTN_TRIGGER_HAPPY1:
     case BTN_SELECT: bit = 1u << 1; if (press) panel_press_button(B_SAVE); else if (release) panel_release_button(B_SAVE); break;   /* v21: 0x2c0 = SELECT on the GO-Super Gamepad */
-    case BTN_SOUTH: if (calib_active) { if (press) calib_clear(); break; } if (vis_active) { if (press) vis_mode_cycle(); break; } if (hooks_active) { if (press) hooks_rotate_toggle(); break; } if (press) live_press(0, live_cursor); else if (release) live_release(0); break; /* A -> cursor cell (on CALIB: clear the event list, on VIS: cycle the visual mode, on HOOKS: toggle ROTATE, no note) */
-    case BTN_EAST:  if (press) live_press(1, 1); else if (release) live_release(1); break;   /* B -> FX 1 (G3) */
-    case BTN_NORTH: if (press) live_press(2, 2); else if (release) live_release(2); break;   /* X -> FX 2 (A3) */
+    case BTN_SOUTH: if (calib_active) { if (press) calib_clear(); break; } if (vis_active) { if (press) vis_mode_cycle(); break; } if (hooks_active) { if (press) hooks_rotate_toggle(); break; } if (macro_active || dice_active) { if (press) macro_roll_dice(); break; } if (genre_active) { if (press) genre_lock_toggle(); break; } if (fxgrid_active()) { if (press) fxgrid_punch(); break; } if (controls_active) { if (press) controls_audio_reset(); break; } if (tess_active) { break; } if (press) live_press(0, live_cursor); else if (release) live_release(0); break; /* A -> cursor cell (on CALIB: clear the event list, on VIS: cycle the visual mode, on HOOKS: toggle ROTATE, on MACRO/DICE: roll the dice, on GENRE: toggle GENRE-LOCK, on the FX page: punch the grid cell, on CONTROLS: the manual AUDIO RESET) */
+    case BTN_EAST:  if (vis_active) { if (press) vis_cycle_toggle(); break; } if (press) live_press(1, 1); else if (release) live_release(1); break;   /* B -> FX 1 (G3) (on VIS: toggle CYCLE) */
+    case BTN_NORTH: if (dice_active) { if (press) dice_arm_toggle(); break; } if (controls_active) { if (press) { warp_render640_set(!warp_render640_now()); app_say("RENDER", warp_render640_now() ? "640X480" : "NATIVE"); } break; } if (press) live_press(2, 2); else if (release) live_release(2); break;   /* X -> FX 2 (A3) (on DICE: arm/hold the picked track; wf12: on CONTROLS, toggle the 640x480 render mode) */
     case BTN_WEST:  if (press) live_press(3, 3); else if (release) live_release(3); break;   /* Y -> FX 3 (B3) */
-    case BTN_TL:    if (press && !hooks_voice_enc(-1)) panel_enc(E_ALGO, -1); break;   /* v22: L1 on HOOKS cycles the voice, else ALGO - */
-    case BTN_TR:    if (press && !hooks_voice_enc(+1)) panel_enc(E_ALGO, +1); break;   /* v22: R1 on HOOKS cycles the voice, else ALGO + */
-    case BTN_TL2:   if (press) knob_select_prev(); break;   /* v13: L2 = previous knob (octave +/- removed) */
-    case BTN_TR2:   if (press) knob_select_next(); break;   /* v13: R2 = next knob */
+    case BTN_TL:    if (press && !hooks_voice_enc(-1) && !genre_family_enc(-1) && !global_engine_enc(-1) && !mix_hook_voice_enc(-1)) panel_enc(E_ALGO, -1); break;   /* v22: L1 on HOOKS cycles the voice, v24: on GENRE jumps family, v29d: on GLOBAL cycles the MACRO engine, v35: on MIX with the HOOK strip selected cycles the hook voice, else ALGO - */
+    case BTN_TR:    if (press && !hooks_voice_enc(+1) && !genre_family_enc(+1) && !global_engine_enc(+1) && !mix_hook_voice_enc(+1)) panel_enc(E_ALGO, +1); break;   /* v22: R1 on HOOKS cycles the voice, v24: on GENRE jumps family, v29d: on GLOBAL cycles the MACRO engine, v35: on MIX with the HOOK strip selected cycles the hook voice, else ALGO + */
+    case BTN_TL2:   if (press && !macro_param_cycle(-1)) knob_select_prev(); break;   /* v13: L2 = previous knob; v24-p1: on MACRO, L2 cycles the parameter; max2framesfix: on TESSERACT too — the form moved to FN */   /* v13: L2 = previous knob (octave +/- removed); v24-p1: on MACRO, L2 cycles the parameter */
+    case BTN_TR2:   if (press && !macro_param_cycle(+1)) knob_select_next(); break;   /* v13: R2 = next knob; v24-p1: on MACRO, R2 cycles the parameter; max2framesfix: on TESSERACT too — the form moved to FN */   /* v13: R2 = next knob; v24-p1: on MACRO, R2 cycles the parameter */
     case BTN_TRIGGER_HAPPY5:
-    case BTN_MODE:  if (press) panel_press_button(B_GLO); else if (release) panel_release_button(B_GLO); break;   /* v21: 0x2c4 = FN/MENU on the GO-Super Gamepad */
+    case BTN_MODE:  if (tess_fn(press, release)) break; if (scope_fn(press, release)) break; if (press) panel_press_button(B_GLO); else if (release) panel_release_button(B_GLO); break;   /* v21: 0x2c4 = FN/MENU on the GO-Super Gamepad; max2framesfix: on TESSERACT, FN cycles the form (tess_fn consumes it); wf11: on OSCILLOSCOPE, FN cycles the instrument (scope_fn consumes it) */
     case BTN_TRIGGER_HAPPY3:
     case BTN_THUMBL: if (press) { live_mode = live_mode == LIVE_GRID ? LIVE_MACRO : LIVE_GRID; live_dirty = 1; logmsg("live: mode %s\n", live_mode == LIVE_GRID ? "GRID" : "MACRO"); } break; /* L3: grid/macro (v21: 0x2c2 = L3 on the GO-Super Gamepad) */
     case BTN_TRIGGER_HAPPY4:
     case BTN_THUMBR: if (press) { panel_press_button(B_FX); sched_release_button(B_FX, now_ms + 50); logmsg("live: FX page (ECHO)\n"); } break; /* R3: ECHO page (v21: 0x2c3 = R3 on the GO-Super Gamepad) */
     case BTN_DPAD_LEFT:  if (press && !hostpage_select_enc(-1)) panel_enc(E_SELECT, -1); break;   /* v15: GLOBAL -> VIS -> HOOKS */
     case BTN_DPAD_RIGHT: if (press && !hostpage_select_enc(+1)) panel_enc(E_SELECT, +1); break;
-    case BTN_DPAD_UP:    if (press && !hooks_cycle_enc(+1)) panel_enc(E_PRESET, +1); break;   /* v15: on HOOKS, cycle the hook */
-    case BTN_DPAD_DOWN:  if (press && !hooks_cycle_enc(-1)) panel_enc(E_PRESET, -1); break;
+    case BTN_DPAD_UP:    if (press && !macro_param_adjust(+1, 1) && !hooks_cycle_enc(+1) && !genre_cycle_enc(+1) && !calib_cycle_enc(+1) && !controls_scroll_enc(+1) && !dice_arm_enc(+1)) panel_enc(E_PRESET, +1); break;   /* max2: on DICE, pick the ARM row */   /* v29d: on CONTROLS, scroll the text */   /* v15: on HOOKS, cycle the hook; v24-p1: on MACRO, adjust the selected parameter (fine); v24: on GENRE, cycle the genre; v27: on CALIB, step the idle timeout; v28: CALIB no longer consumes it — the timeout knob moved to GLOBAL K1 */
+    case BTN_DPAD_DOWN:  if (press && !macro_param_adjust(-1, 1) && !hooks_cycle_enc(-1) && !genre_cycle_enc(-1) && !calib_cycle_enc(-1) && !controls_scroll_enc(-1) && !dice_arm_enc(-1)) panel_enc(E_PRESET, -1); break;   /* max2: on DICE, pick the ARM row */   /* v29d: on CONTROLS, scroll the text */
     /* v6: odroidgo3-keys likely emits KEY_* codes for the same
      * controls — map them defensively to the same encoder actions
      * as the D-pad, so the pad works whichever device reports it. */
-    case KEY_UP:    if (press && !hooks_cycle_enc(+1)) panel_enc(E_PRESET, +1); break;
-    case KEY_DOWN:  if (press && !hooks_cycle_enc(-1)) panel_enc(E_PRESET, -1); break;
+    case KEY_UP:    if (press && !macro_param_adjust(+1, 1) && !hooks_cycle_enc(+1) && !genre_cycle_enc(+1) && !calib_cycle_enc(+1) && !controls_scroll_enc(+1) && !dice_arm_enc(+1)) panel_enc(E_PRESET, +1); break;   /* max2: on DICE, pick the ARM row */   /* v29d: on CONTROLS, scroll the text */
+    case KEY_DOWN:  if (press && !macro_param_adjust(-1, 1) && !hooks_cycle_enc(-1) && !genre_cycle_enc(-1) && !calib_cycle_enc(-1) && !controls_scroll_enc(-1) && !dice_arm_enc(-1)) panel_enc(E_PRESET, -1); break;   /* max2: on DICE, pick the ARM row */   /* v29d: on CONTROLS, scroll the text */
     case KEY_LEFT:  if (press && !hostpage_select_enc(-1)) panel_enc(E_SELECT, -1); break;
     case KEY_RIGHT: if (press && !hostpage_select_enc(+1)) panel_enc(E_SELECT, +1); break;
     case KEY_VOLUMEUP:   if (press) panel_master(panel_master_get() + 128); break;
@@ -10175,6 +20278,42 @@ static void ev_key(int code, int value)
 }
 static void ev_abs(int code, int value)
 {
+    vis_trans_skip();   /* max2framesfix: any stick move ends a VIS merge at once */
+    /* VIS rollout: fullscreen stick steering — consulted BEFORE
+     * idle_on_input; vis_idle_steer stores only while idle_active
+     * and returns 1 (consumed: idle does NOT exit on stick events),
+     * otherwise this falls through to the exact old behaviour. */
+    {
+        int sax = -1;
+        switch (code) {
+        case ABS_X: sax = 0; break;
+        case ABS_Y: sax = 1; break;
+        case ABS_RX: sax = 2; break;
+        case ABS_RY: sax = 3; break;
+        case ABS_Z: sax = 2; break;
+        case ABS_RZ: sax = 3; break;
+        default: break;
+        }
+        if (sax >= 0) {
+            int dev = ev_cur_dev;
+            int mn = -32768, mx = 32767;
+            if (dev >= 0 && dev < MAX_EVDEV && ev_abs_have[dev][sax]) {
+                mn = ev_abs_min[dev][sax];
+                mx = ev_abs_max[dev][sax];
+            }
+            float centre = (float)(mn + mx) * 0.5f;
+            float half = (float)(mx - mn) * 0.5f;
+            float snorm = half > 0.0f ? ((float)value - centre) / half : 0.0f;
+            if (vis_idle_steer(sax, snorm)) return;
+            /* wf12 s2 + wf12fix: the FX page's left-stick grid
+             * cursor, riding the same normalised snorm (per-device
+             * EVIOCGABS range, computed just above); fxgrid_stick
+             * gates on the FX page and consumes only a real
+             * deflection — every other page falls through to the
+             * stick's ordinary jobs below. */
+            if (sax < 2 && fxgrid_stick(sax, snorm)) return;
+        }
+    }
     /* v18: idle screensaver — a stick move is input too (and it exits
      * idle, swallowed, like any other non-A input). */
     if (idle_on_input(code, 1)) return;
@@ -10229,41 +20368,45 @@ static void ev_abs(int code, int value)
     calib_note_abs(code, value, state,
                    ev_abs_min[ev_cur_dev][axis], ev_abs_max[ev_cur_dev][axis],
                    ev_abs_flat[ev_cur_dev][axis], ev_abs_have[ev_cur_dev][axis]);
+    tess_note_abs(code, value,   /* max2: the TESSERACT's axes ride the same events */
+                  ev_abs_min[ev_cur_dev][axis], ev_abs_max[ev_cur_dev][axis],
+                  ev_abs_have[ev_cur_dev][axis]);
     /* v20: two-step quit — a real stick deflection (past the
      * deadzone) is other input, it cancels the confirmation. */
     if (quit_confirm_armed && state != 0) quit_cancel("stick");
-    /* v19: the left stick is page-dependent now (the 19:47 refinement
-     * of the 19:44 remap):
-     *  - ECHO in GRID mode: the grid cursor, exactly as in v18 (A
-     *    still punches the selected cell). In MACRO mode on ECHO the
-     *    stick punches instead — the cursor is a GRID-mode thing,
-     *    and the old MACRO knob role is gone entirely.
-     *  - LINE_SEQ: the line's STYLE — the pattern slot (the ALGO
-     *    encoder: AUTO / SPARSE / RIFF). There is no numbered
-     *    pattern bank in the firmware; STYLE is the pattern control
-     *    on this page (app.c: the ALGO encoder on LINE_SEQ steps the
-     *    style). Left/down = previous, right/up = next.
-     *  - every other page: punch-ins — UP glitch stutter (STAIRS),
-     *    DOWN reverse (REVERSE), LEFT sweep down (TAPE), RIGHT sweep
-     *    up (RISER); quick flick latches, hold is momentary (the
-     *    ECHO-grid latch rule, sources 4..7 — the face buttons keep
-     *    0..3). On the host pages (VIS/HOOKS/CALIB) the stick also
-     *    punches: the knob is driven by the right stick Y there now.
-     * The right stick Y drives the level of the selected knob (the
-     * one L2/R2 picks); right stick X is unused for now. */
+    /* v38 (audit F6): the left stick is NAVIGATION now. It used to
+     * fire FX punch-ins on almost every page (audit F6: 20+ of 24) --
+     * the stick is how a performer browses, so it kept triggering
+     * "little notes and patterns" while reading the screen; A
+     * already punches the cell it is over. The stick's one job now
+     * is moving the performer's place:
+     *  - ECHO (GRID or MACRO live mode): the grid cursor, exactly
+     *    as GRID mode has always had it (A still punches the
+     *    selected cell). v38 extends the cursor to MACRO mode --
+     *    the grid and its cursor are drawn in both modes; the
+     *    MACRO-mode punch-in branch is gone.
+     *  - LINE_SEQ: the line's STYLE, unchanged (the pattern slot:
+     *    left/down = previous, right/up = next).
+     *  - CALIB: nothing at all -- the stick is the exhibit there
+     *    (the page exists to watch it; calib_note_abs has already
+     *    recorded the event before this point).
+     *  - every other page: the D-pad's own navigation, driven by
+     *    the stick -- X steps the page (hostpage_select_enc, else
+     *    the SELECT encoder), Y runs the U/D chain (the page's own
+     *    cycle/scroll/adjust consumer first, else the PRESET
+     *    encoder: the world). The very expressions ev_key uses for
+     *    BTN_DPAD_LEFT/RIGHT/UP/DOWN, so stick and pad can never
+     *    disagree about what a direction means.
+     * A deflection is edge-triggered like a D-pad tap (no
+     * autorepeat -- the pad has none either), and a direction
+     * change without centring still counts as a fresh step (a
+     * flick across the stick is not swallowed). The face buttons
+     * keep sources 0..3; stick sources 4..7 fire nothing now.
+     * The right stick: Y drives the selected knob; X steps the
+     * voice within the engine on the six track pages
+     * (max2vstep, part_track.c) and does nothing elsewhere. */
     if (axis < 2) {
-        /* A direction change without centring (1 -> 2 or 2 -> 1)
-         * counts as a release followed by a new push — a flick
-         * across the stick must not be swallowed. And a punch the
-         * stick was holding ends whenever the stick moves (released,
-         * changed direction, or the page changed under it) — so a
-         * punch started on one page can never stick when the stick
-         * is re-used as the cursor or the STYLE control. */
-        if (state != stick_state[axis] && stick_punch_src[axis] >= 0) {
-            live_release(stick_punch_src[axis]);
-            stick_punch_src[axis] = -1;
-        }
-        if (live_grid_active() && live_mode == LIVE_GRID && !vis_active && !hooks_active && !calib_active) {
+        if (live_grid_active() && !vis_active && !hooks_active && !calib_active) {
             if (state != 0 && state != stick_state[axis]) {
                 live_cursor_move(axis == 0 ? (state == 1 ? +1 : -1) : 0,
                                  axis == 1 ? (state == 1 ? +1 : -1) : 0);
@@ -10282,29 +20425,54 @@ static void ev_abs(int code, int value)
             }
             return;
         }
-        {
-            int src = -1, cell = -1;
-            if (axis == 0) { src = state == 1 ? 7 : 6; cell = state == 1 ? 13 : 12; }   /* RIGHT RISER, LEFT TAPE */
-            else { src = state == 1 ? 5 : 4; cell = state == 1 ? 11 : 14; }              /* DOWN REVERSE, UP STAIRS */
-            if (state != 0 && state != stick_state[axis]) {
-                live_press(src, cell);
-                stick_punch_src[axis] = src;
-                stick_state[axis] = state;
-            } else if (state == 0) {
-                stick_state[axis] = 0;
+        if (calib_active) {
+            /* v38 (F6): on CALIB the stick is the exhibit, not a
+             * control -- the page exists to watch the sticks, so a
+             * deflection must not navigate away from it
+             * (calib_note_abs has already recorded this event). */
+            stick_state[axis] = state;
+            return;
+        }
+        if (tess_active) {
+            /* max2: on TESSERACT the left stick is the pad (X/Y)
+             * — tess_note_abs has the values; no navigation. */
+            stick_state[axis] = state;
+            return;
+        }
+        if (state != 0 && state != stick_state[axis]) {
+            if (axis == 0) {   /* X: page navigation -- the D-pad L/R path */
+                int d = state == 1 ? +1 : -1;
+                if (!hostpage_select_enc(d)) panel_enc(E_SELECT, d);
+            } else {           /* Y: the D-pad U/D chain (page consumer first, else the world) */
+                int dd = state == 1 ? -1 : +1;   /* stick down (state 1) = D-pad DOWN */
+                if (!macro_param_adjust(dd, 1) && !hooks_cycle_enc(dd) && !genre_cycle_enc(dd) &&
+                    !calib_cycle_enc(dd) && !controls_scroll_enc(dd) && !dice_arm_enc(dd))
+                    panel_enc(E_PRESET, dd);   /* max2: on DICE, pick the ARM row */
             }
+            stick_state[axis] = state;
+        } else if (state == 0) {
+            stick_state[axis] = 0;
         }
         return;
     }
     if (axis == 3) {   /* right stick Y: the selected knob's level */
+        if (tess_active) { stick_state[axis] = state; return; }   /* max2: on TESSERACT the right stick is the pad (W/Z) */
         if (state != 0 && state != stick_state[axis]) {
-            panel_enc(E_K1 + knob_sel, state == 1 ? +1 : -1);
+            if (!macro_param_adjust(state == 1 ? +1 : -1, 4) && !dice_sides_adjust(state == 1 ? +1 : -1))   /* v24-p1: on MACRO, the right stick adjusts the selected parameter (coarse); v29e: on DICE with K1 selected, it sets the die's SIDES */
+                panel_enc(E_K1 + knob_sel, state == 1 ? +1 : -1);
             stick_state[axis] = state;
         } else if (state == 0) {
             stick_state[axis] = 0;
         }
     }
-    /* axis 2 (right stick X): tracked for the CALIB readout, no action. */
+    if (axis == 2) {   /* right stick X: the voice stepper (max2vstep) */
+        if (state != 0 && state != stick_state[axis]) {
+            vstep_flick(state == 1 ? +1 : -1);   /* right = next voice, left = previous */
+            stick_state[axis] = state;
+        } else if (state == 0) {
+            stick_state[axis] = 0;
+        }
+    }
 }
 
 static void ev_poll(void)
@@ -10337,11 +20505,11 @@ static uint64_t mono_ms(void)
  *          keyN (N=0..26)  enc:ROLE:DELTA (ROLE=select|algo|preset|k1|k2|k3|k4)
  *          master:V (0..1023)  l2 r2 (v13: knob select prev/next)
  * Buttons/keys press at ms and release 50 ms (keys 150 ms) later. */
-struct script_ev { uint32_t ms; int kind; int a; int b; }; /* kind 0 press btn, 1 release btn, 2 press key, 3 release key, 4 enc, 5 master, 6 punch press, 7 punch release, 8 cursor move, 9 L3, 10 R3, 11 L2 (knob prev), 12 R2 (knob next), 13 ppm, 14 vmode (cycle the VIS mode), 15 hook (select hook by index), 16 rotate (set/toggle ROTATE: a 0/1/2 = off/on/toggle), 17 calib (open the CALIB page), 18 evkey press (a=code), 19 evkey release (a=code), 20 voice (set hook voice by index) */
+struct script_ev { uint32_t ms; int kind; int a; int b; }; /* kind 0 press btn, 1 release btn, 2 press key, 3 release key, 4 enc, 5 master, 6 punch press, 7 punch release, 8 cursor move, 9 L3, 10 R3, 11 L2 (knob prev), 12 R2 (knob next), 13 ppm, 14 vmode (cycle the VIS mode), 15 hook (select hook by index), 16 rotate (set/toggle ROTATE: a 0/1/2 = off/on/toggle), 17 calib (open the CALIB page), 18 evkey press (a=code), 19 evkey release (a=code), 20 voice (set hook voice by index), 21 macro (open the MACRO page), 22 dice (open the DICE page), 23 roll (roll the dice), 24 track (set TRACK on/off: a 0/1), 25 meng (set the MACRO engine by subset index), 26 genre (select genre by index), 27 glitch (set the GLITCH amount 0..100), 28 glitchlog (log the GLITCH counts by type), 29 hooklevel (set the HOOK track's level 0..100), 30 hookmute (mute/unmute the HOOK track), 31 hookvoice (set the firmware's voice index), 32 hooklog (log the HOOK track's state), 33 timeout (set the idle timeout step index 0..5), 34 warp (set the WARP amount 0..100), 35 warplog (log the WARP amount + chop counts by type), 36 rollface (roll the dice to face N, 1..6), 37 reverb (set the REVERB amount 0..100), 38 reverblog (log the REVERB amount), 39 sides (set the DICE SIDES by value, 4/6/8/12/20) */
 static struct script_ev script_evs[256];
 static int n_script_evs;
 static const char *btn_names[NBTN] = { "fx", "sel", "env", "lfo", "edit", "glo", "home", "save", "arp", "seq", "play", "rec", "oct-", "oct+" };
-static const char *enc_names[NENC] = { "select", "algo", "preset", "k1", "k2", "k3", "k4" };
+static const char *enc_names[NENC] = { "select", "algo", "preset", "k1", "k2", "k3", "k4", "k5" };   /* v30: k5 = a track page's ENGINE knob */
 static void script_add(uint32_t ms, int kind, int a, int b)
 {
     if (n_script_evs >= 256) return;
@@ -10393,6 +20561,27 @@ static void script_parse(const char *s)
         if (!done && !strcmp(act, "r2")) { script_add(ms, 12, 0, 0); done = 1; }
         if (!done && !strcmp(act, "ppm")) { script_add(ms, 13, 0, 0); done = 1; }   /* v14: write a PPM of the current frame */
         if (!done && !strcmp(act, "vmode")) { script_add(ms, 14, 0, 0); done = 1; }   /* v14: cycle the VIS mode */
+        if (!done && !strcmp(act, "cycle")) { script_add(ms, 40, 0, 0); done = 1; }   /* v29e: toggle VIS CYCLE */
+        if (!done && !strncmp(act, "teng:", 5)) {   /* v30: teng:PART:IDX (a track's ENGINE, as its K5 knob sets it) */
+            char pn[12]; int ix = 0;
+            if (sscanf(act + 5, "%11[^:]:%d", pn, &ix) == 2) {
+                static const char *const TP[6] = { "kick", "bass", "perc", "line", "events", "atmos" };
+                for (int p = 0; p < 6 && !done; p++)
+                    if (!strcmp(pn, TP[p])) { script_add(ms, 41, p, ix); done = 1; }
+            }
+        }
+        if (!done && !strcmp(act, "tenglog")) { script_add(ms, 42, 0, 0); done = 1; }   /* v30: log the track engines */
+        if (!done && !strncmp(act, "perf:", 5)) { script_add(ms, 43, atoi(act + 5), 0); done = 1; }   /* v30: perf:0/1/2 (GLOBAL K3 PERFORMANCE) */
+        if (!done && !strcmp(act, "perflog")) { script_add(ms, 44, 0, 0); done = 1; }   /* v30: log PERFORMANCE + the shed */
+        if (!done && !strncmp(act, "theme:", 6)) { script_add(ms, 45, atoi(act + 6), 0); done = 1; }   /* v32: theme:N (GLOBAL K2, for the proof) */
+        if (!done && !strcmp(act, "grmlog")) { script_add(ms, 46, 0, 0); done = 1; }   /* v36: log the genre grammar + the strike counters */
+        if (!done && !strcmp(act, "fault")) { script_add(ms, 47, 0, 0); done = 1; }   /* v39: arm one NaN into the plate input (fault-injection proof) */
+        if (!done && !strcmp(act, "areset")) { script_add(ms, 48, 0, 0); done = 1; }   /* v39: the manual AUDIO RESET */
+        if (!done && !strcmp(act, "tess")) { script_add(ms, 49, 0, 0); done = 1; }   /* max2: open the TESSERACT page */
+        if (!done && !strncmp(act, "tessxy:", 7)) { int tx = 0, ty = 0; sscanf(act + 7, "%d:%d", &tx, &ty); script_add(ms, 50, tx, ty); done = 1; }   /* max2: the pad's X/Y (-100..100) */
+        if (!done && !strncmp(act, "tesswz:", 7)) { int tw = 0, tz = 0; sscanf(act + 7, "%d:%d", &tw, &tz); script_add(ms, 51, tw, tz); done = 1; }   /* max2: the pad's W/Z (-100..100) */
+        if (!done && !strncmp(act, "rsx:", 4)) { int rd = atoi(act + 4); script_add(ms, 52, rd < 0 ? -1 : 1, 0); script_add(ms + 100, 53, 0, 0); done = 1; }   /* max2vstep: rsx:DIR — a right-stick X flick through the real ev_abs path (deflect, centre 100 ms later) */
+        if (!done && !strcmp(act, "scope")) { script_add(ms, 54, 0, 0); done = 1; }   /* wf11: open the OSCILLOSCOPE page */
         if (!done && !strncmp(act, "hook:", 5)) {   /* v15: hook:OFF|FLIM|HELIOSPHAN */
             for (int h = 0; h < HOOK_N && !done; h++)
                 if (!strcmp(act + 5, hook_name(h))) { script_add(ms, 15, h, 0); done = 1; }
@@ -10413,6 +20602,88 @@ static void script_parse(const char *s)
                 if (!strcmp(act + 6, hook_dx7_names[v])) { script_add(ms, 20, v, 0); done = 1; }
             if (!done) logmsg("script: unknown voice '%s'\n", act + 6);
         }
+        if (!done && !strncmp(act, "genre:", 6)) {   /* v24: genre:OFF|PSYTRANCE|... (all 60 names, spaces included) */
+            for (int g = 0; g < GENRE_N && !done; g++)
+                if (!strcmp(act + 6, genre_name(g))) { script_add(ms, 26, g, 0); done = 1; }
+            if (!done) logmsg("script: unknown genre '%s'\n", act + 6);
+        }
+        /* v24-p1: D-pad keys through the real ev_key path, and the
+         * MACRO/DICE actions (open the pages, roll, set TRACK /
+         * the engine by name). */
+        if (!done && !strcmp(act, "dright")) { script_add(ms, 18, BTN_DPAD_RIGHT, 0); script_add(ms + 100, 19, BTN_DPAD_RIGHT, 0); done = 1; }
+        if (!done && !strcmp(act, "dleft")) { script_add(ms, 18, BTN_DPAD_LEFT, 0); script_add(ms + 100, 19, BTN_DPAD_LEFT, 0); done = 1; }
+        if (!done && !strcmp(act, "dup")) { script_add(ms, 18, BTN_DPAD_UP, 0); script_add(ms + 100, 19, BTN_DPAD_UP, 0); done = 1; }
+        if (!done && !strcmp(act, "ddown")) { script_add(ms, 18, BTN_DPAD_DOWN, 0); script_add(ms + 100, 19, BTN_DPAD_DOWN, 0); done = 1; }
+        if (!done && !strcmp(act, "macro")) { script_add(ms, 21, 0, 0); done = 1; }
+        if (!done && !strcmp(act, "dice")) { script_add(ms, 22, 0, 0); done = 1; }
+        if (!done && !strcmp(act, "roll")) { script_add(ms, 23, 0, 0); done = 1; }
+        if (!done && !strncmp(act, "track:", 6)) {
+            if (!strcmp(act + 6, "on")) { script_add(ms, 24, 1, 0); done = 1; }
+            else if (!strcmp(act + 6, "off")) { script_add(ms, 24, 0, 0); done = 1; }
+            else logmsg("script: unknown track '%s'\n", act + 6);
+        }
+        if (!done && !strncmp(act, "meng:", 5)) {   /* meng:VA-VCF|SIXOP|VA|WAVESHAPE|WAVETABLE|CHORD|STRING|TERRAIN */
+            for (int s = 0; s < MACRO_NENGINES && !done; s++)
+                if (!strcmp(act + 5, macro_engine_short(s)) || !strcmp(act + 5, macro_engine_name(s))) { script_add(ms, 25, s, 0); done = 1; }
+            if (!done) logmsg("script: unknown engine '%s'\n", act + 5);
+        }
+        if (!done && !strncmp(act, "glitch:", 7)) {   /* v25: glitch:N (0..100, the MIX GLITCH knob's amount) */
+            int v = atoi(act + 7);
+            if (v < 0) v = 0;
+            if (v > 100) v = 100;
+            script_add(ms, 27, v, 0); done = 1;
+        }
+        if (!done && !strcmp(act, "glitchlog")) { script_add(ms, 28, 0, 0); done = 1; }   /* v25: log the GLITCH counts by type */
+        if (!done && !strncmp(act, "hooklevel:", 10)) {   /* v26: hooklevel:N (0..100, the MIX HOOK track's level) */
+            int v = atoi(act + 10);
+            if (v < 0) v = 0;
+            if (v > 100) v = 100;
+            script_add(ms, 29, v, 0); done = 1;
+        }
+        if (!done && !strncmp(act, "hookmute:", 9)) {   /* v26: hookmute:on/off (the MIX HOOK track's K4) */
+            if (!strcmp(act + 9, "on")) { script_add(ms, 30, 1, 0); done = 1; }
+            else if (!strcmp(act + 9, "off")) { script_add(ms, 30, 0, 0); done = 1; }
+            else logmsg("script: unknown hookmute '%s'\n", act + 9);
+        }
+        if (!done && !strncmp(act, "hookvoice:", 10)) {   /* v26: hookvoice:NAME (sets the firmware's voice index — the MIX K3 path, applied by hooks_voice_poll) */
+            for (int v = 0; v < HOOK_DX7_NVOICES && !done; v++)
+                if (!strcmp(act + 10, hook_dx7_names[v])) { script_add(ms, 31, v, 0); done = 1; }
+            if (!done) logmsg("script: unknown hookvoice '%s'\n", act + 10);
+        }
+        if (!done && !strcmp(act, "hooklog")) { script_add(ms, 32, 0, 0); done = 1; }   /* v26: log the HOOK track's state */
+        if (!done && !strncmp(act, "timeout:", 8)) {   /* v27: timeout:N (0..5 — OFF/30s/60s/2min/5min/10min, the idle-timeout knob; v28: the knob lives on GLOBAL K1, the script path is unchanged) */
+            int v = atoi(act + 8);
+            if (v < 0) v = 0;
+            if (v > IDLE_TIMEOUT_NSTEPS - 1) v = IDLE_TIMEOUT_NSTEPS - 1;
+            script_add(ms, 33, v, 0); done = 1;
+        }
+        if (!done && !strncmp(act, "warp:", 5)) {   /* v28: warp:N (0..100, the GLOBAL K4 WARP amount) */
+            int v = atoi(act + 5);
+            if (v < 0) v = 0;
+            if (v > 100) v = 100;
+            script_add(ms, 34, v, 0); done = 1;
+        }
+        if (!done && !strcmp(act, "warplog")) {   /* v28: warplog */
+            script_add(ms, 35, 0, 0); done = 1;
+        }
+        if (!done && !strncmp(act, "roll:", 5)) {   /* v28: roll:N (1..6, the DICE full re-roll to a fixed face) */
+            int v = atoi(act + 5);
+            if (v < 1) v = 1;
+            if (v > 6) v = 6;
+            script_add(ms, 36, v, 0); done = 1;
+        }
+        if (!done && !strncmp(act, "reverb:", 7)) {   /* v29: reverb:N (0..100, the BUILD K4 REVERB amount) */
+            int v = atoi(act + 7);
+            if (v < 0) v = 0;
+            if (v > 100) v = 100;
+            script_add(ms, 37, v, 0); done = 1;
+        }
+        if (!done && !strcmp(act, "reverblog")) {   /* v29: reverblog */
+            script_add(ms, 38, 0, 0); done = 1;
+        }
+        if (!done && !strncmp(act, "sides:", 6)) {   /* v29e: sides:N (the DICE SIDES, by value) */
+            script_add(ms, 39, atoi(act + 6), 0); done = 1;
+        }
         if (!done && !strncmp(act, "rotate:", 7)) {   /* v18: rotate:on/off/toggle */
             if (!strcmp(act + 7, "on")) { script_add(ms, 16, 1, 0); done = 1; }
             else if (!strcmp(act + 7, "off")) { script_add(ms, 16, 0, 0); done = 1; }
@@ -10424,6 +20695,7 @@ static void script_parse(const char *s)
     free(copy);
     /* insertion order is fine: events are applied in file order per ms */
 }
+void audio_reset_manual(void);   /* v39: part_main.c — the watcher's manual reset (script "areset") */
 static void script_apply(uint32_t ms)
 {
     for (int i = 0; i < n_script_evs; i++) {
@@ -10438,7 +20710,7 @@ static void script_apply(uint32_t ms)
         case 1: panel_release_button(script_evs[i].a); break;
         case 2: panel_press_key(script_evs[i].a, script_evs[i].b); break;
         case 3: panel_release_key(script_evs[i].a); break;
-        case 4: if (script_evs[i].a == E_SELECT) { if (!hostpage_select_enc(script_evs[i].b)) panel_enc(E_SELECT, script_evs[i].b); } else panel_enc(script_evs[i].a, script_evs[i].b); break;   /* v15: SELECT turns go through GLOBAL -> VIS -> HOOKS (fall through when not consumed — a swallowed turn would strand the page) */
+        case 4: if (script_evs[i].a == E_SELECT) { if (!hostpage_select_enc(script_evs[i].b)) panel_enc(E_SELECT, script_evs[i].b); } else panel_enc(script_evs[i].a, script_evs[i].b); break;   /* v15: SELECT turns go through GLOBAL -> VIS -> HOOKS -> CALIB -> MACRO -> DICE (fall through when not consumed — a swallowed turn would strand the page) */
         case 13: vis_ppm_write(); break;   /* v14: script "ppm" */
         case 5: panel_master(script_evs[i].a); break;
         case 6: live_press(script_evs[i].a, script_evs[i].a == 0 ? live_cursor : script_evs[i].a); break;
@@ -10446,8 +20718,8 @@ static void script_apply(uint32_t ms)
         case 8: live_cursor_move(script_evs[i].a, script_evs[i].b); break;
         case 9: live_mode = live_mode == LIVE_GRID ? LIVE_MACRO : LIVE_GRID; live_dirty = 1; break;
         case 10: panel_press_button(B_FX); sched_release_button(B_FX, ms + 50); break;
-        case 11: knob_select_prev(); break;   /* v13: script "l2" */
-        case 12: knob_select_next(); break;   /* v13: script "r2" */
+        case 11: knob_select_prev(); break;   /* v13: script "l2"; max2framesfix: no form first refusal — FN cycles the form */
+        case 12: knob_select_next(); break;   /* v13: script "r2"; max2framesfix: no form first refusal — FN cycles the form */
         case 14: vis_mode_cycle(); break;   /* v14: script "vmode" */
         case 15: hook_select(script_evs[i].a); hooks_rotate_auto = 0; break;   /* v15: script "hook:NAME" (a manual pick, not a rotation pick) */
         case 16: if (script_evs[i].a == 2) hooks_rotate_toggle(); else hooks_rotate_set(script_evs[i].a); break;   /* v18: script "rotate:on/off/toggle" */
@@ -10455,6 +20727,49 @@ static void script_apply(uint32_t ms)
         case 18: ev_key(script_evs[i].a, 1); break;   /* v20: evdev key press (start/select; v21: gstart/gselect/gmenu/gl3/gr3 too) */
         case 19: ev_key(script_evs[i].a, 0); break;   /* v20: evdev key release */
         case 20: hook_dx7_set(script_evs[i].a); break;   /* v22: script "voice:NAME" */
+        case 21: macro_open(); break;   /* v24-p1: script "macro" */
+        case 22: dice_open(); break;   /* v24-p1: script "dice" */
+        case 23: macro_roll_dice(); break;   /* v24-p1: script "roll" */
+        case 24: macro_track_set(script_evs[i].a); break;   /* v24-p1: script "track:on/off" */
+        case 25: macro_script_engine_idx(script_evs[i].a); break;   /* v24-p1: script "meng:NAME" */
+        case 26: genre_select(script_evs[i].a); break;   /* v24: script "genre:NAME" (selects + applies, as on the page) */
+        case 29: ps_hook_level(script_evs[i].a); break;   /* v26: script "hooklevel:N" (the MIX HOOK track's level, 0..100) */
+        case 30: ps_hook_mute(script_evs[i].a); break;   /* v26: script "hookmute:on/off" (the MIX HOOK track's K4) */
+        case 31: ps_hook_voice(script_evs[i].a); break;   /* v26: script "hookvoice:NAME" (the firmware's voice index — hooks_voice_poll applies it) */
+        case 32: logmsg("hooktrk: level=%d mute=%d voice=%s meter=%.2f hook=%s\n", ps_hook_level_now(), ps_hook_mute_now(), hook_dx7_names[hook_dx7_voice], ps_hook_meter_now(), hook_name(hook_sel)); break;   /* v26: script "hooklog" */
+        case 33: idle_timeout_set_idx(script_evs[i].a); break;   /* v27: script "timeout:N" (the idle timeout step index) */
+        case 34: ps_warp_amt(script_evs[i].a); break;   /* v28: script "warp:N" (the WARP amount) */
+        case 35: logmsg("warp: amt=%d chop=%u rev=%u stut=%u\n", ps_warp_amt_now(), ps_warp_count(0), ps_warp_count(1), ps_warp_count(2)); break;   /* v28: script "warplog" */
+        case 36: macro_roll_face(script_evs[i].a); break;   /* v28: script "roll:N" (roll to face N) */
+        case 37: ps_reverb_amt(script_evs[i].a); break;   /* v29: script "reverb:N" (the REVERB amount) */
+        case 38: logmsg("reverb: amt=%d\n", ps_reverb_amt_now()); break;   /* v29: script "reverblog" */
+        case 39: dice_sides_script(script_evs[i].a); break;   /* v29e: script "sides:N" (the DICE SIDES) */
+        case 40: vis_cycle_toggle(); break;   /* v29e: script "cycle" (toggle VIS CYCLE, for the proof) */
+        case 41: ps_track_engine(script_evs[i].a, script_evs[i].b); break;   /* v30: script "teng:PART:IDX" */
+        case 42: logmsg("teng: KICK=%s BASS=%s PERC=%s LINE=%s EVENTS=%s ATMOS=%s (snd %d %d %d %d %d %d)\n",
+                        ps_track_engine_name(0, ps_track_engine_now(0)), ps_track_engine_name(1, ps_track_engine_now(1)),
+                        ps_track_engine_name(2, ps_track_engine_now(2)), ps_track_engine_name(3, ps_track_engine_now(3)),
+                        ps_track_engine_name(4, ps_track_engine_now(4)), ps_track_engine_name(5, ps_track_engine_now(5)),
+                        ps_track_snd(0), ps_track_snd(1), ps_track_snd(2), ps_track_snd(3), ps_track_snd(4), ps_track_snd(5)); break;   /* v30: script "tenglog" */
+        case 43: ps_perf(script_evs[i].a); break;   /* v30: script "perf:N" */
+        case 44: logmsg("perf: mode=%d shedding=%d\n", ps_perf_now(), ps_shedding()); break;   /* v30: script "perflog" */
+        case 45: r36s_theme_set(script_evs[i].a); break;   /* v32: script "theme:N" */
+        case 46: { ps_grammar_t gg; ps_grammar_get(&gg);
+                   logmsg("grm: on=%d swing=%d drumw=%d poly=%d open=%d hatp=%d kick=%04x hat=%04x clap=%04x bass=%04x hits K%u B%u P%u E%u T%u L%u\n",
+                          gg.on, gg.swing, gg.drum_w, gg.poly, gg.open, gg.hat_prob,
+                          gg.kick_mask, gg.hat_mask, gg.clap_mask, gg.bass_mask,
+                          ps_ui.hits[HIT_KICK], ps_ui.hits[HIT_BASS], ps_ui.hits[HIT_PERC],
+                          ps_ui.hits[HIT_EVENT], ps_ui.hits[HIT_THROW], ps_ui.hits[HIT_LINE]); } break;   /* v36: script "grmlog" */
+        case 47: ps_fault_plate_nan(); logmsg("fault: one NaN armed for the plate input\n"); break;   /* v39: script "fault" */
+        case 48: audio_reset_manual(); break;   /* v39: script "areset" */
+        case 49: tess_open(); break;   /* max2: script "tess" */
+        case 50: tess_set_xy(script_evs[i].a, script_evs[i].b); break;   /* max2: script "tessxy:X:Y" */
+        case 51: tess_set_wz(script_evs[i].a, script_evs[i].b); break;   /* max2: script "tesswz:W:Z" */
+        case 52: ev_abs(ABS_RX, script_evs[i].a > 0 ? 25000 : -25000); break;   /* max2vstep: script "rsx:DIR" deflect */
+        case 54: scope_open(); break;   /* wf11: script "scope" */
+        case 53: ev_abs(ABS_RX, 0); break;   /* max2vstep: script "rsx:DIR" centre */
+        case 27: ps_glitch(script_evs[i].a); break;   /* v25: script "glitch:N" (the MIX GLITCH knob's amount, 0..100) */
+        case 28: { int c0 = 0, c1 = 0, c2 = 0; r36s_expect("glitch_chop", &c0); r36s_expect("glitch_rev", &c1); r36s_expect("glitch_stut", &c2); logmsg("glitch: counts CHOP %d REVERSE %d STUTTER %d (amount %d)\n", c0, c1, c2, ps_glitch_now()); break; }   /* v25: script "glitchlog" */
         }
         script_evs[i].ms = 0xFFFFFFFFu;   /* v14: fired — never re-fire on a later pass */
     }
@@ -10466,6 +20781,251 @@ static void script_apply(uint32_t ms)
  * ALSA buffer is a jitter cushion, not the clock). If the engine ever
  * renders slower than realtime, the buffer drains and xruns appear —
  * the drift log shows it (block render us vs the 5805 us budget). */
+/* ------------------------------------------------ max2flow: the ring --- */
+/* max2flow (2026-12-13): THE DECOUPLING. Ian's device log from the
+ * diag build convicted the old shape with numbers: the loop
+ * rendered one block and wrote it with a BLOCKING alsa_write(), so
+ * the device paced every turn of the loop. On his Max2 (libasound
+ * "default" on dArkOS: period 4096, buffer 65536 frames — a ~1.49 s
+ * device buffer) the write's max was 525–543 ms in EVERY 5 s phase
+ * window and the audio phase max matched it; late windows rendered
+ * only 247–349 blocks per 5 s instead of ~860. The picture, the
+ * input and the present all waited inside that write: the staccato
+ * pause, roughly every half second. (The same log cleared the
+ * render, 0.03–4.66 ms max, and the logger's fsync, 2.4–6.5 ms.)
+ *
+ * The fix: the loop renders into this ring and NEVER waits on the
+ * device. A drain at the top of every turn, and again right after
+ * each render, offers the ring to alsa_write_nb(), which takes
+ * what the device accepts right now and returns. When the device
+ * accepts nothing for half a second — the dArkOS gulp — the ring
+ * fills, the render frontier reaches the pace gate and rendering
+ * pauses, but the loop keeps turning and the present keeps its
+ * own 33 ms cadence. The samples are bit-for-bit the ones the old
+ * loop wrote; only their delivery changed.
+ *
+ * Size: 8192 stereo frames ≈ 186 ms at 44.1 kHz. The interruptions
+ * it absorbs are loop-side: another process preempting us, a
+ * present spike (worst measured on device: ~33 ms), an fsync tail
+ * (worst measured: 6.5 ms) — tens of ms, so 186 ms is several
+ * times the worst of them, with the device's own buffer behind
+ * it. It is NOT sized to fill that 1.49 s buffer: latency stays
+ * bounded by the pace gate exactly as before, because the
+ * frontier (rendered minus wall) counts every rendered sample
+ * wherever it sits — ring or device — and never passes 500 ms.
+ * Underrun: if the ring runs dry while the device is hungry the
+ * stream underruns exactly as it did before (ALSA counts the
+ * xrun, prepares, carries on). aring_starve counts those turns
+ * (libasound path: state RUNNING with a period of room and an
+ * empty ring) and the phase line reports the ring's high-water
+ * mark per window, so a starving ring shows in the log instead
+ * of going silent.
+ *
+ * darkos510 (this branch): the drain moved to a dedicated
+ * writer thread — see the writer block below. On the dArkOS
+ * 5.10 chain the nb call itself turned out to hide a ~530 ms
+ * snd_pcm_prepare after every xrun (DIAGNOSIS-510-AUDIO), so
+ * "never waits" had to become "never waits, and never even
+ * calls": the loop only produces into the ring now. */
+#define ARING_FRAMES 8192u
+static int16_t aring[ARING_FRAMES * 2u];
+/* darkos510: the ring is now a true single-producer/single-
+ * consumer handoff. The main loop produces (audio_ring_push);
+ * the writer thread consumes (audio_ring_drain). aring_wr is
+ * written only by the producer, aring_rd only by the consumer;
+ * aring_level_frames is the handshake both sides update — the
+ * producer adds with release ordering AFTER writing the
+ * samples, the consumer loads it with acquire ordering BEFORE
+ * reading them and subtracts with release ordering after
+ * consuming, so a sample is never visible before it is written
+ * nor a slot reused before it was read. aring_high_frames and
+ * aring_dropped stay plain: only the main loop touches them
+ * (push + the phase line). aring_starve is bumped by the writer
+ * and read by the phase line; atomic, like the rest of the
+ * handoff. */
+static _Atomic uint32_t aring_rd, aring_wr;   /* frame indices, mod ARING_FRAMES */
+static _Atomic uint32_t aring_level_frames;   /* frames currently held */
+static uint32_t aring_high_frames;         /* high-water mark, per phase window */
+static _Atomic uint32_t aring_starve;      /* drains that found a hungry device, empty ring */
+static uint32_t aring_dropped;             /* frames a push had to drop (the gate prevents it; counted) */
+
+static uint32_t audio_ring_free(void) { return ARING_FRAMES - atomic_load_explicit(&aring_level_frames, memory_order_acquire); }
+
+static void audio_ring_push(const int16_t *s, uint32_t frames)
+{
+    if (frames > audio_ring_free()) {
+        /* the render gate sizes its blocks to the free space, so
+         * this is a safety net, not a policy — but if it ever
+         * fires it must not go unrecorded */
+        static int dropped_logged;
+        aring_dropped += frames - audio_ring_free();
+        frames = audio_ring_free();
+        if (!dropped_logged) {
+            dropped_logged = 1;
+            logmsg("audio: ring full — a push had to drop frame(s) (the render gate should have prevented this)\n");
+        }
+    }
+    uint32_t wr = atomic_load_explicit(&aring_wr, memory_order_relaxed);
+    for (uint32_t i = 0; i < frames; i++) {
+        aring[wr * 2u] = s[i * 2u];
+        aring[wr * 2u + 1u] = s[i * 2u + 1u];
+        wr = (wr + 1u) % ARING_FRAMES;
+    }
+    atomic_store_explicit(&aring_wr, wr, memory_order_relaxed);
+    /* release: the samples above must be visible to the writer
+     * before the level that vouches for them is */
+    uint32_t lvl = atomic_fetch_add_explicit(&aring_level_frames, frames, memory_order_release) + frames;
+    if (lvl > aring_high_frames) aring_high_frames = lvl;
+}
+
+/* Offer the ring to the device: the longest contiguous run, then
+ * the wrapped remainder, until it stops accepting. Never blocks
+ * (alsa_write_nb makes one attempt per call).
+ * darkos510: this runs ONLY on the writer thread — it is the one
+ * place the ring meets the device — and returns the frames the
+ * device took. Its starve check's "a period of room" uses the
+ * period the chain actually granted (alsa_period_frames,
+ * published by alsa_lib_setup; 4096 until the first grant). The
+ * writer also publishes the stream state/avail snapshots here,
+ * at both exits: the main loop's log lines read those, never
+ * the device. */
+static _Atomic int pcm_state_pub;      /* writer -> main: last seen snd_pcm_state */
+static _Atomic long pcm_avail_pub;     /* writer -> main: last seen snd_pcm_avail */
+static uint32_t audio_ring_drain(void)
+{
+    uint32_t level = atomic_load_explicit(&aring_level_frames, memory_order_acquire);
+    if (level == 0) {
+        if (libpcm) {
+            /* darkos510: the writer polls ~1 kHz, far faster
+             * than the loop turns that used to make this call,
+             * so the state/avail query — and the starve count
+             * it feeds — is throttled to ~4 ms: the counter
+             * keeps roughly its old per-turn meaning, the
+             * snapshots stay fresh, and the idle writer is not
+             * a syscall mill. */
+            static uint64_t last_q_ns;
+            uint64_t qn = mono_ns();
+            if (qn - last_q_ns >= 4000000ull) {
+                last_q_ns = qn;
+                int st = (int)snd_pcm_state(libpcm);
+                long av = (long)snd_pcm_avail(libpcm);
+                atomic_store_explicit(&pcm_state_pub, st, memory_order_relaxed);
+                atomic_store_explicit(&pcm_avail_pub, av, memory_order_relaxed);
+                uint32_t per = alsa_period_frames ? alsa_period_frames : 4096u;
+                if (st == SND_PCM_STATE_RUNNING && av >= (long)per)
+                    atomic_fetch_add_explicit(&aring_starve, 1, memory_order_relaxed);
+            }
+        }
+        return 0;
+    }
+    uint32_t taken = 0;
+    while (level > 0) {
+        uint32_t rd = atomic_load_explicit(&aring_rd, memory_order_relaxed);
+        uint32_t run = ARING_FRAMES - rd;
+        if (run > level) run = level;
+        uint32_t n = alsa_write_nb(aring + (size_t)rd * 2u, run);
+        if (n == 0) break;
+        atomic_store_explicit(&aring_rd, (rd + n) % ARING_FRAMES, memory_order_relaxed);
+        /* release: the reads above complete before the space is
+         * handed back to the producer */
+        atomic_fetch_sub_explicit(&aring_level_frames, n, memory_order_release);
+        taken += n;
+        level -= n;
+    }
+    if (libpcm) {
+        atomic_store_explicit(&pcm_state_pub, (int)snd_pcm_state(libpcm), memory_order_relaxed);
+        atomic_store_explicit(&pcm_avail_pub, (long)snd_pcm_avail(libpcm), memory_order_relaxed);
+    }
+    return taken;
+}
+
+/* ------------------------------------------------ darkos510: the writer thread --- */
+/* DIAGNOSIS-510-AUDIO §7, implemented. On the dArkOS 5.10 chain
+ * an xrun's snd_pcm_prepare() costs ~530 ms inside the PipeWire
+ * ALSA plugin — and pre-darkos510 it ran inside alsa_write_nb()
+ * on the MAIN loop, so every underrun froze the picture, the
+ * input and the present for half a second (Ian's log: write max
+ * 510–543 ms in every window, 73–200 blocks per 5 s instead of
+ * ~860; a self-sustaining spiral — prepare stalls the loop, the
+ * device drains, the next write underruns, prepare again).
+ *
+ * The structural fix: the PCM device has exactly ONE owner — a
+ * dedicated writer thread. It alone calls the device functions:
+ * snd_pcm_writei (via alsa_write_nb), snd_pcm_prepare (via the
+ * timed helpers), snd_pcm_drop, snd_pcm_close and alsa_open on
+ * a reopen, and the state/avail queries whose snapshots it
+ * publishes above. The main loop renders into the ring and
+ * NEVER calls a device function; a 530 ms prepare now stalls
+ * only the writer, while the frame, the input and the present
+ * keep the loop's own cadence. (The pace gate still bounds
+ * latency at 500 ms: if the writer is stalled long enough the
+ * frontier fills and rendering pauses — but the loop keeps
+ * turning, which is the whole point.) The two exceptions are
+ * setup and teardown, both single-threaded moments: the initial
+ * alsa_open before the writer starts, and the final close
+ * after it has been joined.
+ *
+ * The watcher keeps its brain on the main loop (it reasons in
+ * rendered block time); only its hands moved: a step-3 stream
+ * reset is now a REQUEST (pcm_reset_req) the writer executes,
+ * and the play-toggle prime is a request (pcm_prime_req) the
+ * same way. pcm_resets_done / pcm_primes_done count executions
+ * on the writer, so the handoff itself is observable.
+ *
+ * logmsg is called from both threads now. Each logmsg emits a
+ * line with a single vfprintf per stream, and glibc serialises
+ * stdio calls per stream, so lines from the two threads may
+ * interleave in ORDER but never mid-line; the fsync still
+ * lands every line on the card. (The crash handler never calls
+ * logmsg — it writes with write() — so no handler path can
+ * wait on the logger.)
+ *
+ * If pthread_create ever fails, pcm_writer_fallback makes the
+ * main loop drain the ring itself, exactly as pre-darkos510 —
+ * degraded, never silent. */
+static pthread_t pcm_thread;
+static int pcm_thread_started;
+static int pcm_writer_fallback;            /* thread failed to start: main drains */
+static _Atomic int pcm_thread_run;         /* 1 while the writer should keep going */
+static _Atomic int pcm_reset_req;          /* main -> writer: watcher step 3 */
+static _Atomic int pcm_prime_req;          /* main -> writer: play-toggle prime */
+static _Atomic uint32_t pcm_resets_done;   /* writer: stream resets executed */
+static _Atomic uint32_t pcm_primes_done;   /* writer: primes executed */
+static void pcm_do_stream_reset(void);     /* defined with the writer, below */
+static void pcm_do_prime(void);
+
+/* max2flow proof: WARP_PRESENT_DUMP=<dir> writes every frame the
+ * present gate actually presents to <dir>/present-%04d.ppm — the
+ * composed frame640, exactly what fb_present() just showed. Env-
+ * gated, in the WARP_PRESENT_BENCH tradition: unset, it costs one
+ * cached check per present. It exists so a scripted run can prove
+ * the gate presents an animation (the dice tumble) frame by
+ * frame; the still-frame proofs never could (DICE-TRACE §3). */
+static void present_dump_hook(void)
+{
+    static int dir_checked, enabled, n;
+    static char dir[512];
+    if (!dir_checked) {
+        dir_checked = 1;
+        const char *d = getenv("WARP_PRESENT_DUMP");
+        if (d && d[0]) { snprintf(dir, sizeof dir, "%s", d); enabled = 1; }
+    }
+    if (!enabled) return;
+    char path[600];
+    snprintf(path, sizeof path, "%s/present-%04d.ppm", dir, ++n);
+    FILE *f = fopen(path, "wb");
+    if (!f) { enabled = 0; return; }
+    fprintf(f, "P6\n640 480\n255\n");
+    for (int i = 0; i < 640 * 480; i++) {
+        uint16_t px = frame640[i];
+        uint8_t rgb[3] = { (uint8_t)(((px >> 11) & 31) * 255 / 31),
+                           (uint8_t)(((px >> 5) & 63) * 255 / 63),
+                           (uint8_t)((px & 31) * 255 / 31) };
+        fwrite(rgb, 1, 3, f);
+    }
+    fclose(f);
+}
+
 #define PRIME_MS 250u
 static uint32_t audio_prime(int16_t *abuf)
 {
@@ -10474,14 +21034,26 @@ static uint32_t audio_prime(int16_t *abuf)
     while (ms < (double)PRIME_MS) {
         uint32_t got = native_render(abuf);
         gain_apply(abuf, got);
-        alsa_write(abuf, got);
+        /* max2flow: prime through the ring, like the loop. The old
+         * prime blocking-wrote each block; now the ring fills and
+         * the drain takes what the device accepts. If the ring
+         * fills first (a device that accepts nothing yet), priming
+         * stops early and the loop tops it up — the returned ms is
+         * what was actually rendered, as the frontier expects. */
+        audio_ring_push(abuf, got);
+        /* darkos510: no drain call here — the writer thread
+         * (started before prime) drains concurrently; only the
+         * fallback (its start failed) drains on the main loop,
+         * as pre-darkos510. */
+        if (pcm_writer_fallback) audio_ring_drain();
         total_output_frames += got;
         ms += (double)got * 1000.0 / 44100.0;
         pump_releases((uint32_t)ms);
+        if (audio_ring_free() < (uint32_t)APP_BLOCK) break;
     }
-    logmsg("audio: primed %u ms (%llu frames)\n", PRIME_MS,
+    logmsg("audio: primed %.0f ms (%llu frames)\n", ms,
            (unsigned long long)total_audio_frames);
-    return PRIME_MS;
+    return (uint32_t)ms;
 }
 
 /* v13: AUTO PLAY on by default. The firmware's DJ mode (AUTO page
@@ -10528,6 +21100,326 @@ static void maybe_autoplay_default(void)
     }
 }
 
+/* --------------------------------------------------- v39: the audio watcher --- */
+/* AUDIO-BUG-DIAGNOSIS §5, implemented. The engine-side half lives
+ * in psy.c: the plate's input and output are sanitised sample by
+ * sample, a per-block canary resets the plate in place if its wet
+ * peak ever exceeds 4.0, and a finite guard watches the pre-master
+ * mix. This half is the watcher: once per rendered block it reads
+ * the health snapshot (ps_health) and decides whether the output
+ * has died while the parts are still alive.
+ *
+ * The discriminator is pre-plate vs post-master energy: parts
+ * alive + master dead = a downstream fault (plate/limiter/stream);
+ * both dead while playing = an upstream fault (voices/engines).
+ * Composed silences are never "repaired": the watcher only arms
+ * while ps is playing AND not in a GAP (GAP mutes at the master by
+ * design, with the parts still playing into the plate).
+ *
+ * The ladder, in place, sequencer keeps its place:
+ *   step 1 — downstream reset: plate + limiter + master filters
+ *   step 2 — engine reset: + all voices off, echo cleared, the
+ *            bank voices' native state reset (trk_reset_all)
+ *   step 3 — stream reset: snd_pcm_drop + prepare; if the stream
+ *            will not run, close and reopen through alsa_open()
+ * One climb at a time, a 1 s re-check between steps, one climb per
+ * 5 s at most; after 3 climbs inside a minute it stays at the
+ * highest step that worked. Every intervention is logged and
+ * counted; the count shows on the CONTROLS page, which also
+ * carries the manual AUDIO RESET (A). All timing is in rendered
+ * block time (5.805 ms per block), so the headless proofs exercise
+ * exactly the device logic. */
+#define AW_BLOCK_MS 5.805f
+static uint32_t aw_resets;            /* interventions this run (CONTROLS shows it) */
+static float aw_sil_ms;               /* continuous post-master silence while playing */
+static int aw_pre_alive;              /* pre-plate energy seen inside this silence */
+static int aw_pending;                /* ladder step awaiting its re-check (0 = none) */
+static float aw_wait_ms;              /* time left on the re-check */
+static float aw_cool_ms;              /* rate-limit cooldown */
+static float aw_win_ms;               /* the rolling one-minute window */
+static int aw_win_climbs;             /* climbs inside the window */
+static int aw_hold_step;              /* highest step that restored output */
+static uint32_t aw_last_plate;        /* ps_health snapshots */
+static uint32_t aw_last_trips;
+static uint32_t aw_last_trips_logged;
+static int aw_last_toggles;
+static uint32_t aw_last_xruns;
+static uint64_t aw_last_rus;
+static uint32_t aw_last_rblocks;
+static int aw_over_blocks;            /* consecutive over-budget blocks */
+static double aw_block_us;            /* last measured average block render us */
+
+int audio_resets_total(void) { return (int)aw_resets; }
+
+static const char *aw_pcm_state_name(int st)
+{
+    switch (st) {
+    case 0: return "OPEN"; case 1: return "SETUP"; case 2: return "PREPARED";
+    case 3: return "RUNNING"; case 4: return "XRUN"; case 5: return "DRAINING";
+    case 6: return "PAUSED"; case 7: return "SUSPENDED"; case 8: return "DISCONNECTED";
+    default: return "?";
+    }
+}
+
+static void aw_stream_reset(void)
+{
+    if (!libpcm) { logmsg("audio: watcher stream reset — no libasound stream live, nothing to reset\n"); return; }
+    /* darkos510: the reset EXECUTES on the writer thread
+     * (pcm_do_stream_reset, below) — drop, prepare and any
+     * close/reopen are device calls, and the device has one
+     * owner. The watcher's decision is made here; the request
+     * is a single atomic store, so this call never waits on
+     * the chain. If the writer failed to start, the main loop
+     * IS the device owner (fallback) and executes it directly. */
+    if (pcm_writer_fallback) { pcm_do_stream_reset(); return; }
+    atomic_store_explicit(&pcm_reset_req, 1, memory_order_release);
+    logmsg("audio: watcher stream reset — handed to the writer thread\n");
+}
+
+static void aw_do_step(int step, const char *why)
+{
+    if (step < 1) step = 1;
+    if (step > 3) step = 3;
+    if (step == 1) ps_master_reset();
+    else if (step == 2) { ps_engine_reset(); trk_reset_all(); }
+    else aw_stream_reset();
+    aw_resets++;
+    aw_pending = step;
+    aw_wait_ms = 1000.0f;
+    aw_cool_ms = 5000.0f;
+    aw_win_climbs++;
+    logmsg("audio: WATCHER step %d (%s) — %s — resets: %u\n", step,
+           step == 1 ? "downstream reset: plate + limiter + master filters" :
+           step == 2 ? "engine reset: voices off, echo cleared, bank state reset" :
+                       "stream reset: drop + prepare (reopen if it will not run)",
+           why, aw_resets);
+}
+
+/* The CONTROLS page's AUDIO RESET (and the script "areset"): step 1
+ * now; if the silence persists the ladder escalates by itself. */
+void audio_reset_manual(void)
+{
+    aw_do_step(1, "manual AUDIO RESET");
+}
+
+static float aw_wet_max;             /* the highest healthy wet peak seen (canary headroom evidence) */
+static void audio_watch_poll(int interactive)
+{
+    ps_health_t h;
+    ps_health(&h);
+    if (h.wet_peak > aw_wet_max && h.wet_peak < 90.0f) {
+        aw_wet_max = h.wet_peak;
+        logmsg("audio: plate wet peak max now %.3f (canary bound 32)\n", (double)aw_wet_max);
+    }
+    /* the plate canary fired inside ps_render — say so */
+    if (h.plate_resets != aw_last_plate) {
+        aw_last_plate = h.plate_resets;
+        logmsg("audio: plate poisoned — canary reset the plate in place (plate reset #%u, guard trips %u)\n",
+               h.plate_resets, h.guard_trips);
+    }
+    if (h.guard_trips != aw_last_trips) {
+        aw_last_trips = h.guard_trips;
+        if (h.guard_trips - aw_last_trips_logged >= 256) {
+            aw_last_trips_logged = h.guard_trips;
+            logmsg("audio: finite guard has substituted %u non-finite sample(s) so far\n", h.guard_trips);
+        }
+    }
+    /* per-block render time, from the drift counters (they reset
+     * every 5 s in the interactive loop — a backwards delta just
+     * re-snapshots) */
+    if (render_blocks >= aw_last_rblocks && render_blocks != aw_last_rblocks) {
+        aw_block_us = (double)(render_us_total - aw_last_rus) / (double)(render_blocks - aw_last_rblocks);
+        aw_last_rus = render_us_total;
+        aw_last_rblocks = render_blocks;
+    }
+    /* Bug-1 toggle diagnostics (diagnosis §5.4): every play toggle
+     * logs the stream's state, so one device occurrence settles
+     * PipeWire-vs-CPU. Healthy starts also prime the stream. */
+    {
+        int tg = ps_play_toggles();
+        if (tg != aw_last_toggles) {
+            aw_last_toggles = tg;
+            if (libpcm) {
+                /* darkos510: state/avail are the writer thread's
+                 * published snapshots (at most a drain cycle
+                 * stale) — the main loop never queries the
+                 * device. The prime itself is a request the
+                 * writer executes; its result line is logged
+                 * there, by the writer. */
+                int st = atomic_load_explicit(&pcm_state_pub, memory_order_relaxed);
+                long av = atomic_load_explicit(&pcm_avail_pub, memory_order_relaxed);
+                logmsg("audio: play toggle #%d — pcm state %s, avail %ld, xruns %u, block avg %.0f us (budget 5805)\n",
+                       tg, aw_pcm_state_name(st), av, alsa_xruns, aw_block_us);
+                if (h.playing && st != 3 /* RUNNING */) {
+                    if (pcm_writer_fallback) pcm_do_prime();
+                    else atomic_store_explicit(&pcm_prime_req, 1, memory_order_release);
+                }
+            } else {
+                logmsg("audio: play toggle #%d — no libasound stream (state n/a), xruns %u, block avg %.0f us (budget 5805)\n",
+                       tg, alsa_xruns, aw_block_us);
+            }
+        }
+    }
+    /* over-budget tracking for trigger C */
+    if (interactive && libpcm && aw_block_us > 5805.0) aw_over_blocks++;
+    else aw_over_blocks = 0;
+    /* timers */
+    if (aw_cool_ms > 0.0f) aw_cool_ms -= AW_BLOCK_MS;
+    aw_win_ms += AW_BLOCK_MS;
+    if (aw_win_ms >= 60000.0f) { aw_win_ms = 0.0f; aw_win_climbs = 0; }
+    /* silence bookkeeping — never armed over a composed silence */
+    if (!h.playing || h.gap) {
+        aw_sil_ms = 0.0f;
+        aw_pre_alive = 0;
+        aw_pending = 0;
+    } else if (h.post_peak < 0.001f) {   /* below -60 dBFS */
+        aw_sil_ms += AW_BLOCK_MS;
+        if (h.pre_peak >= 0.001f) aw_pre_alive = 1;
+    } else {
+        if (aw_pending) {
+            logmsg("audio: watcher — output restored after step %d (resets: %u)\n", aw_pending, aw_resets);
+            aw_hold_step = aw_pending;
+            aw_pending = 0;
+            aw_win_climbs = 0;
+        }
+        aw_sil_ms = 0.0f;
+        aw_pre_alive = 0;
+    }
+    /* a pending step's re-check: still silent -> climb */
+    if (aw_pending && h.playing && !h.gap) {
+        aw_wait_ms -= AW_BLOCK_MS;
+        if (aw_wait_ms <= 0.0f) {
+            int next = aw_pending + 1;
+            if (aw_win_climbs >= 3) {
+                logmsg("audio: watcher — 3 climbs inside a minute; staying at step %d (the highest that worked)\n",
+                       aw_hold_step ? aw_hold_step : 3);
+                aw_do_step(aw_hold_step ? aw_hold_step : 3, "rate limit: holding the working step");
+            } else if (next <= 3) {
+                aw_do_step(next, "still silent after the previous step");
+            } else {
+                aw_do_step(3, "still silent at the top of the ladder");
+            }
+        }
+        return;   /* one climb at a time */
+    }
+    if (aw_cool_ms > 0.0f) { aw_last_xruns = alsa_xruns; return; }
+    /* triggers */
+    if (h.playing && !h.gap && aw_sil_ms > 1500.0f && aw_pre_alive) {
+        int step = aw_win_climbs >= 3 && aw_hold_step ? aw_hold_step : 1;
+        aw_do_step(step, "output dead >1.5 s while the parts are alive (downstream fault)");
+    } else if (h.playing && !h.gap && aw_sil_ms > 3000.0f && !aw_pre_alive) {
+        int step = aw_win_climbs >= 3 && aw_hold_step ? aw_hold_step : 2;
+        aw_do_step(step, "output and parts both dead >3 s while playing (upstream fault)");
+    } else if (interactive && libpcm && aw_over_blocks >= 3 && alsa_xruns > aw_last_xruns) {
+        aw_do_step(3, "3+ consecutive over-budget blocks with xruns climbing");
+        aw_over_blocks = 0;
+    }
+    aw_last_xruns = alsa_xruns;
+}
+
+/* darkos510: the writer thread's hands. pcm_do_stream_reset is
+ * the old aw_stream_reset body, unchanged in behaviour (drop +
+ * prepare; close + reopen if the stream will not run) — it just
+ * runs here, on the device's one owner, when the watcher asks.
+ * The reopen's alsa_open() probes in forked children from this
+ * thread; the probe parent kills a hung child at its timeout,
+ * so the worst case of a fork racing another thread's libc
+ * locks is one slow probe, retried by the ladder — bounded, and
+ * named here rather than hidden. */
+static void pcm_do_stream_reset(void)
+{
+    if (!libpcm) return;   /* the requester already logged the no-stream case */
+    int st = (int)snd_pcm_state(libpcm);
+    int drc = snd_pcm_drop(libpcm);
+    int prc = alsa_prepare_timed(libpcm);
+    logmsg("audio: watcher stream reset — drop rc=%d, prepare rc=%d (state was %s) (writer thread)\n",
+           drc, prc, aw_pcm_state_name(st));
+    st = (int)snd_pcm_state(libpcm);
+    if (st != 3 /* RUNNING */ && st != 2 /* PREPARED */) {
+        logmsg("audio: watcher stream reset — stream will not run (state %s), closing and reopening (writer thread)\n",
+               aw_pcm_state_name(st));
+        snd_pcm_close(libpcm);
+        libpcm = NULL;
+        if (alsa_open(NULL) != 0)
+            logmsg("audio: watcher stream reset — reopen failed; the engine keeps rendering silently\n");
+    }
+    atomic_fetch_add_explicit(&pcm_resets_done, 1, memory_order_relaxed);
+}
+
+/* darkos510: the play-toggle prime, executed on the writer: if
+ * the stream is not RUNNING, prepare it. The state is re-read
+ * here — the requester's snapshot only decided the request was
+ * worth making. */
+static void pcm_do_prime(void)
+{
+    if (!libpcm) return;
+    int st = (int)snd_pcm_state(libpcm);
+    if (st == 3 /* RUNNING */) return;
+    int prc = alsa_prepare_timed(libpcm);
+    logmsg("audio: start prime — stream was %s, prepare rc=%d (writer thread)\n",
+           aw_pcm_state_name(st), prc);
+    atomic_fetch_add_explicit(&pcm_primes_done, 1, memory_order_relaxed);
+}
+
+/* The writer loop: requests first (a reset can reopen the
+ * stream the drain is about to use), then the drain, then a
+ * 1 ms sleep if nothing moved. The sleep bounds the added
+ * delivery latency at ~1 ms — nothing beside the ring's 186 ms
+ * and the device buffer's own depth. While a device call
+ * stalls (a ~530 ms prepare on the bad chain), this loop is
+ * the only thing that waits. */
+static void *pcm_writer_main(void *arg)
+{
+    (void)arg;
+    while (atomic_load_explicit(&pcm_thread_run, memory_order_acquire)) {
+        int worked = 0;
+        if (atomic_exchange_explicit(&pcm_reset_req, 0, memory_order_acq_rel)) {
+            pcm_do_stream_reset();
+            worked = 1;
+        }
+        if (atomic_exchange_explicit(&pcm_prime_req, 0, memory_order_acq_rel)) {
+            pcm_do_prime();
+            worked = 1;
+        }
+        if (audio_ring_drain() > 0) worked = 1;
+        if (!worked) {
+            struct timespec ts = { 0, 1 * 1000 * 1000 };
+            nanosleep(&ts, NULL);
+        }
+    }
+    return NULL;
+}
+
+static void pcm_writer_start(void)
+{
+    if (pcm_thread_started || pcm_writer_fallback) return;
+    atomic_store_explicit(&pcm_thread_run, 1, memory_order_release);
+    if (pthread_create(&pcm_thread, NULL, pcm_writer_main, NULL) == 0) {
+        pcm_thread_started = 1;
+        logmsg("audio: writer thread started (darkos510: the PCM device has one owner)\n");
+    } else {
+        pcm_writer_fallback = 1;
+        logmsg("audio: writer thread FAILED to start — the main loop drains the ring itself (pre-darkos510 behaviour)\n");
+    }
+}
+
+/* Signal and JOIN — called on the interactive quit path before
+ * the device is closed, so the writer can never be inside a
+ * device call when snd_pcm_close lands, and no thread outlives
+ * the process. The join waits out at most the writer's current
+ * device call (a prepare on the bad chain measured ~530 ms);
+ * it cannot hang on the ring, which the writer only polls. */
+static void pcm_writer_stop(void)
+{
+    if (!pcm_thread_started) return;
+    atomic_store_explicit(&pcm_thread_run, 0, memory_order_release);
+    pthread_join(pcm_thread, NULL);
+    pcm_thread_started = 0;
+    logmsg("audio: writer thread stopped (resets %u, primes %u executed there)\n",
+           atomic_load_explicit(&pcm_resets_done, memory_order_relaxed),
+           atomic_load_explicit(&pcm_primes_done, memory_order_relaxed));
+}
+
 int main(int argc, char **argv)
 {
     const char *wav_path = "out.wav", *ppm_path = "out.ppm";
@@ -10536,6 +21428,8 @@ int main(int argc, char **argv)
     int headless = 0, no_log = 0, test_segfault = 0;
     int no_audio = 0;                /* v12: --no-audio: skip alsa_open entirely (bisect) */
     int master_arg = -1;             /* --master override, -1 = default */
+    int fb_want_w = 0, fb_want_h = 0;   /* max2: --fbsize WxH (the proof's fake panel) */
+    const char *fbppm_path = NULL;      /* max2: --fbppm F (dump the presented frame) */
     long headless_secs = 0;
     char dirbuf[512] = "";
     /* default store/log live beside the binary */
@@ -10553,6 +21447,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--log") && i + 1 < argc) log_path = argv[++i];
         else if (!strcmp(argv[i], "--no-log")) no_log = 1;
         else if (!strcmp(argv[i], "--safe-video")) safe_video = 1;
+        else if (!strcmp(argv[i], "--render640")) warp_render640_set(1);   /* wf12 s5: bench/launch flag for the session-only 640x480 mode */
         else if (!strcmp(argv[i], "--no-audio")) no_audio = 1;
         else if (!strcmp(argv[i], "--test-segfault")) test_segfault = 1;
         else if (!strcmp(argv[i], "--gain") && i + 1 < argc) {
@@ -10568,6 +21463,13 @@ int main(int argc, char **argv)
             else if (!strcmp(t, "auto")) tempo_opt = 0;
             else { fprintf(stderr, "--tempo must be full|tape|auto\n"); return 2; }
         }
+        else if (!strcmp(argv[i], "--fbsize") && i + 1 < argc) {
+            const char *t = argv[++i];
+            fb_want_w = atoi(t);
+            const char *x = strchr(t, 'x');
+            fb_want_h = x ? atoi(x + 1) : 0;
+        }
+        else if (!strcmp(argv[i], "--fbppm") && i + 1 < argc) fbppm_path = argv[++i];
         else if (!strcmp(argv[i], "--master") && i + 1 < argc) {
             master_arg = atoi(argv[++i]);
             if (master_arg < 0 || master_arg > 4096) {
@@ -10592,9 +21494,10 @@ int main(int argc, char **argv)
     /* v14: the script "ppm" action writes <stem>-<n>.ppm from --ppm. */
     vis_ppm_stem = ppm_path;
     /* v15: the WARP splash shows while the logo is up; the hooks are
-     * off until the user picks one on the HOOKS page. */
+     * off until one is picked (max2frames: by script or ROTATE —
+     * the HOOKS page is gone). */
     logmsg("warp: splash on (Indy's WARP logo, 640x480) while the logo is up\n");
-    logmsg("hook: HOOKS page off (GLOBAL -> VIS -> HOOKS); D-pad U/D selects from 24 hooks, full speed\n");
+    logmsg("hook: no HOOKS page (max2frames: removed from the ring); a hook is picked by script or ROTATE from the 25 hooks, full speed\n");
     if (headless) plat_set_virt_clock(1, 0);
     snprintf(store_dir, sizeof store_dir, "%s", dirbuf);
     if (!log_path && !no_log) {
@@ -10645,8 +21548,8 @@ int main(int argc, char **argv)
         *(volatile unsigned char *)0xdead0000UL = 0;
         _exit(42);
     }
-    logmsg("WARP host v23 native starting, pid %d\n", (int)getpid());
-    fprintf(stderr, "WARP host v23 native starting, pid %d\n", (int)getpid());
+    logmsg("WARP host v35 native starting, pid %d\n", (int)getpid());
+    fprintf(stderr, "WARP host v35 native starting, pid %d\n", (int)getpid());
     fflush(stderr);
     /* v18: keep the device awake while the port runs (consoleblank +
      * autosleep off), restored on clean exit. */
@@ -10655,6 +21558,7 @@ int main(int argc, char **argv)
     app_init();
     app_splash();
     app_ui_init();
+    fw_adopt_enable();   /* max2ours: the host renders the firmware's pages from here on (part_fw.c) */
     /* v13: panel master default 4096 (full — the FM-1's MASTER at max).
      * v9 used 768/1023 + 2.0x software gain; native at full master is
      * about as loud without the gain stage (gain now defaults 1.0x).
@@ -10681,7 +21585,13 @@ logmsg("v23: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
     /* v19: MIDI clock out — probe what this device can do, and start
      * the clock (rawmidi if one exists, else midi-clock.bin). */
     midi_probe();
-    logmsg("calib: CALIB page is one SELECT right past HOOKS (GLOBAL -> VIS -> HOOKS -> CALIB)\n");
+    logmsg("calib: CALIB page is one SELECT right past VIS (GLOBAL -> VIS -> CALIB)\n");
+    logmsg("macro: MACRO page is one SELECT right past CALIB, DICE one past MACRO (GLOBAL -> VIS -> CALIB -> MACRO -> DICE)\n");
+    logmsg("genre: GENRE page is one SELECT right past DICE (GLOBAL -> VIS -> CALIB -> MACRO -> DICE -> GENRE); 61 rows (OFF + 60), A toggles GENRE-LOCK\n");
+    genre_boot();   /* v24: re-apply the stored genre (warp.store2), before AUTO PLAY starts */
+    idle_timeout_boot();   /* v27: re-apply the stored idle timeout (warp.store2), before AUTO PLAY starts */
+    dice_sides_boot();   /* v29e: re-apply the stored DICE SIDES (warp.store4) */
+    samples_boot_scan();   /* v35: the SD sample bank (Warp/samples/) — beds + one-shots for the SAMPLER engine */
 
     int16_t *abuf = malloc(APP_BLOCK * 2u * sizeof(int16_t));
     if (!abuf) { fprintf(stderr, "out of memory\n"); return 1; }
@@ -10703,9 +21613,18 @@ logmsg("v23: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
             plat_buttons_sync();   /* v18: apply the true button state now input() has sampled it */
             maybe_autoplay_default();
             vis_poll();   /* v14: a firmware page change closes VIS */
-            hooks_poll();   /* v15: a firmware page change closes HOOKS (and stops the hook) */
+            hooks_poll();   /* v29d: completes the MAIN -> CONTROLS wrap (max2frames: hooks_poll no longer watches a page — there is no HOOKS page) */
+            hooks_voice_poll();   /* v26: the MIX HOOK track's VOICE knob, applied once a frame */
             calib_poll();   /* v19: a firmware page change closes CALIB */
+            controls_poll();   /* v29d: a firmware page change closes CONTROLS */
+            macro_poll();   /* v24-p1: a firmware page change closes MACRO (the track keeps playing) */
+            dice_poll();   /* v24-p1: a firmware page change closes DICE */
+            genre_poll();   /* v24: a firmware page change closes GENRE */
+        tess_poll();   /* max2: a firmware page change closes TESSERACT; the axes drive while open */
+        scope_poll();   /* wf11: a firmware page change closes OSCILLOSCOPE */
             hooks_rotate_poll();   /* v18: a new AUTO PLAY chapter picks a random hook */
+            hook_follow_poll();   /* v24: re-assert the hook's follow root after a chapter change */
+            macro_chapter_poll();   /* v24-p1: a new AUTO PLAY chapter re-rolls the MACRO track */
             idle_poll(now_ms);   /* v18: 60 s no input -> VIS screensaver */
             quit_poll(now_ms);   /* v20: two-step quit confirmation expires after 5 s */
             /* v13: tempo proof — log the BPM every 5 s of rendered time,
@@ -10716,13 +21635,16 @@ logmsg("v23: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
                 int au_on = 0, chap = 0;
                 r36s_expect("autoplay", &au_on);
                 r36s_expect("chapter", &chap);
-                logmsg("tempo: t=%us bpm=%d world=%d %s autoplay=%d chapter=%d hook=%s\n",
-                       now / 1000, ps_bpm(), ps_world_now(), ps_world_name(ps_world_now()), au_on, chap, hook_name(hook_sel));
+                logmsg("tempo: t=%us bpm=%d world=%d %s autoplay=%d chapter=%d hook=%s genre=%s\n",
+                       now / 1000, ps_bpm(), ps_world_now(), ps_world_name(ps_world_now()), au_on, chap, hook_name(hook_sel), genre_status_name());
             }
             now++;
             while (audio_due <= (double)now) {
                 uint32_t got = native_render(abuf);
+                audio_watch_poll(0);   /* v39: the audio watcher (rendered-time, same logic as on device) */
                 hook_mix(abuf, got);   /* v15: the hook synth, before gain/tape like the engine audio */
+                macro_mix(abuf, got);   /* v24-p1: the MACRO track, after the hooks, before gain/tape */
+                fx_mix(abuf, got);   /* wf12: the FX page's master-bus stutters/gestures (bypassed when off) */
                 gain_apply(abuf, got);
                 vis_feed(abuf, got);   /* v14: VIS waveform + spectrum */
                 midi_clock_poll();   /* v19: MIDI clock out, one 0xF8 per engine tick */
@@ -10732,6 +21654,37 @@ logmsg("v23: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
         }
         wav_close();
         ppm_write(ppm_path);
+        /* max2 proof: --fbsize WxH --fbppm F renders the current
+         * page through the real present path (render + framework
+         * compose + the scaled present) into a fake framebuffer
+         * of that size and writes it as a PPM — exactly what a
+         * panel of that size would show. */
+        if (fbppm_path && fb_want_w > 0 && fb_want_h > 0) {
+            uint8_t *fake = calloc(1, (size_t)fb_want_w * (size_t)fb_want_h * 4u);
+            if (fake) {
+                fb_mem = fake; fb_w = fb_want_w; fb_h = fb_want_h;
+                fb_bpp = 32; fb_line = fb_want_w * 4;
+                render_frame();
+                frame_compose();
+                frame_present_fb();
+                FILE *f = fopen(fbppm_path, "wb");
+                if (f) {
+                    fprintf(f, "P6\n%d %d\n255\n", fb_want_w, fb_want_h);
+                    for (int i = 0; i < fb_want_w * fb_want_h; i++) {
+                        uint32_t v = ((const uint32_t *)fake)[i];
+                        uint8_t rgb[3] = { (uint8_t)(((v >> 19) & 31u) * 255u / 31u),
+                                           (uint8_t)(((v >> 10) & 63u) * 255u / 63u),
+                                           (uint8_t)(((v >> 3) & 31u) * 255u / 31u) };
+                        fwrite(rgb, 1, 3, f);
+                    }
+                    fclose(f);
+                    logmsg("fbppm: wrote %s (%dx%d through the present path)\n",
+                           fbppm_path, fb_want_w, fb_want_h);
+                }
+                free(fake);
+                fb_mem = NULL; fb_w = fb_h = 0;
+            }
+        }
         midi_clock_close();   /* v19: stop the clock, flush the file */
         /* screen: count distinct colours in the LCD (true RGB565 now) */
         uint32_t nonzero = 0;
@@ -10793,6 +21746,63 @@ logmsg("v23: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
     }
     if (alsa_rc) logmsg("audio: no ALSA, running silent (audio still rendered)\n");
     logmsg("audio: alsa_open done rc=%d\n", alsa_rc);
+    /* reapproach amendment B: the ENVIRONMENT FINGERPRINT — once,
+     * after the video and audio open attempts. Facts only, read at
+     * runtime (uname, /etc/os-release, gethostname, the display
+     * negotiation's winner, the ALSA layer's published grants);
+     * every unreadable field is the literal "unknown". This block
+     * is what settles a card/OS identity question from a log alone
+     * (the 2026-12-16 dArkOS lesson: never name a card from its
+     * label when os-release + hostname can say it). */
+    {
+        char kbuf[160] = "unknown", ibuf[64] = "unknown", hbuf[128] = "unknown";
+        struct utsname un;
+        if (uname(&un) == 0)
+            snprintf(kbuf, sizeof kbuf, "%s %s %s", un.sysname, un.release, un.machine);
+        FILE *of = fopen("/etc/os-release", "r");
+        if (of) {
+            char line[256];
+            while (fgets(line, sizeof line, of)) {
+                if (!strncmp(line, "ID=", 3)) {
+                    char *v = line + 3, *e;
+                    if (*v == '"') v++;
+                    e = strpbrk(v, "\"\r\n");
+                    if (e) *e = 0;
+                    if (*v) snprintf(ibuf, sizeof ibuf, "%s", v);
+                    break;
+                }
+            }
+            fclose(of);
+        }
+        if (gethostname(hbuf, sizeof hbuf) != 0 || !hbuf[0])
+            snprintf(hbuf, sizeof hbuf, "unknown");
+        else
+            hbuf[sizeof hbuf - 1] = 0;
+        char dbuf[192];
+        if (disp_route == 1)
+            snprintf(dbuf, sizeof dbuf, "drm /dev/dri/card0");
+        else if (disp_route == 2)
+            snprintf(dbuf, sizeof dbuf, "fbdev %s %dx%d smem %lu",
+                     disp_dev_name ? disp_dev_name : "unknown", fb_w, fb_h, disp_smem);
+        else
+            snprintf(dbuf, sizeof dbuf, "none");
+        logmsg("env: kernel %s\n", kbuf);
+        logmsg("env: os-release ID %s\n", ibuf);
+        logmsg("env: hostname %s\n", hbuf);
+        logmsg("env: display %s\n", dbuf);
+        if (alsa_rc == 0 && alsa_opened_name[0]) {
+            uint32_t per = alsa_granted_period ? alsa_granted_period : alsa_period_frames;
+            logmsg("env: alsa %s period %u buffer %u\n",
+                   alsa_opened_name, per, alsa_buffer_frames);
+        } else {
+            logmsg("env: alsa unknown\n");
+        }
+    }
+    /* darkos510: the writer starts before prime, so priming
+     * drains through it from the first block. Started whatever
+     * alsa_open found — with no device it simply idles and the
+     * drains no-op, exactly the old silent behaviour. */
+    pcm_writer_start();
     evdev_open();
     logmsg("input: evdev_open done, %d device(s)\n", ev_n);
     uint32_t prime_ms = audio_prime(abuf);
@@ -10800,10 +21810,12 @@ logmsg("v23: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
     double rendered_ms = (double)prime_ms;
     uint64_t last_drift_wall = 0;
     uint32_t last_drift_ms = 0;
-    uint32_t last_frame_ms = 0, last_screen_ms = 0;
+    uint32_t last_frame_ms = 0, last_present_ms = 0;   /* darkos510p: the present scheduler's clock (the v9 gate's last_screen_ms, repurposed) */
     uint32_t last_lcd_writes = 0;
     uint64_t last_beat_ms = 0;   /* v12: heartbeat (see loop) */
     int r_measured = 0;
+    int do_render = 0;   /* max2flow: this turn renders a block (the pace/ring gate below) */
+    uint64_t ph_frame_max_ns = 0, ph_audio_max_ns = 0, ph_present_max_ns = 0;   /* max2diag: per-window maxima for the phase line (hang diagnosis §3.1) */
     const double block_ms = (double)APP_BLOCK * 1000.0 / 44100.0;
     logmsg("interactive: running (START+SELECT x2 quits)\n");
     while (!quit_flag) {
@@ -10825,69 +21837,155 @@ logmsg("v23: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
                    ps_bpm(), ps_world_now(), ps_world_name(ps_world_now()), au_on, vis_active, hook_name(hook_sel));
         }
         script_apply(now_ms);   /* v14: scripts also drive the interactive loop (qemu proof: D-pad to VIS) — events fire when due, so the ~5 ms clock steps can't skip one */
-        /* pace: never render more than 500 ms ahead of the wall clock.
-         * Without this the loop would spin rendering as fast as it can
-         * while the ALSA buffer has room (and spin forever if silent).
-         * The sleep is the tick phase in the log below. */
-        if (rendered_ms - (double)wall_now > 500.0) {
-            uint64_t t = mono_ns();
-            struct timespec ts = { 0, 5 * 1000 * 1000 };
-            nanosleep(&ts, NULL);
-            ph_tick_ns += mono_ns() - t;
-            ev_poll();
-            continue;
+        /* max2flow: drain first — the device gets first claim on
+         * every turn, and the room it frees decides whether this
+         * turn renders.
+         * darkos510: the drain runs on the writer thread now;
+         * this site keeps only the fallback (the thread failed
+         * to start) on the old behaviour. The room the WRITER
+         * frees decides, read through the ring's atomic level
+         * in the pace gate below. */
+        if (pcm_writer_fallback) audio_ring_drain();
+        /* pace: never render more than 500 ms ahead of the wall
+         * clock (the standing bound — it is also the latency
+         * bound, since the frontier counts samples in the ring
+         * and in the device alike), and never render into a ring
+         * without room for the block (the tape path can emit up
+         * to TAPE_OUT_FRAMES, so it asks for that much room).
+         * A turn that renders nothing is NOT a skipped turn any
+         * more: pre-max2flow it `continue`d past the frame, the
+         * polls and the present, so a loop catching up — or
+         * waiting on the device — froze the picture too. Now it
+         * sleeps 1 ms as its tick and still presents below. The
+         * loop's cadence is its own; the device's appetite only
+         * decides how much of the ring it takes, and when. */
+        {
+            uint32_t need = tape_active ? (uint32_t)TAPE_OUT_FRAMES : (uint32_t)APP_BLOCK;
+            do_render = (rendered_ms - (double)wall_now <= 500.0)
+                        && (audio_ring_free() >= need);
         }
         uint64_t t;
+        if (!do_render) {
+            t = mono_ns();
+            struct timespec ts = { 0, 1 * 1000 * 1000 };
+            nanosleep(&ts, NULL);
+            ph_tick_ns += mono_ns() - t;
+        }
         t = mono_ns();
         if (now_ms - last_frame_ms >= 16) { last_frame_ms = now_ms; app_frame(); }
         else app_input_only();
         plat_buttons_sync();   /* v18: apply the true button state now input() has sampled it */
-        ph_frame_ns += mono_ns() - t;
+        { uint64_t d = mono_ns() - t; ph_frame_ns += d; if (d > ph_frame_max_ns) ph_frame_max_ns = d; }
         maybe_autoplay_default();
         vis_poll();   /* v14: a firmware page change closes VIS */
-        hooks_poll();   /* v15: a firmware page change closes HOOKS (and stops the hook) */
+        hooks_poll();   /* v29d: completes the MAIN -> CONTROLS wrap (max2frames: hooks_poll no longer watches a page — there is no HOOKS page) */
+        hooks_voice_poll();   /* v26: the MIX HOOK track's VOICE knob, applied once a frame */
         calib_poll();   /* v19: a firmware page change closes CALIB */
+        controls_poll();   /* v29d: a firmware page change closes CONTROLS */
+        macro_poll();   /* v24-p1: a firmware page change closes MACRO (the track keeps playing) */
+        dice_poll();   /* v24-p1: a firmware page change closes DICE */
+        genre_poll();   /* v24: a firmware page change closes GENRE */
+        tess_poll();   /* max2: a firmware page change closes TESSERACT; the axes drive while open */
+        scope_poll();   /* wf11: a firmware page change closes OSCILLOSCOPE */
         hooks_rotate_poll();   /* v18: a new AUTO PLAY chapter picks a random hook */
+        hook_follow_poll();   /* v24: re-assert the hook's follow root after a chapter change */
+        macro_chapter_poll();   /* v24-p1: a new AUTO PLAY chapter re-rolls the MACRO track */
         idle_poll(now_ms);   /* v18: 60 s no input -> VIS screensaver */
         quit_poll(now_ms);   /* v20: two-step quit confirmation expires after 5 s */
         t = mono_ns();
-        {
+        if (do_render) {
             uint32_t got = native_render(abuf);
             hook_mix(abuf, got);   /* v15: the hook synth, before gain/tape like the engine audio */
+            macro_mix(abuf, got);   /* v24-p1: the MACRO track, after the hooks, before gain/tape */
+            fx_mix(abuf, got);   /* wf12: the FX page's master-bus stutters/gestures (bypassed when off) */
             gain_apply(abuf, got);
             vis_feed(abuf, got);   /* v14: VIS waveform + spectrum */
             midi_clock_poll();   /* v19: MIDI clock out, one 0xF8 per engine tick */
             tape_slew();
+            /* max2flow: into the ring, then offer it to the
+             * device at once. The old code alsa_write()d here —
+             * blocking, device-paced, the convicted stall. The
+             * samples are unchanged; only their delivery is. */
             if (tape_active) {
                 uint32_t ogot = tape_feed(abuf, got, tape_out, TAPE_OUT_FRAMES);
-                if (ogot) alsa_write(tape_out, ogot);
+                if (ogot) audio_ring_push(tape_out, ogot);
                 total_output_frames += ogot;
             } else {
-                alsa_write(abuf, got);
+                audio_ring_push(abuf, got);
                 total_output_frames += got;
             }
+            if (pcm_writer_fallback) audio_ring_drain();   /* darkos510: normally the writer thread drains */
             rendered_ms += block_ms;
+            audio_watch_poll(1);   /* v39: the audio watcher */
         }
-        ph_audio_ns += mono_ns() - t;
+        { uint64_t d = mono_ns() - t; ph_audio_ns += d; if (d > ph_audio_max_ns) ph_audio_max_ns = d; }
         t = mono_ns(); ev_poll(); ph_input_ns += mono_ns() - t;
         pump_releases(now_ms);   /* fire scheduled button releases (R3 tap) */
-        /* v9: present at most every 33 ms while the screen is
-         * changing, every 100 ms when static (the check itself is one
-         * read; the saving is the present work). */
+        /* darkos510p: THE PRESENT IS SCHEDULED, NOT PER-TURN.
+         * History: the v9 gate presented at most every 33 ms
+         * while the screen was changing (100 ms when static),
+         * measuring the interval in wall time. On the dArkOS
+         * 5.10 card a tier-2 present COSTS ~37 ms (Ian's log
+         * warp-host-00bd2628.log: present 36,940–38,145 us per
+         * block in every window) — more than the interval — so
+         * the interval was always already elapsed and EVERY turn
+         * presented: one audio block rendered per ~39 ms turn,
+         * ~130 blocks a window against a full rate of ~860, the
+         * ring starved by the picture. The writer thread freed
+         * the write; the present was the next pacer in line.
+         * Now the audio loop is the pacer: a present may happen
+         * ONLY on a non-render turn (a slow present can never
+         * sit between two audio blocks — the ring's 186 ms and
+         * the 500 ms frontier absorb it while the writer keeps
+         * the device fed), at most once per ~16.7 ms of wall
+         * (60 Hz, the panel's own rate: a flip queued more often
+         * was never displayable, so the cap is uniform across
+         * tiers and the tier mechanics in fb_present / fb_flip
+         * are untouched), and only when the frame is dirty by
+         * the SAME signals the max2flow gate established
+         * (below). In steady state the loop spends most turns
+         * non-rendering (frontier/ring-paced), so presents flow
+         * at up to display rate whenever the render headroom
+         * allows — and yield automatically when it does not. */
         {
             uint32_t w = r36s_lcd_writes;
-            int changing = (w != last_lcd_writes || live_dirty);
-            uint32_t interval = changing ? 33 : 100;
+            /* the dirty signals, unchanged since max2flow:
+             * max2ours: with the pages adopted the app no longer
+             * writes the LCD, so lcd_writes stops moving — a
+             * firmware page on screen is itself the "changing"
+             * signal (it animates at the app's redraw cadence,
+             * as it did when the blits drove this check).
+             * max2flow: an animating page is "changing" by its
+             * OWN signal. The adoption's gate covered only the
+             * firmware pages, so the DICE page presented only on
+             * unrelated events while its tumble stepped on in
+             * wall time — the contorted dice (DICE-TRACE §2).
+             * dice_active: the die tumbles continuously, idle
+             * included — dice_tick steps it every 33 ms whenever
+             * the page is open. vis_active / idle_active: the
+             * VIS page and the screensaver are continuous
+             * animation by definition. hooks_active: the hook's
+             * meter and playhead move while it sounds. The dice
+             * renderer itself is untouched, as the trace
+             * directed: the fix is here, in the gate.
+             * darkos510p REGRESSION GUARD: the same one max2flow
+             * stood up — under this scheduler a dice roll must
+             * still present every tumble step. The steps land
+             * every 33 ms, presents may land every ~16.7 ms, and
+             * dice_active holds the frame dirty for the whole
+             * roll, so every step is presentable; the present-
+             * dump proof stages exactly that roll. */
+            int dirty = (w != last_lcd_writes || live_dirty || fw_pages_active()
+                         || dice_active || vis_active || idle_active || hooks_active);
             t = mono_ns();
-            if (now_ms - last_screen_ms >= interval) {
-                if (changing) {
-                    fb_present();
-                    last_lcd_writes = w;
-                    live_dirty = 0;
-                }
-                last_screen_ms = now_ms;
+            if (!do_render && dirty && now_ms - last_present_ms >= 17u) {
+                fb_present();
+                present_dump_hook();   /* max2flow proof: no-op unless WARP_PRESENT_DUMP is set */
+                last_lcd_writes = w;
+                live_dirty = 0;
+                last_present_ms = now_ms;
             }
-            ph_present_ns += mono_ns() - t;
+            { uint64_t d = mono_ns() - t; ph_present_ns += d; if (d > ph_present_max_ns) ph_present_max_ns = d; }
         }
         /* v10: first r measurement after 1 s wall (so tape can engage
          * quickly if the engine is ever slow), then every 5 s. r here
@@ -10907,14 +22005,37 @@ logmsg("v23: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
                    avg_us, (double)render_us_peak, r_eng, alsa_xruns);
             logmsg("tempo: mode %s, r=%.2f (window), ratio %.2f, xruns %u\n",
                    tape_active ? "tape" : "full", measured_r, tape_ratio, alsa_xruns);
+            /* max2diag: the window maxima of the flip, the logger
+             * and the audio write — taken (and reset) every window,
+             * printed on the phase line below (hang diagnosis §3).
+             * Averages cannot convict a 1 s spike; maxima can. */
+            uint64_t mx_pan = fb_pan_max_ns, mx_vsync = fb_vsync_max_ns;
+            uint64_t mx_logsync = logsync_max_ns, mx_write = alsa_write_max_ns;
+            uint64_t mx_prep = alsa_prepare_max_ns;   /* darkos510: prepare, timed alone (diagnosis §8) */
+            int mx_tier = fb_tier;
+            /* max2flow: the ring's window — its high-water mark
+             * (reset with the window) and the run's starve/drop
+             * totals, so the decoupled delivery is as visible in
+             * the log as the write it replaced. */
+            uint32_t mx_ring = aring_high_frames;
+            uint32_t mx_starve = atomic_load_explicit(&aring_starve, memory_order_relaxed);
+            aring_high_frames = atomic_load_explicit(&aring_level_frames, memory_order_relaxed);
+            fb_pan_max_ns = fb_vsync_max_ns = logsync_max_ns = alsa_write_max_ns = 0;
+            alsa_prepare_max_ns = 0;   /* darkos510 */
             if (render_blocks)
-                logmsg("phase: tick %.0f us, frame %.0f us, audio %.0f us, input %.0f us, present %.0f us per block (window %u blocks)\n",
+                logmsg("phase: tick %.0f us, frame %.0f us, audio %.0f us, input %.0f us, present %.0f us per block (window %u blocks) | max ms: frame %.2f, audio %.2f, present %.2f, pan %.2f, vsync %.2f (tier %d), logsync %.2f, write %.2f, prep %.2f, ring %.1f ms max, starve %u, dropped %u\n",
                        ph_tick_ns / 1000.0 / render_blocks,
                        ph_frame_ns / 1000.0 / render_blocks,
                        ph_audio_ns / 1000.0 / render_blocks,
                        ph_input_ns / 1000.0 / render_blocks,
                        ph_present_ns / 1000.0 / render_blocks,
-                       render_blocks);
+                       render_blocks,
+                       (double)ph_frame_max_ns / 1e6, (double)ph_audio_max_ns / 1e6,
+                       (double)ph_present_max_ns / 1e6,
+                       (double)mx_pan / 1e6, (double)mx_vsync / 1e6, mx_tier,
+                       (double)mx_logsync / 1e6, (double)mx_write / 1e6,
+                       (double)mx_prep / 1e6,
+                       (double)mx_ring * 1000.0 / 44100.0, mx_starve, aring_dropped);
             logmsg("gain: peak %.3f, rms %.4f, clips %llu (cumulative)\n",
                    gain_peak,
                    gain_frames ? sqrt(gain_sum_sq / ((double)gain_frames * 2.0)) : 0.0,
@@ -10927,6 +22048,7 @@ logmsg("v23: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
             render_us_peak = 0;
             render_blocks = 0;
             ph_tick_ns = ph_frame_ns = ph_audio_ns = ph_input_ns = ph_present_ns = 0;
+            ph_frame_max_ns = ph_audio_max_ns = ph_present_max_ns = 0;   /* max2diag */
             r_measured = 1;
         }
     }
@@ -10948,6 +22070,10 @@ logmsg("v23: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
     midi_clock_close();   /* v19: stop the clock, flush the file */
     app_panic();
     sleep_restore();   /* v18: give the device its sleep back */
+    /* darkos510: the writer is signalled and JOINED before the
+     * device is closed — it can never be inside a device call
+     * when the close lands, and no thread outlives the process. */
+    pcm_writer_stop();
     if (pcm_fd >= 0) close(pcm_fd);
     if (libpcm) { snd_pcm_close(libpcm); libpcm = NULL; }
     fb_close();

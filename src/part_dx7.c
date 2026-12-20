@@ -152,6 +152,25 @@ static const uint8_t *dx7_algo_flags(int algo)
  *    own phase, scaled by fb/7 * 0.5 cycle. --- */
 #define DX7_MAXVOICE 8
 #define DX7_LEVEL 0.07f        /* per-voice peak (velocity 80) — same as the lush voice */
+/* v29: per-voice make-up gains (DX7_LEVEL per voice). The six
+ * patches left the factory at very different levels (DX9.10 was
+ * ~11 dB under LUSH in the full mix). Two-stage measurement
+ * (RELEASE-v29.md has the tables): full-mix headless renders on
+ * FLIM at the follow root (31) set the first pass and proved
+ * DX9.14 at x1.52 sits exactly on LUSH; a standalone driver
+ * playing the real FLIM pattern through this file's renderer
+ * then equalised every voice's raw bus RMS to DX9.14's, which
+ * is the table below. Applied to the note's peak in
+ * dx7_note_on, so velocity behaviour is unchanged, just
+ * scaled. Index order = dx7_voices[] order. */
+static const float dx7_voice_gain[6] = {
+    7.22f,   /* DX9.10 */
+    2.22f,   /* DX9.18 */
+    3.37f,   /* DX9.2 */
+    4.52f,   /* DX9.8 */
+    4.50f,   /* DX9.9 */
+    1.52f,   /* DX9.14: the anchor (full-mix proof: level with LUSH) */
+};
 #define DX7_REL_FADE_S 1.5f    /* release fade (see the note above) */
 #define DX7_SIN_N 1024
 static float dx7_sin_tab[DX7_SIN_N];
@@ -264,7 +283,7 @@ static void dx7_note_on(int voice_idx, int note, int vel, uint32_t off_tick)
     n->rel_time = 0.0f;
     n->lfo_freq = 0.05f * powf(800.0f, (float)def->lfo_spd / 99.0f);
     n->lfo_dly_s = (float)def->lfo_dly / 99.0f * 4.0f;
-    n->peak = DX7_LEVEL * (float)(vel < 1 ? 1 : vel > 127 ? 127 : vel) / 80.0f;
+    n->peak = DX7_LEVEL * dx7_voice_gain[voice_idx] * (float)(vel < 1 ? 1 : vel > 127 ? 127 : vel) / 80.0f;   /* v29: the per-voice make-up gain (see dx7_voice_gain) */
     n->pan = (float)(((note * 7) % 5) - 2) * 0.12f;
     for (int o = 0; o < 6; o++) {
         const dx7_op_def_t *d = &def->op[o];
