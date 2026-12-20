@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build warp-host v23 (the NATIVE RhinoTiger port for the R36S,
+# Build warp-host v23 (the NATIVE Warp port for the R36S,
 # WARP build: 40 visualisation modes incl. GOOM + scene modes, WARP
 # splash, real-music hooks at full speed, 24 hooks, DX7 voices,
 # CALIB page, global tempo 50..250 BPM, two-step quit).
@@ -8,7 +8,7 @@
 #   ./build.sh test       native regression tests -> build/test_evdev
 #   ./build.sh clean
 #
-# v12 compiles RhinoTiger's own C sources (app/app.c + app/dsp/psy.c,
+# v12 compiles the firmware's own C sources (app/app.c + app/dsp/psy.c,
 # verbatim, bundled under src/rt/) for the target CPU — no wasm3, no
 # .rfm1. The app's unity TU is src/unity_r36s.c (gfx.c + announce.c +
 # app.c); the engine is src/rt/app/dsp/psy.c at -O2 (fm1.toml o2);
@@ -24,6 +24,11 @@
 # glibc runs on newer) — and the build FAILS if readelf finds any
 # GLIBC_2.40+ version requirement. At run time the device must provide
 # libasound.so.2 (KNULLI does). No SDL.
+# Flagship: when the Debian bullseye sysroot is present at
+# ../../sysroot-bullseye, the arm64 build targets glibc 2.31 instead
+# (one binary for KNULLI + ArkOS) and FAILS if anything above
+# GLIBC_2.31 is required — see the arm64 branch and
+# ../../sysroot-bullseye/README.md.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 RT="$HERE/rt"
@@ -31,9 +36,9 @@ GEN="$HERE/generated"
 
 # The font header: use the bundled copy; regenerate if it is missing.
 if [ ! -f "$GEN/felucca_font.h" ]; then
-    echo "generating $GEN/felucca_font.h (needs python3 + Pillow)..."
+    echo "generating $GEN/felucca_font.h — all ten theme font sets (needs python3 + Pillow)..."
     mkdir -p "$GEN"
-    python3 "$RT/base/tools/gen_font.py" "$GEN/felucca_font.h"
+    python3 "$HERE/tools/gen_theme_fonts.py" "$GEN/felucca_font.h"
 fi
 
 # v15: the WARP splash header (Indy's logo, 640x480 RGB565). Same
@@ -56,7 +61,7 @@ fi
 # re-applies it (and never writes .rej files). The tree's rt/ carries
 # the v13 patch already (worlds at 136); this patch is a delta from
 # that state. To restore pristine vendored sources, re-copy rt/ from
-# the repo clone (hacha/rhinotiger @ 2405ccf) and re-apply this patch.
+# the repo clone (the upstream repo @ 2405ccf) and re-apply this patch.
 PATCH="$HERE/patches/tempo-global.patch"
 if [ -f "$PATCH" ] && ! grep -q 'v19: global tempo' "$RT/app/auto.h"; then
     echo "applying $PATCH (global tempo 50..250 BPM, default 136)..."
@@ -67,8 +72,373 @@ if ! grep -q '"TEMPO", -86, 114' "$RT/app/dsp/psy.c" || grep -q '136\.0f' "$RT/a
     exit 1
 fi
 
+# v24: GENRE-LOCK (part 3 of v24). The genre system (part_genre.c)
+# constrains AUTO PLAY chapters to the selected genre while
+# GENRE-LOCK is on (A on the GENRE page, default ON): chapters stay
+# in the genre's world ±1, keep the genre's macros as the chapter
+# base, and keep the key near the genre's root. The tempo is never
+# the genre's (v25): every chapter inherits the set's tempo, the
+# global BPM. The patch adds OBJ_GENRE to the store enum
+# (warp.store2: the genre index + the lock state) and
+# au_genre_apply() to rt/app/auto.h, which moves a running set onto
+# a genre picked mid-set — without it, au_push() would rewrite the
+# genre's macros from the running set within a bar. Same pattern as
+# the tempo patch above: guarded by a grep for the marker, so
+# re-running the build never re-applies it, and the build FAILS if
+# GENRE-LOCK does not take.
+PATCH="$HERE/patches/genre-lock.patch"
+if [ -f "$PATCH" ] && ! grep -q 'v24: GENRE-LOCK' "$RT/app/auto.h"; then
+    echo "applying $PATCH (GENRE-LOCK: chapters stay in the genre)..."
+    (cd "$RT" && patch -p1 < "$PATCH")
+fi
+if ! grep -q 'extern int genre_lock_on;' "$RT/app/auto.h" || ! grep -q 'void au_genre_apply' "$RT/app/auto.h" || ! grep -q 'OBJ_GENRE' "$RT/app/app.h"; then
+    echo "ERROR: genre-lock patch did not apply to $RT/app/auto.h / $RT/app/app.h" >&2
+    exit 1
+fi
+
+# v25: the hand's TEMPO turn sticks. au_turn moves the set's tempo
+# (au.bpm/au.base) while AUTO PLAY runs, but the current chapter's
+# planned tempo (c->bpm) was fixed at plan time from the old base,
+# and au_tick glides back toward it once the 32-bar hold expires —
+# so the hand's tempo would drift back within the chapter. This
+# patch moves the current chapter's tempo (and au.from) with the
+# hand, so the glide has nothing to undo. Same pattern as above:
+# guarded by a grep for the marker, and the build FAILS if the
+# hand's tempo does not take.
+PATCH="$HERE/patches/tempo-hand.patch"
+if [ -f "$PATCH" ] && ! grep -q 'v25: the current chapter.s tempo moves too' "$RT/app/auto.h"; then
+    echo "applying $PATCH (the hand's TEMPO turn sticks)..."
+    (cd "$RT" && patch -p1 < "$PATCH")
+fi
+if ! grep -q 'au.ch\[au.cur\].bpm = au.bpm;' "$RT/app/auto.h" || ! grep -q 'au.from = au.bpm;' "$RT/app/auto.h"; then
+    echo "ERROR: tempo-hand patch did not apply to $RT/app/auto.h" >&2
+    exit 1
+fi
+
+# v25: the MIX page GLITCH knob (KICK/BASS's K3). A 0..100 random
+# glitch amount over the firmware's own buffer effects — CHOP (1/8),
+# REVERSE and STUTTER — in app/app.c (the knob), app/dsp/fx.c (the
+# amount and the per-sixteenth roll), app/dsp/psy.h (the setter/
+# getter and the slice table) and app/dsp/psy.c (the setter). Same
+# pattern as above: guarded by a grep for the marker, and the build
+# FAILS if the GLITCH knob does not take.
+PATCH="$HERE/patches/glitch-knob.patch"
+if [ -f "$PATCH" ] && ! grep -q 'v25: the MIX GLITCH knob' "$RT/app/dsp/psy.h"; then
+    echo "applying $PATCH (MIX GLITCH knob)..."
+    (cd "$RT" && patch -p1 < "$PATCH")
+fi
+if ! grep -q 'ps_glitch(int amt)' "$RT/app/dsp/psy.h" || ! grep -q 'glitch_amt' "$RT/app/dsp/fx.c" || ! grep -q '"GLITCH"' "$RT/app/app.c"; then
+    echo "ERROR: glitch-knob patch did not apply to $RT/app/app.c / $RT/app/dsp/fx.c / $RT/app/dsp/psy.h" >&2
+    exit 1
+fi
+
+# v26: the MIX page's 7th track, HOOK (the host's hook bus). Seven
+# strips at a 33 px pitch, K1 cycles seven tracks, K2 is the hook bus
+# level (a host gain, 0..100, 100 = the v25 mix), K3 is the hook voice
+# (LUSH + the 6 DX7 voices, cycled like an engine), K4 mutes the bus.
+# The knob state lives in psy.c (ps_hook_level/mute/voice/meter); the
+# host reads it in hook_mix. Same pattern as above: guarded by a grep
+# for the marker, and the build FAILS if the HOOK track does not take.
+PATCH="$HERE/patches/hook-track.patch"
+if [ -f "$PATCH" ] && ! grep -q 'v26: the MIX HOOK track' "$RT/app/dsp/psy.h"; then
+    echo "applying $PATCH (MIX HOOK track)..."
+    (cd "$RT" && patch -p1 < "$PATCH")
+fi
+if ! grep -q 'ps_hook_level(int v)' "$RT/app/dsp/psy.h" || ! grep -q 'ps_hook_voice_name' "$RT/app/dsp/psy.h" || ! grep -q 'MIX_NTRACK 7' "$RT/app/app.c" || ! grep -q '"HOOK"' "$RT/app/app.c"; then
+    echo "ERROR: hook-track patch did not apply to $RT/app/app.c / $RT/app/dsp/psy.h / $RT/app/dsp/psy.c" >&2
+    exit 1
+fi
+
+# v27: the idle screensaver timeout knob (CALIB page, D-pad U/D).
+# OFF / 30 s / 60 s / 2 min / 5 min / 10 min, default 60 s, persisted
+# in warp.store2 (OBJ_TIMEOUT, the timeout step index). The patch adds
+# OBJ_TIMEOUT to the store enum in rt/app/app.h (the v24 OBJ_GENRE
+# precedent). Same pattern as above: guarded by a grep for the marker,
+# and the build FAILS if the timeout object does not take.
+PATCH="$HERE/patches/idle-timeout.patch"
+if [ -f "$PATCH" ] && ! grep -q 'OBJ_TIMEOUT' "$RT/app/app.h"; then
+    echo "applying $PATCH (idle timeout object)..."
+    (cd "$RT" && patch -p1 < "$PATCH")
+fi
+if ! grep -q 'OBJ_TIMEOUT' "$RT/app/app.h"; then
+    echo "ERROR: idle-timeout patch did not apply to $RT/app/app.h" >&2
+    exit 1
+fi
+
+# v29e: the DICE page's SIDES setting (4 / 6 / 8 / 12 / 20 faces,
+# default 6), persisted in warp.store4 (OBJ_DICE, the sides
+# index). The patch adds OBJ_DICE to the store enum in
+# rt/app/app.h (the v24 OBJ_GENRE / v27 OBJ_TIMEOUT precedents).
+# Same pattern as above: guarded by a grep for the marker, and
+# the build FAILS if the dice object does not take.
+PATCH="$HERE/patches/dice-sides.patch"
+if [ -f "$PATCH" ] && ! grep -q 'OBJ_DICE' "$RT/app/app.h"; then
+    echo "applying $PATCH (dice sides object)..."
+    (cd "$RT" && patch -p1 < "$PATCH")
+fi
+if ! grep -q 'OBJ_DICE' "$RT/app/app.h"; then
+    echo "ERROR: dice-sides patch did not apply to $RT/app/app.h" >&2
+    exit 1
+fi
+
+# v28: the idle timeout knob moves from CALIB to the GLOBAL page's
+# K1 (the LIGHTS knob was dead on the R36S — no per-key LEDs — so it
+# made way). K1 is "TIMEOUT" now (OFF / 30S / 60S / 2MIN / 5MIN /
+# 10MIN, wrapping); the store object, the boot re-apply and the step
+# order are unchanged. The patch touches app/app.c (knob_name,
+# knob_value, knob_turn) and app/auto.h (the externs for the host's
+# timeout helpers). Same pattern as above: guarded by a grep for the
+# marker, and the build FAILS if the TIMEOUT knob does not take.
+PATCH="$HERE/patches/timeout-global.patch"
+if [ -f "$PATCH" ] && ! grep -q 'v28: K1 is the idle timeout now' "$RT/app/app.c"; then
+    echo "applying $PATCH (idle timeout knob on GLOBAL K1)..."
+    (cd "$RT" && patch -p1 < "$PATCH")
+fi
+if ! grep -q 'idle_timeout_step(d)' "$RT/app/app.c" || ! grep -q 'idle_timeout_name_now' "$RT/app/auto.h" || grep -q '"LIGHTS"' "$RT/app/app.c"; then
+    echo "ERROR: timeout-global patch did not apply to $RT/app/app.c / $RT/app/auto.h" >&2
+    exit 1
+fi
+
+# v28: the GLOBAL page's K4 becomes the WARP amount knob (LIGHTER
+# was a read-only shed count). A live 0..100 knob, default 50,
+# session-only, stepped like GLITCH; it sets the depth of the new
+# WARP effect (warp-effect.patch). The patch touches app/app.c (the
+# knob name, value and turn, and the read-only early return dropping
+# from k >= 2 to k == 2), app/dsp/fx.c (fx.warp_amt, default 50, and
+# fx.warp_n), app/dsp/psy.h and app/dsp/psy.c (the setter/getter and
+# the chop counts). Same pattern as above: guarded by a grep for the
+# marker, and the build FAILS if the WARP knob does not take.
+PATCH="$HERE/patches/warp-knob.patch"
+if [ -f "$PATCH" ] && ! grep -q 'v28: the GLOBAL K4 WARP knob' "$RT/app/dsp/psy.h"; then
+    echo "applying $PATCH (GLOBAL K4 WARP amount knob)..."
+    (cd "$RT" && patch -p1 < "$PATCH")
+fi
+if ! grep -q 'ps_warp_amt(int amt)' "$RT/app/dsp/psy.h" || ! grep -q 'warp_amt' "$RT/app/dsp/fx.c" || ! grep -q '"WARP"' "$RT/app/app.c"; then
+    echo "ERROR: warp-knob patch did not apply to $RT/app/app.c / $RT/app/dsp/fx.c / $RT/app/dsp/psy.h" >&2
+    exit 1
+fi
+
+# max2frames: the DICE full re-roll's register offset (patches/
+# roll-octave.patch): ps_roll_oct / ps_root_gen in psy.c + psy.h,
+# applied to m.root in mods(). Same pattern: guarded by a grep
+# for the marker, and the build FAILS if it does not take.
+PATCH="$HERE/patches/roll-octave.patch"
+if [ -f "$PATCH" ] && ! grep -q 'ps_roll_oct' "$RT/app/dsp/psy.h"; then
+    echo "applying $PATCH (DICE roll register offset)..."
+    (cd "$RT" && patch -p1 < "$PATCH")
+fi
+if ! grep -q 'ps_roll_oct(int semis)' "$RT/app/dsp/psy.h" || ! grep -q '+ roll_oct' "$RT/app/dsp/psy.c"; then
+    echo "ERROR: roll-octave patch did not apply to $RT/app/dsp/psy.c / $RT/app/dsp/psy.h" >&2
+    exit 1
+fi
+
+# v28: FREEZE becomes the new WARP effect (spacey, phasey, flangey,
+# glitchy) on the same bus FREEZE acted on. The patch renames
+# FX_FREEZE -> FX_WARP (and MV_FREEZE/HF_FREEZE) in app/dsp/fx.c,
+# app/dsp/psy.c and app/hands.h, gates the echo take-in on the WARP
+# amount, and adds the phaser + flanger + sparse chop DSP in fx.c.
+# Same pattern as above: guarded by a grep for the marker, and the
+# build FAILS if WARP does not take (or if any FREEZE reference
+# survives in the firmware).
+PATCH="$HERE/patches/warp-effect.patch"
+if [ -f "$PATCH" ] && ! grep -q 'FX_WARP' "$RT/app/dsp/fx.c"; then
+    echo "applying $PATCH (FREEZE becomes the WARP effect)..."
+    (cd "$RT" && patch -p1 < "$PATCH")
+fi
+if ! grep -q 'FX_WARP' "$RT/app/dsp/fx.c" || ! grep -q 'HF_WARP' "$RT/app/hands.h" || grep -q 'FX_FREEZE' "$RT/app/dsp/fx.c" || grep -q 'HF_FREEZE' "$RT/app/hands.h" || grep -q 'frz_' "$RT/app/dsp/psy.c" || grep -q 'frz_' "$RT/app/dsp/fx.c"; then
+    echo "ERROR: warp-effect patch did not apply to $RT/app/dsp/fx.c / $RT/app/dsp/psy.c / $RT/app/hands.h" >&2
+    exit 1
+fi
+
+# v28: the eight worlds get new names ("eight new names, be
+# clever") — MIRE FM, ROOTROT, FROSTWIRE, BOUNCY CASTLE, HEAVY
+# WATER, LIVE WIRE, CRYSTAL WASPS, QUICKSILVER. Only the names
+# change: the indices and every world's parameters are untouched, so
+# saved settings migrate with no change and the render is
+# bit-identical. The patch touches app/dsp/psy.c (the world table)
+# and app/app.c (the default-world comment). Same pattern as above:
+# guarded by a grep for the marker, and the build FAILS if the new
+# names do not take.
+PATCH="$HERE/patches/worlds-rename.patch"
+if [ -f "$PATCH" ] && ! grep -q '"FROSTWIRE"' "$RT/app/dsp/psy.c"; then
+    echo "applying $PATCH (eight new world names)..."
+    (cd "$RT" && patch -p1 < "$PATCH")
+fi
+if ! grep -q '"MIRE FM"' "$RT/app/dsp/psy.c" || ! grep -q '"FROSTWIRE"' "$RT/app/dsp/psy.c" || ! grep -q '"QUICKSILVER"' "$RT/app/dsp/psy.c" || grep -q '"COLD SIGNAL"' "$RT/app/dsp/psy.c" || grep -q '"CHROME SWARM"' "$RT/app/dsp/psy.c"; then
+    echo "ERROR: worlds-rename patch did not apply to $RT/app/dsp/psy.c" >&2
+    exit 1
+fi
+PATCH="$HERE/patches/dice-reroll.patch"
+if [ -f "$PATCH" ] && ! grep -q 'au_dice_reseed' "$RT/app/auto.h"; then
+    echo "applying $PATCH (the DICE full re-roll's seed entry point)..."
+    (cd "$RT" && patch -p1 < "$PATCH")
+fi
+if ! grep -q 'void au_dice_reseed' "$RT/app/auto.h"; then
+    echo "ERROR: dice-reroll patch did not apply to $RT/app/auto.h" >&2
+    exit 1
+fi
+
+# v28: four more THEME's on the GLOBAL page's K2 (EMBER, VIOLET,
+# FOREST, BLOOD), appended to app/app.c's THEME table — NTHEME 5 -> 9,
+# the first five rows untouched, so a stored theme index from v27 or
+# earlier still selects the same theme (the load check is
+# set.theme < NTHEME; the table's order is what an index means).
+# Only the existing gfx.c palettes are reused; no palette is added.
+# Same pattern as above: guarded by a grep for the marker, and the
+# build FAILS if the new themes do not take — or if the table's
+# order (all nine names, the v27 five first) is not exactly right.
+PATCH="$HERE/patches/themes-more.patch"
+if [ -f "$PATCH" ] && ! grep -q '"BLOOD"' "$RT/app/app.c"; then
+    echo "applying $PATCH (four more THEME's: EMBER, VIOLET, FOREST, BLOOD)..."
+    (cd "$RT" && patch -p1 < "$PATCH")
+fi
+THEME_ORDER="$(sed -n '/static const theme_t THEME/,/^};/p' "$RT/app/app.c" | grep -o '"[A-Z]*"' | tr -d '"' | paste -sd' ' -)"
+if ! grep -q '#define NTHEME 9' "$RT/app/app.c" && ! grep -q '#define NTHEME 10' "$RT/app/app.c"; then
+    echo "ERROR: themes-more patch did not apply to $RT/app/app.c (NTHEME / table order: $THEME_ORDER)" >&2
+    exit 1
+fi
+# v32: the order check itself lives with the theming block below
+# (SOLAR appended at index 9 — ten names, the v28 nine first).
+
+# v30: per-track ENGINES + the GLOBAL K3 PERFORMANCE knob. The patch
+# touches rt/base/include/plat.h (EN_K5), rt/app/app.c (the ENGINE
+# knob on the track pages' strip, the PERFORMANCE knob steering the
+# shed), rt/app/dsp/psy.h + psy.c (the engine state, the strike
+# captures, the crossfade blend in ps_render), line.c and events.c
+# (their strikes). Applied LAST: it is written against the fully
+# patched tree. Guarded by a grep for the marker, and the build
+# FAILS if the engine state does not take.
+PATCH="$HERE/patches/track-engines.patch"
+if [ -f "$PATCH" ] && ! grep -q 'ps_track_engine' "$RT/app/dsp/psy.h"; then
+    echo "applying $PATCH (per-track engines + PERFORMANCE knob)..."
+    (cd "$RT" && patch -p1 < "$PATCH")
+fi
+if ! grep -q 'ps_track_engine' "$RT/app/dsp/psy.h" || ! grep -q 'EN_K5' "$RT/base/include/plat.h"; then
+    echo "ERROR: track-engines patch did not apply to $RT/app/dsp/psy.h / $RT/base/include/plat.h" >&2
+    exit 1
+fi
+
+# v31: the UNIFIED engine list — every backing track offers the
+# same K5 list: CORE plus all 24 macro-bank engines in bank order
+# (v30 shipped role subsets). The patch rewrites psy.c's engine
+# tables/count and the psy.h comment; the host glue (part_track.c)
+# loads by raw DSP number and is not patched. Written against the
+# v30-patched tree, applied after track-engines, guarded by a
+# grep for the marker, and the build FAILS if it does not take.
+PATCH="$HERE/patches/unified-engines.patch"
+if [ -f "$PATCH" ] && ! grep -q 'ONE unified engine list' "$RT/app/dsp/psy.c"; then
+    echo "applying $PATCH (unified engine list: the full bank on every track)..."
+    (cd "$RT" && patch -p1 < "$PATCH")
+fi
+if ! grep -q 'ONE unified engine list' "$RT/app/dsp/psy.c"; then
+    echo "ERROR: unified-engines patch did not apply to $RT/app/dsp/psy.c" >&2
+    exit 1
+fi
+
+# v35: the bank grows by eleven Warp-native engines (DSP 24..34 —
+# the drum kits, ACID BASS, ORGAN, ANIMAL, SAMPLER, FORMANT;
+# part_macro.cpp renders them, ENGINES-CENSUS.md is the why).
+# TRK_NENGINES 25 -> 36, names appended; indices never move.
+# v39: the bank grows again (TRK_NENGINES 43, DSP 35..41) — the
+# patch's marker is its NAME TAIL, not the count, so the guard
+# greps for the v35 names and lets the count move.
+PATCH="$HERE/patches/v35-engines.patch"
+if [ -f "$PATCH" ] && ! grep -q '"FORMANT"' "$RT/app/dsp/psy.c"; then
+    echo "applying $PATCH (the eleven native engines join the bank)..."
+    (cd "$RT" && patch -p1 < "$PATCH")
+fi
+if ! grep -q '"FORMANT"' "$RT/app/dsp/psy.c" || ! grep -q '"SAMPLER"' "$RT/app/dsp/psy.c"; then
+    echo "ERROR: v35-engines patch did not apply to $RT/app/dsp/psy.c" >&2
+    exit 1
+fi
+# v39: the genre-truth voices are in the tree (part_macro.cpp
+# renders DSP 35..41; psy.c's list names them). Guard the seam:
+# if either half is lost, the build fails here, not on device.
+# wf12: the bank grows once more (TRK_NENGINES 45, DSP 43 =
+# INSPIRATION — appended, never renumbered).
+# max2: the bank grows once more (TRK_NENGINES 44, DSP 42 =
+# DJEMBE, part_macro.cpp's nat_strike_djembe) — same guard,
+# moved tail.
+if ! grep -q 'TRK_NENGINES 45' "$RT/app/dsp/psy.c" || ! grep -q 'nat_wobble_render' "$HERE/part_macro.cpp" || ! grep -q '"RIDE KIT"' "$RT/app/dsp/psy.c" || ! grep -q '"DJEMBE"' "$RT/app/dsp/psy.c" || ! grep -q 'nat_strike_djembe' "$HERE/part_macro.cpp" || ! grep -q '"INSPIRATION"' "$RT/app/dsp/psy.c" || ! grep -q 'nat_inspiration_render' "$HERE/part_macro.cpp"; then
+    echo "ERROR: voices missing (TRK_NENGINES 45 / nat_wobble_render / RIDE KIT / DJEMBE / INSPIRATION)" >&2
+    exit 1
+fi
+
+# v35: the sample bank's sting — the GLOBAL WARP knob at 100
+# raises samples_request_sting() (part_samples.c consumes it on
+# an EVENTS sampler). One line in app.c's GLOBAL K4 handler.
+PATCH="$HERE/patches/v35-sting.patch"
+if [ -f "$PATCH" ] && ! grep -q 'samples_request_sting' "$RT/app/app.c"; then
+    echo "applying $PATCH (WARP at 100 raises the sting)..."
+    (cd "$RT" && patch -p1 < "$PATCH")
+fi
+if ! grep -q 'samples_request_sting' "$RT/app/app.c"; then
+    echo "ERROR: v35-sting patch did not apply to $RT/app/app.c" >&2
+    exit 1
+fi
+
+# v32: THEMING v2 — the hybrid. app.c gains the tenth theme (SOLAR,
+# appended: NTHEME 9 -> 10, indices never move) and theme_apply()
+# also swaps the theme's font set (generated/felucca_font.h's
+# FONT_SETS table — ten sets, vendored OFL faces, see
+# tools/gen_theme_fonts.py); gfx.c's PALETTES becomes ten rows, one
+# per theme (before v32 the nine themes shared five). The host
+# halves (chrome, plates, splash duotone) are part files, not
+# patches. Written against the v31 tree, applied last, guarded by
+# a grep for the marker, and the build FAILS if it does not take —
+# including the table's order: all ten names, the v28 nine first.
+PATCH="$HERE/patches/theming-v32.patch"
+if [ -f "$PATCH" ] && ! grep -q 'v32 (theming v2)' "$RT/app/app.c"; then
+    echo "applying $PATCH (theming v2: SOLAR, per-theme fonts, ten palettes)..."
+    (cd "$RT" && patch -p1 < "$PATCH")
+fi
+THEME_ORDER="$(sed -n '/static const theme_t THEME/,/^};/p' "$RT/app/app.c" | grep -o '"[A-Z]*"' | tr -d '"' | paste -sd' ' -)"
+if ! grep -q '#define NTHEME 10' "$RT/app/app.c" || [ "$THEME_ORDER" != "NEON ACID INFRA ICE MONO EMBER VIOLET FOREST BLOOD SOLAR" ] || ! grep -q '"SOLAR"' "$RT/base/device/gfx.c"; then
+    echo "ERROR: theming-v32 patch did not apply (NTHEME / table order: $THEME_ORDER)" >&2
+    exit 1
+fi
+# v32: the ten palettes must be ten — no shared rows, no shared hue
+# steps (the pre-v32 collisions are what this build exists to fix).
+if ! python3 "$HERE/tools/check_palettes.py" "$RT/base/device/gfx.c"; then
+    echo "ERROR: palette distinctness check failed" >&2
+    exit 1
+fi
+
+# v36: the K5 ENGINE selection fix — guards, not a patch (the code
+# lives in unity_r36s.c / app.c / the assembled host.c directly).
+# v35 shipped with r36s_knob_count stopping at PG_LINE, so K5 was
+# unselectable on LINE SEQ / LINE B / LINE BS, and with the strip
+# window following only the last TURNED knob, so a selected K5
+# was invisible until turned. The unit tests missed both because
+# test_evdev.c stubs r36s_knob_count. These greps make the build
+# FAIL if any leg of the fix is lost: the count's range, the
+# selection push in the assembled host.c, the window's shadow
+# rule in app.c, and the header's declarations.
+if ! grep -q 'ui.page <= PG_LINE_BS ? 5 : 4' "$HERE/unity_r36s.c" || ! grep -q 'r36s_note_knob_sel(knob_sel)' "$HERE/host.c" || ! grep -q 'r36s_knob_sel_shadow()' "$RT/app/app.c" || ! grep -q 'void r36s_note_knob_sel' "$HERE/r36s.h"; then
+    echo "ERROR: v36 K5 selection fix incomplete (knob count range / selection push / window shadow)" >&2
+    exit 1
+fi
+
 OUT="$HERE/build"
 TARGET="${1:-native}"
+
+# wf11: the host inject hook in the vendored Goom core (the
+# WARP FACTOR 11 VIS mode draws the dancers into the frame the
+# zoom filter is about to read, so the field warps them — see
+# part_vis.c). The patch adds goom_set_inject_cb (goom.h,
+# goom_plugin_info.h, goom_core.c) and NOTHING else; with no
+# callback registered the core behaves exactly as vendored.
+# Same pattern as the rt/ patches: guarded by a grep for the
+# marker, and the build FAILS if the hook does not take.
+PATCH="$HERE/patches/wf11-goom-inject.patch"
+if [ -f "$PATCH" ] && ! grep -q 'goom_set_inject_cb' "$HERE/goom/goom.h"; then
+    echo "applying $PATCH (Goom host inject hook for WARP FACTOR 11)..."
+    (cd "$HERE" && patch -p1 < "$PATCH")
+fi
+if ! grep -q 'goom_set_inject_cb' "$HERE/goom/goom.h" || ! grep -q 'inject_cb' "$HERE/goom/goom_core.c"; then
+    echo "ERROR: wf11-goom-inject patch did not apply to $HERE/goom" >&2
+    exit 1
+fi
 
 # v17: Goom — the vendored GStreamer goom core (src/goom/, LGPL-2.0+),
 # plain C, no BUILD_MMX (the x86 asm is skipped, the plain C fallback
@@ -78,7 +448,7 @@ GOOM_SRC="goom/config_param.c goom/convolve_fx.c goom/drawmethods.c \
   goom/filters.c goom/flying_stars_fx.c goom/goom_core.c goom/goom_tools.c \
   goom/graphic.c goom/ifs.c goom/lines.c goom/mathtools.c goom/plugin_info.c \
   goom/sound_tester.c goom/surf3d.c goom/tentacle3d.c goom/v3d.c"
-GOOM_CFLAGS="-O2 -std=gnu11 -Wall -DHAVE_INTTYPES_H -I$HERE/goom -I$HERE/goom-shim"
+GOOM_CFLAGS="-O2 -std=gnu11 -Wall -DHAVE_INTTYPES_H -I$HERE/goom -I$HERE/goom-shim -ffile-prefix-map=$HERE=/warp-src"
 GOOM_OBJS=""
 build_goom() {   # $1 = compiler, $2 = extra flags (e.g. -mcpu), $3 = object suffix
     local cc="$1" extra="$2" suf="$3"
@@ -96,6 +466,53 @@ build_goom() {   # $1 = compiler, $2 = extra flags (e.g. -mcpu), $3 = object suf
 # base/include, base/lib, base/device) + the generated font header.
 INCS="-I$HERE -I$RT/app -I$RT/app/dsp -I$RT/base/include -I$RT/base/lib -I$RT/base/device -I$GEN -I$HERE/goom-shim"
 CFLAGS="-O3 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -fno-strict-aliasing $INCS"
+# Name scrub: __FILE__ strings (the stb_image.h asserts) must not
+# embed this tree's absolute build path in the shipped binary.
+CFLAGS="$CFLAGS -ffile-prefix-map=$HERE=/warp-src"
+# v24-p1: the MACRO DSP backend (part_macro.cpp + the vendored DSP).
+# It compiles only when the vendored tree is present (macro_dsp/).
+# Without it the track runs on the from-scratch stub voice in
+# part_macro.c (no -DMACRO_USE_DSP), and part_macro.cpp is not
+# compiled at all. Voice::Init registers all 24 engines, so every
+# plaits/dsp .cc must be compiled, not just the subset's — the
+# registry would not link otherwise. (v29: the tree is vendored —
+# the DSP has landed; the stub remains only as the no-tree
+# fallback for the unit-test build.)
+# Call build_macro_dsp BEFORE compiling host.c: it sets
+# MACRO_DSP_FLAGS, which host.c (via part_macro.c) needs.
+MACRO_DSP_FLAGS=""
+MACRO_DSP_OBJS=""
+build_macro_dsp() {
+    # $1 = C++ compiler, $2 = extra CPU flags, $3 = object suffix
+    local cxx="$1" cpu="$2" suf="$3"
+    if [ ! -d "$HERE/macro_dsp" ]; then return 0; fi
+    echo "macro: vendored DSP present — building the real backend (stub voice off)"
+    MACRO_DSP_FLAGS="-DMACRO_USE_DSP"
+    local cxxflags="-O3 -std=gnu++17 -Wall -Wextra -Wno-unused-parameter -fno-strict-aliasing $cpu -I$HERE -I$HERE/macro_dsp -DTEST -ffile-prefix-map=$HERE=/warp-src"
+    # -DTEST: plaits/user_data.h is MCU-only without it (it
+    # includes <stm32f37x_conf.h>); under TEST it uses mock flash
+    # functions and UserData::ptr() returns NULL, so SixOp falls
+    # back to the factory fm_patches_table — exactly what the
+    # subset wants (see MACRO_DSP_NOTES.md).
+    # shellcheck disable=SC2086
+    $cxx $cxxflags -c "$HERE/part_macro.cpp" -o "$OUT/macro${suf}.o"
+    $cxx $cxxflags -c "$HERE/macro_dsp/plaits/dsp/voice.cc" -o "$OUT/macro-voice${suf}.o"
+    $cxx $cxxflags -c "$HERE/macro_dsp/plaits/resources.cc" -o "$OUT/macro-resources${suf}.o"
+    # v29 landing deviation from MACRO_DSP_NOTES.md: the notes said
+    # no stmlib .cc was needed, but the speech engine references
+    # stmlib::lut_pitch_ratio_low/high, which live in units.cc —
+    # so units.cc is vendored and compiled too.
+    $cxx $cxxflags -c "$HERE/macro_dsp/stmlib/dsp/units.cc" -o "$OUT/macro-units${suf}.o"
+    $cxx $cxxflags -c "$HERE/macro_dsp/stmlib/utils/random.cc" -o "$OUT/macro-random${suf}.o"
+    $cxx $cxxflags -c "$HERE/macro_dsp/stmlib/dsp/atan.cc" -o "$OUT/macro-atan${suf}.o"
+    MACRO_DSP_OBJS="$OUT/macro${suf}.o $OUT/macro-voice${suf}.o $OUT/macro-resources${suf}.o $OUT/macro-units${suf}.o $OUT/macro-random${suf}.o $OUT/macro-atan${suf}.o"
+    local f base
+    for f in $(find "$HERE/macro_dsp/plaits/dsp" -name "*.cc" ! -name "voice.cc" | LC_ALL=C sort); do   # sorted: find's order is filesystem-dependent and the link order must reproduce byte-identically from a clean copy (v29 proof catch)
+        base=$(basename "$f" .cc)
+        $cxx $cxxflags -c "$f" -o "$OUT/macro-${base}${suf}.o"
+        MACRO_DSP_OBJS="$MACRO_DSP_OBJS $OUT/macro-${base}${suf}.o"
+    done
+}
 # v10: the engine must never be a wasm module again — fail the build
 # if any wasm3 reference creeps back into the harness sources.
 if grep -q 'wasm3\.h\|m3_NewEnvironment\|m3_CallV' "$HERE/host.c" "$HERE/unity_r36s.c"; then
@@ -111,10 +528,84 @@ if [ "$TARGET" = "arm64" ]; then
     BIN="$OUT/host-aarch64"
     # Tune for the R36S's CPU (4x Cortex-A35, RK3326).
     CFLAGS="$CFLAGS -mcpu=cortex-a35"
+    # Flagship: ONE binary for KNULLI and ArkOS. ArkOS's glibc is
+    # believed 2.31/2.36, KNULLI's is 2.40 — so the binary must not
+    # require anything newer than GLIBC_2.31. The toolchain sysroot's
+    # libc carries symbols up to 2.39, so a plain build cannot be
+    # trusted to cap there; instead, when the Debian bullseye
+    # (glibc 2.31) sysroot is present at ../../sysroot-bullseye
+    # (override: WARP_SYSROOT=<dir>; WARP_SYSROOT= disables), compile
+    # AND link against it, and the version check at the end FAILS if
+    # anything above GLIBC_2.31 slipped in. Without the sysroot the
+    # build behaves exactly as before (KNULLI-only guarantee).
+    #
+    # --sysroot alone is NOT enough with Ubuntu's cross GCC, in
+    # either direction: its include and library search paths live
+    # under the gcc-cross prefix and ignore the sysroot (a
+    # hello-world still bound GLIBC_2.34, and the 2.39 headers
+    # redirected strtol/sscanf to their __isoc23_* forms); while
+    # WITH --sysroot, an -I/-isystem path inside the sysroot is
+    # demoted to its sysroot-relative standard position — behind
+    # the toolchain's own headers. So the sysroot is pinned
+    # explicitly, differently for compiling and linking:
+    #   compile: -B <sysroot gcc-10 dir + multiarch lib dirs> so
+    #     startfiles come from bullseye, and plain -I for the
+    #     bullseye headers (glibc 2.31; libstdc++-10 via
+    #     -nostdinc++ and the c++/10 pair) so they WIN over the
+    #     toolchain's 2.39 headers. No --sysroot here.
+    #   link: --sysroot + the same -B set, so the absolute paths
+    #     inside bullseye's libc.so linker script resolve into
+    #     the sysroot and every library is bullseye's.
+    # The bullseye compiler runtime (libgcc-10-dev /
+    # libstdc++-10-dev in the sysroot) is REQUIRED, not optional:
+    # the toolchain's own static runtimes were built for a newer
+    # glibc and hard-reference symbols that do not exist in 2.31
+    # at all — _dl_find_object (2.35, libgcc_eh unwind),
+    # arc4random (2.36, libstdc++ random_device) and
+    # __libc_single_threaded (2.32, libstdc++) — so no flag trick
+    # could save them; the matching bullseye archives are the
+    # honest fix. See ../../sysroot-bullseye/README.md.
+    #
+    # -lpthread/-ldl/-lrt ride along in the sysroot link: under
+    # glibc 2.31 those are still real libraries (they folded into
+    # libc only in 2.34); they are only added in the sysroot
+    # branch, to keep the no-sysroot link line identical to before.
+    SYSROOT="${WARP_SYSROOT-$HERE/../../sysroot-bullseye}"
+    SYSROOT_B=""
+    SYSROOT_FLAGS=""
+    SYSROOT_CXXFLAGS=""
+    SYSROOT_INCS=""
+    SYSROOT_LDFLAGS=""
+    SYSROOT_LIBS=""
+    if [ -n "$SYSROOT" ] && [ -f "$SYSROOT/lib/aarch64-linux-gnu/libc.so.6" ]; then
+        SYSROOT_B="-B$SYSROOT/usr/lib/gcc/aarch64-linux-gnu/10/ -B$SYSROOT/usr/lib/aarch64-linux-gnu/ -B$SYSROOT/lib/aarch64-linux-gnu/"
+        SYSROOT_INCS="-I$SYSROOT/usr/include -I$SYSROOT/usr/include/aarch64-linux-gnu"
+        SYSROOT_FLAGS="$SYSROOT_B $SYSROOT_INCS"
+        SYSROOT_CXXFLAGS="-nostdinc++ -I$SYSROOT/usr/include/c++/10 -I$SYSROOT/usr/include/aarch64-linux-gnu/c++/10"
+        SYSROOT_LDFLAGS="--sysroot=$SYSROOT $SYSROOT_B"
+        SYSROOT_LIBS="-lpthread -ldl -lrt"
+        CFLAGS="$CFLAGS $SYSROOT_FLAGS"
+        echo "arm64: sysroot $SYSROOT (glibc 2.31 target — one binary for KNULLI + ArkOS)"
+    else
+        SYSROOT=""
+        echo "arm64: no bullseye sysroot found — toolchain sysroot build (KNULLI only)"
+    fi
     # libasound for the cross build: bundled copy first (the port zip
     # is self-contained), then the cross sysroot, if it has one.
+    # EXCEPT in the bullseye-sysroot build: the bundled libasound is
+    # an Ubuntu build whose own versioned references (dlopen and
+    # pthread_* @GLIBC_2.34, __isoc23_* @GLIBC_2.38, stat64
+    # @GLIBC_2.33) cannot be satisfied by a 2.31 link — the linker
+    # quite rightly refuses it. So in sysroot mode the link uses
+    # bullseye's own libasound (libasound2-dev, in the sysroot)
+    # and its headers. At run time nothing changes: the device
+    # (KNULLI or ArkOS) supplies its own libasound.so.2 either way.
     ASOUND_INC=""; ASOUND_LIB=""
-    if [ -d "$HERE/asound-arm64/include/alsa" ] && [ -f "$HERE/asound-arm64/lib/libasound.so" ]; then
+    if [ -n "$SYSROOT" ] && [ -f "$SYSROOT/usr/lib/aarch64-linux-gnu/libasound.so" ]; then
+        ASOUND_INC="-I$SYSROOT/usr/include"
+        ASOUND_LIB="-L$SYSROOT/usr/lib/aarch64-linux-gnu"
+        echo "arm64: libasound from the bullseye sysroot (bundled copy needs GLIBC_2.34+ itself)"
+    elif [ -d "$HERE/asound-arm64/include/alsa" ] && [ -f "$HERE/asound-arm64/lib/libasound.so" ]; then
         ASOUND_INC="-I$HERE/asound-arm64/include"
         ASOUND_LIB="-L$HERE/asound-arm64/lib"
     elif [ -d /usr/aarch64-linux-gnu/include/alsa ] && [ -f /usr/aarch64-linux-gnu/lib/libasound.so ]; then
@@ -129,14 +620,29 @@ if [ "$TARGET" = "arm64" ]; then
     # static helpers the app does not use in this configuration (the
     # device build has the same); host.c keeps the warning on.
     # shellcheck disable=SC2086
-    $CC $CFLAGS $ASOUND_INC -c "$HERE/host.c" -o "$OUT/host-aarch64.o"
+    # NOTE the flag order in the C++ compiler string: the c++/10
+    # -I dirs must come BEFORE the C -I dirs. With the C dirs
+    # first, <cstdlib>'s <stdlib.h> resolves to the toolchain's
+    # header despite the sysroot copy existing (cpp search-order
+    # quirk, verified with -H); C++-dirs-first is also the order
+    # g++ itself uses for its own defaults.
+    build_macro_dsp "aarch64-linux-gnu-g++ $SYSROOT_B $SYSROOT_CXXFLAGS $SYSROOT_INCS" "-mcpu=cortex-a35" "-aarch64"
+    $CC $CFLAGS $MACRO_DSP_FLAGS $ASOUND_INC -c "$HERE/host.c" -o "$OUT/host-aarch64.o"
     $CC $CFLAGS -Wno-unused-function $ASOUND_INC -c "$HERE/unity_r36s.c" -o "$OUT/unity-aarch64.o"
-    $CC -O2 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -fno-strict-aliasing $INCS $ASOUND_INC \
+    $CC -O2 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -fno-strict-aliasing $INCS $SYSROOT_FLAGS $ASOUND_INC \
         -c "$RT/app/dsp/psy.c" -o "$OUT/psy-aarch64.o"
-    build_goom "$CC" "-mcpu=cortex-a35" "-aarch64"
+    build_goom "$CC" "-mcpu=cortex-a35 $SYSROOT_FLAGS" "-aarch64"
+    # v29: with the MACRO DSP objects in the link the binary carries
+    # C++ — link with the C++ driver, and pin libstdc++/libgcc
+    # statically: KNULLI's own libstdc++ is of unknown vintage and
+    # the host must not depend on its GLIBCXX symbols.
+    LINKDRV="$CC"; LINKCXX=""
+    if [ -n "$MACRO_DSP_OBJS" ]; then
+        LINKDRV="aarch64-linux-gnu-g++"; LINKCXX="-static-libstdc++ -static-libgcc"
+    fi
     # shellcheck disable=SC2086
-    $CC -o "$BIN" "$OUT/host-aarch64.o" "$OUT/unity-aarch64.o" "$OUT/psy-aarch64.o" $GOOM_OBJS \
-        $ASOUND_LIB -lasound -lm
+    $LINKDRV $SYSROOT_LDFLAGS $LINKCXX -o "$BIN" "$OUT/host-aarch64.o" "$OUT/unity-aarch64.o" "$OUT/psy-aarch64.o" $GOOM_OBJS $MACRO_DSP_OBJS \
+        $ASOUND_LIB -lasound -lm $SYSROOT_LIBS
     echo "built $BIN"
     file "$BIN"
     aarch64-linux-gnu-strip "$BIN" || true
@@ -148,6 +654,9 @@ if [ "$TARGET" = "arm64" ]; then
     if ! aarch64-linux-gnu-readelf -d "$BIN" | grep -q "libasound.so.2"; then
         echo "ERROR: binary does not link libasound.so.2" >&2; exit 1
     fi
+    if aarch64-linux-gnu-readelf -d "$BIN" | grep -q "libstdc++.so"; then
+        echo "ERROR: binary dynamically links libstdc++ — it must be static (v29)" >&2; exit 1
+    fi
     if aarch64-linux-gnu-readelf --version-info "$BIN" 2>/dev/null | grep -qE "GLIBC_2\.(4[0-9]|[5-9][0-9])"; then
         echo "ERROR: binary requires GLIBC_2.40+ — it would not run on KNULLI (glibc 2.40)" >&2
         aarch64-linux-gnu-readelf --version-info "$BIN" | grep -E "GLIBC_2\." | sort -u
@@ -155,6 +664,17 @@ if [ "$TARGET" = "arm64" ]; then
     fi
     echo "glibc versions required:"
     aarch64-linux-gnu-readelf --version-info "$BIN" 2>/dev/null | grep -oE "GLIBC_2\.[0-9]+" | sort -uV | tail -n 3
+    # Flagship: in the sysroot build the 2.31 cap is a hard gate,
+    # not a report — if any symbol needs GLIBC_2.32 or newer, the
+    # binary would fail to start on ArkOS, so fail here instead.
+    if [ -n "$SYSROOT" ]; then
+        if aarch64-linux-gnu-readelf --version-info "$BIN" 2>/dev/null | grep -qE "GLIBC_2\.(3[2-9]|[4-9][0-9])"; then
+            echo "ERROR: sysroot build requires GLIBC_2.32+ — the 2.31 cap failed (would not run on ArkOS)" >&2
+            aarch64-linux-gnu-readelf --version-info "$BIN" | grep -E "GLIBC_2\." | sort -u
+            exit 1
+        fi
+        echo "glibc cap: OK — nothing above GLIBC_2.31 required (one binary for KNULLI + ArkOS)"
+    fi
 elif [ "$TARGET" = "native" ]; then
     CC="${CC:-cc}"
     BIN="$OUT/host-x86_64"
@@ -165,13 +685,19 @@ elif [ "$TARGET" = "native" ]; then
         exit 1
     fi
     # shellcheck disable=SC2086
-    $CC $CFLAGS -c "$HERE/host.c" -o "$OUT/host-x86_64.o"
+    build_macro_dsp g++ "" "-x86_64"
+    $CC $CFLAGS $MACRO_DSP_FLAGS -c "$HERE/host.c" -o "$OUT/host-x86_64.o"
     $CC $CFLAGS -Wno-unused-function -c "$HERE/unity_r36s.c" -o "$OUT/unity-x86_64.o"
     $CC -O2 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -fno-strict-aliasing $INCS \
         -c "$RT/app/dsp/psy.c" -o "$OUT/psy-x86_64.o"
     build_goom "$CC" "" "-x86_64"
+    # v29: link with the C++ driver when the MACRO DSP objects are
+    # in the link (same as the arm64 branch, minus the static pin —
+    # the build machine's own libstdc++ is fine here).
+    LINKDRV="$CC"
+    if [ -n "$MACRO_DSP_OBJS" ]; then LINKDRV="g++"; fi
     # shellcheck disable=SC2086
-    $CC -o "$BIN" "$OUT/host-x86_64.o" "$OUT/unity-x86_64.o" "$OUT/psy-x86_64.o" $GOOM_OBJS -lasound -lm
+    $LINKDRV -o "$BIN" "$OUT/host-x86_64.o" "$OUT/unity-x86_64.o" "$OUT/psy-x86_64.o" $GOOM_OBJS $MACRO_DSP_OBJS -lasound -lm
     echo "built $BIN"
     file "$BIN"
     strip "$BIN" || true
@@ -182,8 +708,15 @@ elif [ "$TARGET" = "test" ]; then
         exit 1
     fi
     build_goom "$CC" "" "-test"
+    # v29: the sine stub is deleted — the tests link the real DSP
+    # backend (part_macro.cpp + macro_dsp/), built with the host
+    # g++. The test compile itself stays C; only the link needs
+    # libstdc++ for the C++ objects.
+    build_macro_dsp g++ "" "-test"
+    TESTCXXLIBS=""
+    if [ -n "$MACRO_DSP_OBJS" ]; then TESTCXXLIBS="-lstdc++"; fi
     # shellcheck disable=SC2086
-    $CC $CFLAGS -o "$OUT/test_evdev" "$HERE/test_evdev.c" $GOOM_OBJS -lasound -lm
+    $CC $CFLAGS $MACRO_DSP_FLAGS -o "$OUT/test_evdev" "$HERE/test_evdev.c" $GOOM_OBJS $MACRO_DSP_OBJS -lasound -lm $TESTCXXLIBS
     echo "built $OUT/test_evdev"
     "$OUT/test_evdev"
 else

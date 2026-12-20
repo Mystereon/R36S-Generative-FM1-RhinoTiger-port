@@ -1,13 +1,60 @@
 #!/bin/bash
-# WARP for the R36S (KNULLI) — launcher, v23 (NATIVE, 40 VIS modes incl.
+# WARP for the R36S (KNULLI) — launcher, v28 (NATIVE, 40 VIS modes incl.
 # scene modes, WARP splash, real-music hooks at full speed — 24 hooks,
 # DX7 voices, CALIB page, global tempo 50..250 BPM, USB MIDI clock out
 # when the kernel offers a MIDI device, two-step quit, play/pause
-# indicator, GO-Super button mapping).
-# v23: the install is renamed from RhinoTiger to Warp — the folder is
-# Warp/, the launcher Warp.sh, the binary warp-host. A legacy
-# RhinoTiger/ folder is still run if Warp/ is missing (see below),
-# and the host migrates a legacy rhinotiger.flash / rhinotiger.store0.
+# indicator, GO-Super button mapping, MACRO track + DICE page, hooks
+# mix lift + key-following, 60-genre system, GLITCH knob, HOOK mixer
+# track, WARP effect, dice full re-roll, nine screen themes).
+# v28: seven changes — the splash is the new logo (orange taglines:
+# "Open Source evolving sauce" / "made for free to free you"); the
+# idle TIMEOUT knob moves from CALIB to GLOBAL K1 (OFF / 30 s / 60 s /
+# 2 min / 5 min / 10 min, default 60 s, saved so it stays set; K1 was
+# LIGHTS, dead on the R36S); GLOBAL K4 is a WARP amount knob (0..100,
+# default 50) for the new WARP effect, which replaces FREEZE on the
+# ECHO grid and in the auto-FX (spacey, phasey, flangey, sparse
+# glitch chops; amount 0 = clean); the eight worlds are renamed
+# (MIRE FM, ROOTROT, FROSTWIRE, BOUNCY CASTLE, HEAVY WATER, LIVE
+# WIRE, CRYSTAL WASPS, QUICKSILVER — same indices, saved settings
+# migrate); the DICE roll re-rolls the whole generative state (genre,
+# world, macros, line style, part types, seed) and everything mixes
+# in over four bars (the tempo never moves, a playing hook keeps
+# playing, GENRE-LOCK is bypassed for the roll itself); four more
+# screen themes (EMBER, VIOLET, FOREST, BLOOD — appended after the
+# five, so a saved theme still selects the same one); and a fix:
+# the idle screensaver now opens properly from any page (in v27 it
+# closed again a frame later when the box had been left on GLOBAL,
+# MIX, HOOKS or another page but MAIN/VIS).
+# v27: two changes — the idle screensaver shows the VIS as pure picture
+# (no title row, no info text, no beat border while idle; the normal VIS
+# and everything on wake is unchanged), and a TIMEOUT knob on the CALIB
+# page (D-pad U/D: OFF / 30 s / 60 s / 2 min / 5 min / 10 min, default
+# 60 s, saved in warp.store2 so it stays set).
+# v26: two changes — rotation now works on any page (a hook keeps
+# playing off the HOOKS page and through the 60 s screensaver, and
+# rotation picks a new hook at each AUTO PLAY chapter change whatever
+# page is open); and a 7th MIX track called HOOK (slightly narrower
+# strips) — K1 selects it like an engine, K2 is the hook bus level,
+# K3 is the hook VOICE (LUSH / DX9.*), K4 mutes the hook bus.
+# v25: three changes — one global BPM, set only by you (the GROOVE
+# TEMPO knob); picking a genre never touches the tempo (its BPM is
+# shown as the design tempo only) and GENRE-LOCK no longer moves the
+# chapter tempo base; hooks default OFF (ROTATE defaults OFF, so no
+# hook starts by itself — A on HOOKS turns rotation on); and a
+# GLITCH knob on the MIX page (K3, KICK/BASS only) — a 0..100 random
+# chop (1/8) / reverse / stutter amount, 0 = clean.
+# v24: three new things — a MACRO track (a generative 16-step melodic
+# line over the engine, with a tumbling 3D dice page that picks the
+# engine + config) and smooth 2-beat crossfades; hooks brought forward
+# in the mix (-7 dB) and each one now sets the key of the generated
+# backing; a GENRE page with 60 genres, each a real preset, plus
+# GENRE-LOCK. The DSP behind the MACRO track is a from-scratch stub
+# in this build (see src/MACRO_DSP_NOTES.md) — the real
+# macro-oscillator DSP is not vendored yet.
+# v23: the install is named Warp — the folder is Warp/, the
+# launcher Warp.sh, the binary warp-host. (Pre-Warp legacy installs
+# under the old name are no longer picked up: see the folder choice
+# below.)
 # v12: the engine is compiled straight to ARM code now — no WASM
 # interpreter, no .rfm1 module. The host runs the firmware's own C
 # sources (app/app.c + app/dsp/psy.c) directly, so it should run at
@@ -16,32 +63,69 @@
 # =512/48000 (OZMA 0.9.5's KNULLI practice), studio-mode CPU (all
 # cores online, performance governor, floor raised — saved and
 # restored on exit), and an amixer dump in the diagnostics.
+# Flagship: one binary for KNULLI and ArkOS — the host is built
+# against glibc 2.31 (Debian bullseye sysroot), so it runs on any
+# device glibc >= 2.31. The launcher checks the device glibc at
+# startup, logs the version and a one-line verdict to launch.log,
+# and stops only if the glibc is genuinely too old (see the
+# "glibc check" block below, right after the folder is chosen).
 # Correct PortMaster layout: this .sh lives in roms/ports/ itself,
 # with its data folder beside it: roms/ports/Warp/
 #   roms/ports/Warp.sh
 #   roms/ports/Warp/warp-host
 # Quit from inside the app with START+SELECT.
 HERE="$(cd "$(dirname "$0")" && pwd)"
-# v23: the Warp folder first; a legacy RhinoTiger/ folder (v22 or
-# earlier) is still run if Warp/ is missing, so a bad unzip does not
-# leave the user with nothing — the log says so, and the host
-# migrates the legacy settings. HOST_BIN is the binary to run,
-# LOG_NAME the host log it writes.
-LEGACY=""
+# The Warp folder first, then beside the launcher itself. HOST_BIN
+# is the binary to run, LOG_NAME the host log it writes. Pre-Warp
+# legacy folders under the old install name are not detected.
 if [ -f "$HERE/Warp/warp-host" ]; then
   CD="$HERE/Warp"; HOST_BIN="warp-host"
 elif [ -f "$HERE/warp-host" ]; then
   CD="$HERE"; HOST_BIN="warp-host"
-elif [ -f "$HERE/RhinoTiger/rhinotiger-host" ]; then
-  CD="$HERE/RhinoTiger"; HOST_BIN="rhinotiger-host"; LEGACY=1
-elif [ -f "$HERE/RhinoTiger/RhinoTiger/rhinotiger-host" ]; then
-  CD="$HERE/RhinoTiger/RhinoTiger"; HOST_BIN="rhinotiger-host"; LEGACY=1
 else
   CD="$HERE/Warp"; HOST_BIN="warp-host"
 fi
-if [ -n "$LEGACY" ]; then LOG_NAME="rhinotiger-host.log"; else LOG_NAME="warp-host.log"; fi
+LOG_NAME="warp-host.log"
 cd "$CD" || exit 1
-[ -n "$LEGACY" ] && echo "legacy: running the old RhinoTiger folder — please move to the Warp/ folder" >> launch.log 2>&1
+# --- glibc check (flagship) ---
+# One binary serves KNULLI (glibc 2.40) and ArkOS (glibc 2.31+):
+# the host only needs GLIBC_2.31-or-older symbols, so any device
+# glibc >= 2.31 runs it. Log the device's glibc and a one-line
+# verdict BEFORE anything else runs, so a too-old system is
+# diagnosable from launch.log alone. Detection failure never
+# blocks (unknown version -> log and continue); only a genuinely
+# too-old glibc stops the launch, with the verdict logged and the
+# log flushed to the card first.
+GLIBC_VER=""
+GLIBC_SRC=""
+if command -v getconf >/dev/null 2>&1; then
+  GLIBC_VER="$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $NF}')"
+  [ -n "$GLIBC_VER" ] && GLIBC_SRC="getconf"
+fi
+if [ -z "$GLIBC_VER" ] && command -v ldd >/dev/null 2>&1; then
+  GLIBC_VER="$(ldd --version 2>/dev/null | head -n 1 | awk '{print $NF}')"
+  [ -n "$GLIBC_VER" ] && GLIBC_SRC="ldd"
+fi
+case "$GLIBC_VER" in
+  ''|*[!0-9.]*)
+    echo "glibc: could not determine the device glibc version - continuing anyway (Warp needs >= 2.31)" >> launch.log 2>&1
+    ;;
+  *)
+    GLIBC_MAJ="${GLIBC_VER%%.*}"
+    GLIBC_REST="${GLIBC_VER#*.}"
+    GLIBC_MIN="${GLIBC_REST%%.*}"
+    case "$GLIBC_MAJ" in ''|*[!0-9]*) GLIBC_MAJ=0 ;; esac
+    case "$GLIBC_MIN" in ''|*[!0-9]*) GLIBC_MIN=0 ;; esac
+    if [ "$GLIBC_MAJ" -gt 2 ] || { [ "$GLIBC_MAJ" -eq 2 ] && [ "$GLIBC_MIN" -ge 31 ]; }; then
+      echo "glibc: $GLIBC_VER - OK (>= 2.31 required, via $GLIBC_SRC)" >> launch.log 2>&1
+    else
+      echo "glibc: $GLIBC_VER - TOO OLD, Warp needs 2.31+ (via $GLIBC_SRC); not starting" >> launch.log 2>&1
+      sync 2>/dev/null || true
+      exit 1
+    fi
+    ;;
+esac
+# --- end glibc check ---
 # Windows/SD copies strip the Unix exec bit: restore it every launch.
 chmod +x "./$HOST_BIN" 2>/dev/null
 # v9: studio mode (OZMA 0.9.5's launcher practice, R36S subset).
@@ -284,9 +368,30 @@ if pidof pipewire >/dev/null 2>&1; then
 else
   echo "pipewire: PIPEWIRE_LATENCY=$PIPEWIRE_LATENCY (no pipewire process found — harmless if PipeWire is not running)" >> launch.log 2>&1
 fi
+# max2fix: console cursor hush. fbcon draws its blinking cursor
+# into the same framebuffer memory the host presents to; on a
+# system where the host presents through fb0 (dArkOS under
+# EmulationStation) that cursor flashes through the picture at
+# the top-left — the designer's device video showed it. Stop
+# the blink while Warp runs (the host attempts the same from
+# its side, and restores its own value on exit); the value
+# found here is restored when the launcher exits. Best-effort:
+# a missing sysfs knob or a refused write never blocks a launch.
+CURSOR_BLINK_F="/sys/class/graphics/fbcon/cursor_blink"
+CURSOR_BLINK_OLD=""
+if [ -f "$CURSOR_BLINK_F" ]; then
+  CURSOR_BLINK_OLD=$(cat "$CURSOR_BLINK_F" 2>/dev/null)
+  if echo 0 > "$CURSOR_BLINK_F" 2>/dev/null; then
+    echo "cursor: fbcon cursor_blink $CURSOR_BLINK_OLD -> 0 while Warp runs" >> launch.log 2>&1
+  fi
+fi
+cursor_restore() {
+  [ -n "$CURSOR_BLINK_OLD" ] && echo "$CURSOR_BLINK_OLD" > "$CURSOR_BLINK_F" 2>/dev/null
+  return 0
+}
 # v9: studio-mode CPU on, with restore on exit (trap covers a kill
 # as well as a clean exit). v12: the trap also stops the sync loop.
-trap 'sync_loop_stop; studio_off' EXIT INT TERM HUP
+trap 'sync_loop_stop; studio_off; cursor_restore' EXIT INT TERM HUP
 studio_on
 # v11: the host takes no module argument — the engine is compiled in.
 # v11 PRE-FLIGHT: v10's device run HUNG — the launcher preamble
@@ -328,6 +433,7 @@ echo "host args:${HOST_ARGS:- (none)}" >> launch.log 2>&1
 HOST_RC=$?
 sync_loop_stop
 studio_off
+cursor_restore
 echo "WARP exited (code $HOST_RC) at $(date 2>/dev/null || echo unknown). See launch.log and $LOG_NAME in this folder." >> launch.log 2>&1
 # v8: fold the background holder scan into launch.log if it produced
 # anything, so one file tells the story. holder-scan.log itself stays
