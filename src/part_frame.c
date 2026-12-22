@@ -75,7 +75,7 @@
 /* the page flags + friends, defined in their own parts below
  * (tentative declarations — the vis_active pattern). */
 static int hooks_active, calib_active, macro_active, dice_active;
-static int genre_active, controls_active, tess_active, scope_active, idle_active;
+static int genre_active, controls_active, tess_active, scope_active, idle_active, breaks_active;
 static void render_vis(void);
 static int page_cycle_index(void);
 static const char *page_pos_text(void);
@@ -180,6 +180,7 @@ static void frame_compose(void)
     /* --- the mini-viz picture, refreshed at half rate --- */
     if (tess_active) { brutal_compose(); return; }   /* DSv1: TESSERACT — skeleton only, NO preview (its own viz) */
     if (scope_active) { brutal_compose(); return; }   /* wf11: OSCILLOSCOPE — the same treatment (its own viz) */
+    if (breaks_active) { brutal_compose(); return; }   /* wf13: BREAKS — the same treatment (its own page) */
     if (++frame_viz_tick >= 2) {
         frame_viz_tick = 0;
         frame_viz_refresh();

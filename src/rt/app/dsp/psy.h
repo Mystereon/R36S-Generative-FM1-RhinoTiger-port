@@ -23,6 +23,7 @@ void ps_restart(void);                 /* from the top now (a MIDI start while p
 void ps_ext_bpm(float bpm);            /* a MIDI clock's tempo over the world's (0: none) */
 int ps_playing(void);
 int ps_bar(void);                      /* bars since PLAY (the screen, the host's checks) */
+double ps_cycle_pos(void);             /* wf14: the transport's position in the 4-bar cycle, in ticks, fractional */
 void ps_render(float *l, float *r, uint32_t n);   /* stereo, about -1..1 */
 
 /* the parameters (the pages show them four at a time; app.c lays them out). New ones go at the end: a test's
@@ -355,6 +356,18 @@ int ps_hook_voice_now(void);
 const char *ps_hook_voice_name(int v);
 void ps_hook_meter(float peak);
 float ps_hook_meter_now(void);
+/* wf13: the MIX BREAKS track (track 8) — a second host track on
+ * the HOOK pattern: the host's live-chop break instrument (engine
+ * BREAKS, dsp 44), not a firmware part, so the host supplies its
+ * level (0..100, 100 = unity), its mute and its meter exactly as
+ * it does for HOOK. The knob state lives here; the host reads it
+ * and applies it in breaks_mix. Session-only, never saved. */
+void ps_breaks_level(int v);
+int ps_breaks_level_now(void);
+void ps_breaks_mute(int m);
+int ps_breaks_mute_now(void);
+void ps_breaks_meter(float peak);
+float ps_breaks_meter_now(void);
 /* the GLITCH knob's STUTTER slice, ticks, by amount: the stutter
  * build's own slice lengths (24/12/6/3 = 1/4, 1/8, 1/16, 1/32), so
  * the harder the knob the shorter the stutter. 0 means no glitch. */

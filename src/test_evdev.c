@@ -197,6 +197,19 @@ void ps_set(int p, int v)
     if (p == P_DETAIL) stub_detail = c;
 }
 int ps_bpm(void) { return 136 + ps_get(P_TEMPO); }   /* v24: the stub tempo follows P_TEMPO, as the real ps_bpm does */
+/* wf14: the simulated transport behind the ps_cycle_pos stub.
+ * The loop engines read their cycle position from it; the loop
+ * tests' render helpers advance it per chunk rendered (the
+ * bench's ps_render), at the stub tempo and the host rate, and
+ * tests place it with stub_transport_seek(). 384 ticks a cycle. */
+static double stub_cycle_ticks = 0.0;
+double ps_cycle_pos(void) { return stub_cycle_ticks; }
+static void stub_transport_seek(double ticks) { stub_cycle_ticks = ticks; }
+static void stub_transport_advance(uint32_t frames)
+{
+    stub_cycle_ticks += (double)frames * ((double)ps_bpm() * 24.0 / (60.0 * (double)host_audio_rate()));
+    if (stub_cycle_ticks >= 384.0) stub_cycle_ticks = fmod(stub_cycle_ticks, 384.0);
+}
 int ps_world_bpm(int w) { (void)w; return 136; }
 void ps_world(int w) { stub_world = w; }
 int ps_world_root(int w)
@@ -319,6 +332,18 @@ void ps_hook_voice(int v) { stub_hook_voice = v < 0 ? 0 : v > 6 ? 6 : v; }
 int ps_hook_voice_now(void) { return stub_hook_voice; }
 void ps_hook_meter(float m) { stub_hook_meter = m < 0 ? 0 : m > 1 ? 1 : m; }
 float ps_hook_meter_now(void) { return stub_hook_meter; }
+/* wf13: ps_breaks_level/mute/meter + their _now getters: the MIX
+ * BREAKS track's host-side state (rt/app/dsp/psy.c), stubbed here
+ * like the HOOK track's above — same clamps (level 0..100, meter
+ * 0..1), same defaults (level 100, unmuted). */
+static int stub_breaks_level = 100, stub_breaks_mute;
+static float stub_breaks_meter;
+void ps_breaks_level(int v) { stub_breaks_level = v < 0 ? 0 : v > 100 ? 100 : v; }
+int ps_breaks_level_now(void) { return stub_breaks_level; }
+void ps_breaks_mute(int m) { stub_breaks_mute = m ? 1 : 0; }
+int ps_breaks_mute_now(void) { return stub_breaks_mute; }
+void ps_breaks_meter(float m) { stub_breaks_meter = m < 0 ? 0 : m > 1 ? 1 : m; }
+float ps_breaks_meter_now(void) { return stub_breaks_meter; }
 static int stub_expect_held;   /* v15: the splash test sets the logo state */
 static int stub_autoplay;      /* v18: the rotation test sets AUTO PLAY on/off */
 static int stub_chapter;       /* v18: the rotation test sets the chapter */
@@ -413,7 +438,7 @@ void r36s_note_knob_sel(int sel) { stub_knob_sel_shadow = sel; stub_knob_sel_pus
 int r36s_knob_sel_shadow(void) { return stub_knob_sel_shadow; }
 static int stub_trk_eng[6], stub_trk_snd_[6];
 /* v31: the unified list, copied from psy.c's TRK_ENGINES */
-static const char *const stub_trk_engines[45] = { "CORE",
+static const char *const stub_trk_engines[46] = { "CORE",
     "VA-VCF", "PHASE DIST", "SIXOP BANK 0", "SIXOP BANK 1", "SIXOP BANK 2",
     "WAVE TERRAIN", "STRING MACHINE", "CHIPTUNE", "VIRTUAL ANALOG", "WAVESHAPING",
     "FM", "GRAIN", "ADDITIVE", "WAVETABLE", "CHORD",
@@ -422,7 +447,7 @@ static const char *const stub_trk_engines[45] = { "CORE",
     "DX9 DRUMS", "DX7 DRUMS", "ACOUSTIC", "BREAKBEAT", "909 KIT", "808 KIT",
     "ACID BASS", "ORGAN", "ANIMAL", "SAMPLER", "FORMANT",
     "WOBBLE", "REESE", "COWBELL", "EP", "GUITAR", "HOOVER", "RIDE KIT",
-    "DJEMBE", "INSPIRATION" };   /* wf12: engine 44 appended */
+    "DJEMBE", "INSPIRATION", "BREAKS" };   /* wf12: engine 44 appended; wf13: engine 45 */
 /* v36 stubs: the genre grammar (psy.c's in the real build) and
  * the ps_ui counters the grmlog script verb reads. The stub keeps
  * the last grammar set, so the genre tests can read it back. */
@@ -442,7 +467,7 @@ void ps_master_reset(void) { }
 void ps_engine_reset(void) { }
 int ps_play_toggles(void) { return 0; }
 void ps_grammar_get(ps_grammar_t *g) { if (g) *g = stub_grammar; }
-int ps_track_nengines(int part) { (void)part; return 45; }   /* wf12: + INSPIRATION */
+int ps_track_nengines(int part) { (void)part; return 46; }   /* wf12: + INSPIRATION; wf13: + BREAKS */
 void ps_track_engine(int part, int idx)
 {
     if (part < 0 || part >= NPART) return;
@@ -454,7 +479,7 @@ const char *ps_track_engine_name(int part, int idx)
 {
     (void)part;
     if (idx < 0) idx = 0;
-    return stub_trk_engines[idx > 44 ? 44 : idx];
+    return stub_trk_engines[idx > 45 ? 45 : idx];
 }
 static int stub_perf = 1, stub_shed;
 void ps_perf(int mode) { stub_perf = mode < 0 ? 0 : mode > 2 ? 2 : mode; }
@@ -2468,10 +2493,14 @@ int main(void)
           "max2 nav: SELECT right from GENRE opens TESSERACT");
     CHECK(hostpage_select_enc(+1) == 1 && tess_active == 0 && scope_active == 1,
           "wf11 nav: SELECT right from TESSERACT opens OSCILLOSCOPE");
-    CHECK(hostpage_select_enc(+1) == 1 && scope_active == 0 && controls_active == 1,
-          "wf11 nav: SELECT right from OSCILLOSCOPE opens CONTROLS (the cycle's last page)");
-    CHECK(hostpage_select_enc(-1) == 1 && controls_active == 0 && scope_active == 1,
-          "wf11 nav: SELECT left from CONTROLS goes back to OSCILLOSCOPE");
+    CHECK(hostpage_select_enc(+1) == 1 && scope_active == 0 && breaks_active == 1,
+          "wf13 nav: SELECT right from OSCILLOSCOPE opens BREAKS");
+    CHECK(hostpage_select_enc(+1) == 1 && breaks_active == 0 && controls_active == 1,
+          "wf13 nav: SELECT right from BREAKS opens CONTROLS (the cycle's last page)");
+    CHECK(hostpage_select_enc(-1) == 1 && controls_active == 0 && breaks_active == 1,
+          "wf13 nav: SELECT left from CONTROLS goes back to BREAKS");
+    CHECK(hostpage_select_enc(-1) == 1 && breaks_active == 0 && scope_active == 1,
+          "wf13 nav: SELECT left from BREAKS goes back to OSCILLOSCOPE");
     CHECK(hostpage_select_enc(-1) == 1 && scope_active == 0 && tess_active == 1,
           "wf11 nav: SELECT left from OSCILLOSCOPE goes back to TESSERACT");
     CHECK(hostpage_select_enc(-1) == 1 && tess_active == 0 && genre_active == 1,
@@ -3554,8 +3583,10 @@ int main(void)
         CHECK(hostpage_select_enc(+1) == 1 && genre_active == 1 && dice_active == 0, "v24-p1 pages: DICE +1 -> GENRE (part 3 landed)");
         CHECK(hostpage_select_enc(+1) == 1 && tess_active == 1 && genre_active == 0, "max2 pages: GENRE +1 -> TESSERACT");
         CHECK(hostpage_select_enc(+1) == 1 && scope_active == 1 && tess_active == 0, "wf11 pages: TESSERACT +1 -> OSCILLOSCOPE");
-        CHECK(hostpage_select_enc(+1) == 1 && controls_active == 1 && scope_active == 0, "wf11 pages: OSCILLOSCOPE +1 -> CONTROLS");
-        CHECK(hostpage_select_enc(-1) == 1 && scope_active == 1 && controls_active == 0, "wf11 pages: CONTROLS -1 -> OSCILLOSCOPE");
+        CHECK(hostpage_select_enc(+1) == 1 && breaks_active == 1 && scope_active == 0, "wf13 pages: OSCILLOSCOPE +1 -> BREAKS");
+        CHECK(hostpage_select_enc(+1) == 1 && controls_active == 1 && breaks_active == 0, "wf13 pages: BREAKS +1 -> CONTROLS");
+        CHECK(hostpage_select_enc(-1) == 1 && breaks_active == 1 && controls_active == 0, "wf13 pages: CONTROLS -1 -> BREAKS");
+        CHECK(hostpage_select_enc(-1) == 1 && scope_active == 1 && breaks_active == 0, "wf13 pages: BREAKS -1 -> OSCILLOSCOPE");
         CHECK(hostpage_select_enc(-1) == 1 && tess_active == 1 && scope_active == 0, "wf11 pages: OSCILLOSCOPE -1 -> TESSERACT");
         CHECK(hostpage_select_enc(-1) == 1 && genre_active == 1 && tess_active == 0, "max2 pages: TESSERACT -1 -> GENRE");
         CHECK(hostpage_select_enc(-1) == 1 && dice_active == 1 && genre_active == 0, "v24-p1 pages: GENRE -1 -> DICE");
@@ -3870,8 +3901,10 @@ int main(void)
         CHECK(hostpage_select_enc(+1) == 1 && genre_active == 1 && dice_active == 0, "v24 nav: SELECT right from DICE opens GENRE");
         CHECK(hostpage_select_enc(+1) == 1 && tess_active == 1 && genre_active == 0, "max2 nav: SELECT right from GENRE opens TESSERACT");
         CHECK(hostpage_select_enc(+1) == 1 && scope_active == 1 && tess_active == 0, "wf11 nav: SELECT right from TESSERACT opens OSCILLOSCOPE");
-        CHECK(hostpage_select_enc(+1) == 1 && controls_active == 1 && scope_active == 0, "wf11 nav: SELECT right from OSCILLOSCOPE opens CONTROLS");
-        CHECK(hostpage_select_enc(-1) == 1 && scope_active == 1 && controls_active == 0, "wf11 nav: SELECT left from CONTROLS returns to OSCILLOSCOPE");
+        CHECK(hostpage_select_enc(+1) == 1 && breaks_active == 1 && scope_active == 0, "wf13 nav: SELECT right from OSCILLOSCOPE opens BREAKS");
+        CHECK(hostpage_select_enc(+1) == 1 && controls_active == 1 && breaks_active == 0, "wf13 nav: SELECT right from BREAKS opens CONTROLS");
+        CHECK(hostpage_select_enc(-1) == 1 && breaks_active == 1 && controls_active == 0, "wf13 nav: SELECT left from CONTROLS returns to BREAKS");
+        CHECK(hostpage_select_enc(-1) == 1 && scope_active == 1 && breaks_active == 0, "wf13 nav: SELECT left from BREAKS returns to OSCILLOSCOPE");
         CHECK(hostpage_select_enc(-1) == 1 && tess_active == 1 && scope_active == 0, "wf11 nav: SELECT left from OSCILLOSCOPE returns to TESSERACT");
         CHECK(hostpage_select_enc(-1) == 1 && genre_active == 1 && tess_active == 0, "max2 nav: SELECT left from TESSERACT returns to GENRE");
         CHECK(hostpage_select_enc(-1) == 1 && genre_active == 0 && dice_active == 1, "v24 nav: SELECT left from GENRE returns to DICE");
@@ -4664,20 +4697,22 @@ int main(void)
         /* the indicator: firmware pages count from MAIN, the host
          * pages continue the count, CONTROLS is last of 24. */
         stub_page = 0;
-        CHECK(strcmp(page_pos_text(), "0/25") == 0, "max2 pos: MAIN is 0/25 (got %s)", page_pos_text());
+        CHECK(strcmp(page_pos_text(), "0/26") == 0, "max2 pos: MAIN is 0/26 (got %s)", page_pos_text());
         stub_page = 16;
-        CHECK(strcmp(page_pos_text(), "16/25") == 0, "max2 pos: GLOBAL is 16/25 (got %s)", page_pos_text());
+        CHECK(strcmp(page_pos_text(), "16/26") == 0, "max2 pos: GLOBAL is 16/26 (got %s)", page_pos_text());
         vis_active = 1;
-        CHECK(strcmp(page_pos_text(), "17/25") == 0, "max2 pos: VIS is 17/25 (got %s)", page_pos_text());
+        CHECK(strcmp(page_pos_text(), "17/26") == 0, "max2 pos: VIS is 17/26 (got %s)", page_pos_text());
         vis_active = 0; macro_active = 1;
-        CHECK(strcmp(page_pos_text(), "19/25") == 0, "max2frames pos: MACRO is 19/25 (got %s)", page_pos_text());
+        CHECK(strcmp(page_pos_text(), "19/26") == 0, "max2frames pos: MACRO is 19/26 (got %s)", page_pos_text());
         macro_active = 0; tess_active = 1;
-        CHECK(strcmp(page_pos_text(), "22/25") == 0, "max2frames pos: TESSERACT is 22/25 (got %s)", page_pos_text());
+        CHECK(strcmp(page_pos_text(), "22/26") == 0, "max2frames pos: TESSERACT is 22/26 (got %s)", page_pos_text());
         tess_active = 0; scope_active = 1;
-        CHECK(strcmp(page_pos_text(), "23/25") == 0, "wf11 pos: OSCILLOSCOPE is 23/25 (got %s)", page_pos_text());
-        scope_active = 0; controls_active = 1;
-        CHECK(strcmp(page_pos_text(), "24/25") == 0, "max2frames pos: CONTROLS is 24/25 (got %s)", page_pos_text());
-        CHECK(page_cycle_total() == 25, "wf11 pos: the cycle totals 25 pages (OSCILLOSCOPE added)");
+        CHECK(strcmp(page_pos_text(), "23/26") == 0, "wf11 pos: OSCILLOSCOPE is 23/26 (got %s)", page_pos_text());
+        scope_active = 0; breaks_active = 1;
+        CHECK(strcmp(page_pos_text(), "24/26") == 0, "wf13 pos: BREAKS is 24/26 (got %s)", page_pos_text());
+        breaks_active = 0; controls_active = 1;
+        CHECK(strcmp(page_pos_text(), "25/26") == 0, "max2frames pos: CONTROLS is 25/26 (got %s)", page_pos_text());
+        CHECK(page_cycle_total() == 26, "wf13 pos: the cycle totals 26 pages (BREAKS added)");
         controls_active = 0;
 
         /* MAIN -> left -> CONTROLS: the turn is consumed, the
@@ -4706,13 +4741,13 @@ int main(void)
          * wrap turns are drained from the encoder accumulator and
          * applied to it. */
         {
-            int seen[25] = { 0 };
+            int seen[26] = { 0 };
             int pos_ok = 1;
             stub_page = 0;
             vis_active = hooks_active = calib_active = macro_active = 0;
-            dice_active = genre_active = controls_active = tess_active = scope_active = 0;
-            for (int step = 0; step < 25; step++) {
-                int idx = controls_active ? 24 : scope_active ? 23 : tess_active ? 22 : genre_active ? 21 : dice_active ? 20 :
+            dice_active = genre_active = controls_active = tess_active = scope_active = breaks_active = 0;
+            for (int step = 0; step < 26; step++) {
+                int idx = controls_active ? 25 : breaks_active ? 24 : scope_active ? 23 : tess_active ? 22 : genre_active ? 21 : dice_active ? 20 :
                           macro_active ? 19 : calib_active ? 18 :
                           vis_active ? 17 : stub_page;
                 if (idx != step) pos_ok = 0;
@@ -4725,13 +4760,13 @@ int main(void)
                 }
                 hooks_poll();
             }
-            CHECK(pos_ok, "wf11 wrap: 25 rights visit positions 0..24 in order");
+            CHECK(pos_ok, "wf13 wrap: 26 rights visit positions 0..25 in order");
             int all_once = 1;
-            for (int i = 0; i < 25; i++) if (seen[i] != 1) all_once = 0;
-            CHECK(all_once, "wf11 wrap: every position visited exactly once");
+            for (int i = 0; i < 26; i++) if (seen[i] != 1) all_once = 0;
+            CHECK(all_once, "wf13 wrap: every position visited exactly once");
             CHECK(stub_page == 0 && !vis_active && !hooks_active && !calib_active && !macro_active &&
-                  !dice_active && !genre_active && !controls_active && !tess_active && !scope_active,
-                  "wf11 wrap: 25 rights return to MAIN");
+                  !dice_active && !genre_active && !controls_active && !tess_active && !scope_active && !breaks_active,
+                  "wf13 wrap: 26 rights return to MAIN");
         }
 
         /* the GLOBAL flippers: on GLOBAL, L1/R1 cycle the MACRO
@@ -5290,8 +5325,8 @@ int main(void)
         {
             int p, ok = 1;
             for (p = 0; p < NPART; p++)
-                if (ps_track_nengines(p) != 45) ok = 0;
-            CHECK(ok, "max2 engines: every track has 44 (CORE + the full bank of 43)");
+                if (ps_track_nengines(p) != 46) ok = 0;
+            CHECK(ok, "max2 engines: every track has 46 (CORE + the full bank of 45)");
             ok = 1;
             for (p = 0; p < NPART; p++)
                 if (strcmp(ps_track_engine_name(p, 7), "STRING MACHINE") ||
@@ -5302,7 +5337,7 @@ int main(void)
             CHECK(ok, "v31 engines: the list is identical on every track");
         }
         ps_track_engine(PART_KICK, 99);
-        CHECK(ps_track_engine_now(PART_KICK) == 44, "max2 engines: KICK clamps at INSPIRATION (44) (wf12: appended)");
+        CHECK(ps_track_engine_now(PART_KICK) == 45, "wf13 engines: KICK clamps at BREAKS (45) (wf13: appended)");
         ps_track_engine(PART_PERC, -1);
         CHECK(ps_track_engine_now(PART_PERC) == 0, "v31 engines: PERC clamps at CORE");
         ps_track_engine(PART_BASS, 35);
@@ -5311,10 +5346,10 @@ int main(void)
          * (now + 1) % nengines, and (now - 1) wrapped positive) */
         {
             int n = ps_track_nengines(PART_KICK), v;
-            v = (44 + 1) % n;
-            CHECK(v == 0, "max2 engines: K5 wraps 44 -> CORE at the unified count");
+            v = (45 + 1) % n;
+            CHECK(v == 0, "wf13 engines: K5 wraps 45 -> CORE at the unified count");
             v = (0 - 1) % n; if (v < 0) v += n;
-            CHECK(v == 44, "max2 engines: K5 wraps CORE -> 44 backwards (wf12)");
+            CHECK(v == 45, "wf13 engines: K5 wraps CORE -> 45 backwards (wf13)");
         }
         CHECK(!strcmp(ps_track_engine_name(PART_KICK, 20), "STRING"), "v31 engines: KICK 20 is STRING (a melodic engine on the kick)");
         CHECK(!strcmp(ps_track_engine_name(PART_PERC, 15), "CHORD"), "v31 engines: PERC 15 is CHORD (a melodic engine on the perc)");
@@ -6269,8 +6304,8 @@ int main(void)
          * spring-returns all four to the snapshot. */
         ps_warp_amt(50); ps_reverb_amt(50); ps_glitch(50); ps_set(P_ECHO_FB, 45);
         tess_open();
-        CHECK(tess_active == 1 && page_cycle_index() == 22 && page_cycle_total() == 25,
-              "max2frames: TESSERACT is page 22 of 24 (HOOKS page removed)");
+        CHECK(tess_active == 1 && page_cycle_index() == 22 && page_cycle_total() == 26,
+              "max2frames: TESSERACT is page 22 of 26 (HOOKS page removed; wf13: BREAKS added)");
         CHECK(ps_warp_amt_now() == 50 && ps_reverb_amt_now() == 50 &&
               ps_glitch_now() == 50 && ps_get(P_ECHO_FB) == 45,
               "max2tess: centred arrival applies nothing (the entry snapshot holds)");
@@ -6447,8 +6482,8 @@ int main(void)
         {
             r36s_theme_set(0);   /* NEON */
             scope_open();
-            CHECK(scope_active == 1 && page_cycle_index() == 23 && page_cycle_total() == 25,
-                  "wf11 scope: the page sits at 23/25, after TESSERACT");
+            CHECK(scope_active == 1 && page_cycle_index() == 23 && page_cycle_total() == 26,
+                  "wf13 scope: the page sits at 23/26, after TESSERACT");
             CHECK(scope_mode == 0 && scope_fn(1, 0) == 1 && scope_mode == 1,
                   "wf11 scope: FN cycles the instrument on this page only");
             CHECK(scope_fn(1, 0) == 1 && scope_mode == 0, "wf11 scope: FN cycles back to WAVEFORM");
@@ -6483,7 +6518,9 @@ int main(void)
             for (int i = 0; i < SCOPE_SW * SCOPE_SH; i++) e1 += scope_buf[i];
             CHECK(e1 < e0, "wf11 scope: the phosphor decays toward black (%ld -> %ld)", e0, e1);
             scope_select_enc(1);
-            CHECK(scope_active == 0 && controls_active == 1, "wf11 scope: SELECT right walks on to CONTROLS");
+            CHECK(scope_active == 0 && breaks_active == 1, "wf13 scope: SELECT right walks on to BREAKS");
+            breaks_select_enc(1);
+            CHECK(breaks_active == 0 && controls_active == 1, "wf13 scope: and BREAKS right walks on to CONTROLS");
             controls_active = 0;
             scope_open();
             scope_select_enc(-1);
@@ -6822,6 +6859,7 @@ int main(void)
                         long first = -1, second = -1, frame = 0;
                         float prev_peak = 1.0f;
                         for (long blk = 0; blk < (want + 88200) / 256 + 4 && second < 0; blk++) {
+                            stub_transport_advance(256);   /* wf14: the bench's ps_render runs before the mix, as on device */
                             macro_voice_render(v, out, aux, 256);
                             float peak = 0.0f;
                             for (int i = 0; i < 256; i++) { float a = out[i] < 0 ? -out[i] : out[i]; if (a > peak) peak = a; }
@@ -6849,6 +6887,7 @@ int main(void)
                                 macro_voice_note(v, 60.0f, 1.0f);
                                 macro_voice_trigger(v, 0);
                                 for (long fr = 0; fr < want; fr += 256) {
+                                    stub_transport_advance(256);   /* wf14: the bench's ps_render runs before the mix, as on device */
                                     macro_voice_render(v, out, aux, 256);
                                     for (int i = 0; i < 256 && fr + i < want; i++) {
                                         int16_t sv = (int16_t)(out[i] * 30000.0f);
@@ -6869,6 +6908,7 @@ int main(void)
                     macro_voice_trigger(v, 0);
                     double e = 0.0;
                     for (int blk = 0; blk < 40; blk++) {
+                        stub_transport_advance(256);   /* wf14: the bench's ps_render runs before the mix, as on device */
                         macro_voice_render(v, out, aux, 256);
                         for (int i = 0; i < 256; i++) e += (double)out[i] * out[i];
                     }
@@ -6878,7 +6918,7 @@ int main(void)
             }
 
             /* --- s4: INSPIRATION plays the orations, pitched + looped --- */
-            CHECK(ps_track_nengines(0) == 45 && !strcmp(ps_track_engine_name(0, 44), "INSPIRATION"),
+            CHECK(ps_track_nengines(0) == 46 && !strcmp(ps_track_engine_name(0, 44), "INSPIRATION"),
                   "wf12 inspiration: engine 44 is INSPIRATION, appended at the end of the bank");
             {
                 macro_voice_t *v = macro_voice_new();
@@ -7162,6 +7202,595 @@ int main(void)
             vis_idle_steer(2, 0.0f);
             idle_active = 0;
         }
+    }
+
+
+    /* ================================================================
+     * wf13: BREAKS — the seventh track and its live-chop engine
+     * (DSP 44). The bank: two synthetic 4-bar loops at 150 BPM
+     * geometry (loop 282240 frames, a 32nd = 2205, an eighth =
+     * 4410; source rate 0.5, a slice = 4410 source frames):
+     *   a-clicks.wav — slices 0, 8, 16, 24 open with a 1000-frame
+     *     DC click (amplitudes 6000, 12000, 18000, 24000), every
+     *     other slice silent: onsets and slice identity are
+     *     measurable to the sample, with no content in between.
+     *   b-tone.wav — the same four slices open with a 4000-frame
+     *     440 Hz burst (8000 output frames), the rest silent:
+     *     pitch and gates are measurable.
+     * ================================================================ */
+    {
+        (void)!system("rm -rf /tmp/warp-test-wf13");
+        (void)!system("python3 -c \""
+            "import wave,struct,math,os\n"
+            "base='/tmp/warp-test-wf13'\n"
+            "os.makedirs(base+'/breaks',exist_ok=True)\n"
+            "def w(path,fn):\n"
+            "    f=wave.open(path,'wb'); f.setnchannels(1); f.setsampwidth(2); f.setframerate(44100)\n"
+            "    f.writeframes(b''.join(struct.pack('<h',fn(i)) for i in range(141120)))\n"
+            "    f.close()\n"
+            "w(base+'/breaks/a-clicks.wav', lambda i: (6000 + (i//4410)*750) if (i//4410) % 8 == 0 and i % 4410 < 1000 else 0)\n"
+            "w(base+'/breaks/b-tone.wav', lambda i: int(10000*math.sin(2*math.pi*440*i/44100)) if (i//4410) % 8 == 0 and i % 4410 < 4000 else 0)\n"
+            "\"");
+        samples_scan("/tmp/warp-test-wf13");
+        CHECK(samples_breaks() == 2, "wf13 bank: 2 breaks scanned (got %d)", samples_breaks());
+        CHECK(!strcmp(samples_break_name(0), "breaks/a-clicks.wav"), "wf13 bank: name order (%s)", samples_break_name(0));
+        ps_set(P_TEMPO, 14);   /* 150 BPM: loop 282240, 32nd 2205, eighth 4410 */
+
+        static float bkbuf[400000];
+        static long bk_f;   /* the append cursor: BK_RENDER continues where the last call stopped */
+        /* render helper: n more frames of a voice, appended into bkbuf */
+        #define BK_RENDER(v, n) do { float _o[256], _a[256]; long _t = 0; \
+            while (_t < (n)) { int _c = (n) - _t > 256 ? 256 : (int)((n) - _t); \
+                stub_transport_advance((uint32_t)_c); \
+                macro_voice_render((v), _o, _a, (uint32_t)_c); \
+                for (int _i = 0; _i < _c; _i++) bkbuf[bk_f + _i] = _o[_i]; bk_f += _c; _t += _c; } } while (0)
+        /* first frame >= from where |x| > thr */
+        #define BK_ONSET(from, thr) ({ long _r = -1; for (long _i = (from); _i < 399000; _i++) { float _a = bkbuf[_i] < 0 ? -bkbuf[_i] : bkbuf[_i]; if (_a > (thr)) { _r = _i; break; } } _r; })
+        #define BK_PEAK(from, to) ({ float _p = 0; for (long _i = (from); _i < (to); _i++) { float _a = bkbuf[_i] < 0 ? -bkbuf[_i] : bkbuf[_i]; if (_a > _p) _p = _a; } _p; })
+
+        /* --- the engine exists in the bank, appended --- */
+        CHECK(ps_track_nengines(0) == 46 && !strcmp(ps_track_engine_name(0, 45), "BREAKS"),
+              "wf13 engines: engine 46 is BREAKS, appended at the end of the bank");
+
+        /* --- pattern playback: slices in order, on the eighth grid --- */
+        {
+            macro_voice_t *v = macro_voice_new();
+            CHECK(v != NULL, "wf13 breaks: voice created");
+            if (v) {
+                macro_voice_engine_raw(v, 44);
+                macro_voice_params(v, 0.0f, 0.0f, 0.0f, 0.5f);   /* WARP 0, VARIATION 0, FEEDBACK 0, FILTER off */
+                warp_breaks_set_file(v, 0);
+                warp_breaks_read_t rd;
+                bk_f = 0;
+                stub_transport_seek(0.0);   /* wf14: the scenario starts at the cycle head */
+                warp_breaks_read(v, &rd);
+                int ident = 1;
+                for (int e = 0; e < 32; e++) if (rd.slice_of[e] != e || rd.warp_of[e] != 0) ident = 0;
+                CHECK(ident && rd.has_loop && rd.file_idx == 0,
+                      "wf13 breaks: VARIATION 0 is the plain pattern (32 slices in order)");
+                BK_RENDER(v, 256 * 880);
+                long o0 = BK_ONSET(0, 0.045f), o1 = BK_ONSET(2500, 0.045f), o2 = BK_ONSET(73000, 0.045f), o3 = BK_ONSET(144000, 0.045f);
+                CHECK(o0 >= 0 && o0 <= 64, "wf13 breaks: the first slice sounds at the phrase head (%ld)", o0);
+                CHECK(o1 > 0 && labs(o1 - 70560) <= 64, "wf13 breaks: slice 9 on the eighth grid (%ld, want 70560)", o1);
+                CHECK(o2 > 0 && labs(o2 - 141120) <= 64, "wf13 breaks: slice 17 on the eighth grid (%ld, want 141120)", o2);
+                CHECK(o3 > 0 && labs(o3 - 211680) <= 64, "wf13 breaks: slice 25 on the eighth grid (%ld, want 211680)", o3);
+                float p0 = BK_PEAK(0, 2000), p1 = BK_PEAK(70560, 72560);
+                CHECK(p0 > 0.150f && p0 < 0.180f, "wf13 breaks: slice 1 at its own level (%.3f, want ~0.165)", (double)p0);
+                CHECK(p1 > 0.310f && p1 < 0.350f, "wf13 breaks: slice 9 is slice 9, not a repeat (%.3f, want ~0.330)", (double)p1);
+                macro_voice_free(v);
+            }
+        }
+
+        /* --- play-through: a hit rings past the next boundary --- */
+        {
+            macro_voice_t *v = macro_voice_new();
+            if (v) {
+                macro_voice_engine_raw(v, 44);
+                macro_voice_params(v, 0.0f, 0.0f, 0.0f, 0.5f);
+                warp_breaks_set_file(v, 1);   /* the tone loop: 8000-frame bursts */
+                bk_f = 0;
+                stub_transport_seek(0.0);   /* wf14: the scenario starts at the cycle head */
+                BK_RENDER(v, 256 * 40);
+                float tail = BK_PEAK(6000, 8000);   /* slice 1's hit was at 4410; slice 0 still sounds */
+                CHECK(tail > 0.09f, "wf13 breaks: a slice plays THROUGH the next boundary (tail %.3f)", (double)tail);
+                macro_voice_free(v);
+            }
+        }
+
+        /* --- one-shot: fires on the next 32nd, sample-exact --- */
+        {
+            macro_voice_t *v = macro_voice_new();
+            if (v) {
+                macro_voice_engine_raw(v, 44);
+                macro_voice_params(v, 0.0f, 0.0f, 0.0f, 0.5f);
+                warp_breaks_set_file(v, 0);
+                bk_f = 0;
+                stub_transport_seek(0.0);   /* wf14: the scenario starts at the cycle head */
+                BK_RENDER(v, 2560);                 /* pos32 = 1.16: the next 32nd is frame 4410 */
+                warp_breaks_oneshot(v, 8);          /* slice 9: peak ~0.330 */
+                BK_RENDER(v, 256 * 24);
+                long o = BK_ONSET(2560, 0.2f);
+                CHECK(o > 0 && labs(o - 4410) <= 64, "wf13 breaks: the one-shot lands on the next 32nd (%ld, want 4410)", o);
+                macro_voice_free(v);
+            }
+        }
+
+        /* --- REPEAT roll: entry on a pattern hit, repeats on the
+         * set rate, release resolving at the next pattern hit --- */
+        {
+            macro_voice_t *v = macro_voice_new();
+            if (v) {
+                macro_voice_engine_raw(v, 44);
+                macro_voice_params(v, 0.0f, 0.0f, 0.0f, 0.5f);
+                warp_breaks_set_file(v, 0);
+                warp_breaks_set_roll(v, 2, 0);      /* 1/16, PLAIN */
+                bk_f = 0;
+                stub_transport_seek(0.0);   /* wf14: the scenario starts at the cycle head */
+                BK_RENDER(v, 256 * 273);            /* to 69888 */
+                warp_breaks_hold(v, 0, 1);          /* REPEAT held: entry at the next 16th (70560, slice 9) */
+                BK_RENDER(v, 256 * 63);             /* to 86016 */
+                warp_breaks_hold(v, 0, 0);          /* released */
+                BK_RENDER(v, 256 * 80);
+                long r0 = BK_ONSET(70000, 0.045f), r1 = BK_ONSET(73000, 0.045f),
+                     r2 = BK_ONSET(77500, 0.045f), r3 = BK_ONSET(82000, 0.045f);
+                CHECK(r0 > 0 && labs(r0 - 70560) <= 64, "wf13 roll: entry on the next 16th (%ld, want 70560)", r0);
+                CHECK(labs((r1 - r0) - 4410) <= 16, "wf13 roll: repeats at the set 1/16 (%ld apart)", r1 - r0);
+                CHECK(labs((r2 - r1) - 4410) <= 16 && labs((r3 - r2) - 4410) <= 16,
+                      "wf13 roll: the rate holds (%ld, %ld)", r2 - r1, r3 - r2);
+                float q0 = BK_PEAK(r0, r0 + 1000), q1 = BK_PEAK(r1, r1 + 1000), q2 = BK_PEAK(r2, r2 + 1000);
+                CHECK(q0 > 0.30f && q1 > 0.30f && q1 < 0.36f && q2 > 0.30f && q2 < 0.36f,
+                      "wf13 roll: every repeat is the entry slice (%.3f %.3f %.3f, want ~0.330)", (double)q0, (double)q1, (double)q2);
+                long res = BK_ONSET(86016, 0.045f);   /* after the release the repeats must stop */
+                CHECK(res < 0 || res >= 105840, "wf13 roll: release resolves — no repeat sounds on (%ld)", res);
+                macro_voice_free(v);
+            }
+        }
+
+        /* --- BUILD: the interval escalates a beat at a time --- */
+        {
+            macro_voice_t *v = macro_voice_new();
+            if (v) {
+                macro_voice_engine_raw(v, 44);
+                macro_voice_params(v, 0.0f, 0.0f, 0.0f, 0.5f);
+                warp_breaks_set_file(v, 0);
+                warp_breaks_hold(v, 1, 1);
+                bk_f = 0;          /* BUILD held before the phrase */
+                stub_transport_seek(0.0);   /* wf14: the scenario starts at the cycle head */
+                BK_RENDER(v, 256 * 200);
+                long b0 = BK_ONSET(0, 0.045f), b1 = BK_ONSET(2500, 0.045f), b2 = BK_ONSET(20000, 0.045f),
+                     b3 = BK_ONSET(29000, 0.045f), b4 = BK_ONSET(38000, 0.045f), b5 = BK_ONSET(42000, 0.045f);
+                CHECK(b0 >= 0 && b0 <= 64, "wf13 build: entry at the phrase head (%ld)", b0);
+                CHECK(labs(b1 - 17640) <= 64, "wf13 build: beat 1 at a quarter (%ld, want 17640)", b1);
+                CHECK(labs(b2 - 26460) <= 64, "wf13 build: beat 2 at an eighth (%ld, want 26460)", b2);
+                CHECK(labs(b3 - 35280) <= 64, "wf13 build: the eighth again, still beat 2 (%ld, want 35280)", b3);
+                CHECK(labs(b4 - 39705) <= 64 && labs(b5 - 44100) <= 64,
+                      "wf13 build: beat 3 at sixteenths (%ld, %ld, want 39705, 44100)", b4, b5);
+                macro_voice_free(v);
+            }
+        }
+
+        /* --- ECHO: dotted-8th repeats, quieter each time --- */
+        {
+            macro_voice_t *v = macro_voice_new();
+            if (v) {
+                macro_voice_engine_raw(v, 44);
+                macro_voice_params(v, 0.0f, 0.0f, 0.0f, 0.5f);
+                warp_breaks_set_file(v, 0);
+                warp_breaks_hold(v, 3, 1);
+                bk_f = 0;          /* ECHO */
+                stub_transport_seek(0.0);   /* wf14: the scenario starts at the cycle head */
+                BK_RENDER(v, 256 * 80);
+                long e0 = BK_ONSET(0, 0.045f), e1 = BK_ONSET(2500, 0.045f), e2 = BK_ONSET(9000, 0.03f);
+                CHECK(e0 >= 0 && e0 <= 64 && labs(e1 - 6615) <= 64 && labs(e2 - 13230) <= 64,
+                      "wf13 echo: repeats on the dotted 8th (%ld, %ld, %ld)", e0, e1, e2);
+                float g0 = BK_PEAK(e0, e0 + 1000), g1 = BK_PEAK(e1, e1 + 1000), g2 = BK_PEAK(e2, e2 + 1000);
+                CHECK(g1 > g0 * 0.66f && g1 < g0 * 0.84f, "wf13 echo: repeat 1 is -2.5 dB (%.3f of %.3f)", (double)g1, (double)g0);
+                CHECK(g2 > g0 * 0.48f && g2 < g0 * 0.65f, "wf13 echo: repeat 2 is -5 dB (%.3f of %.3f)", (double)g2, (double)g0);
+                macro_voice_free(v);
+            }
+        }
+
+        /* --- UP flavour: a whole tone up per repeat --- */
+        {
+            macro_voice_t *v = macro_voice_new();
+            if (v) {
+                macro_voice_engine_raw(v, 44);
+                macro_voice_params(v, 0.0f, 0.0f, 0.0f, 0.5f);
+                warp_breaks_set_file(v, 1);         /* the tone loop */
+                bk_f = 0;
+                stub_transport_seek(0.0);   /* wf14: the scenario starts at the cycle head */
+                warp_breaks_set_roll(v, 0, 1);      /* 1/4, UP */
+                warp_breaks_hold(v, 0, 1);
+                BK_RENDER(v, 256 * 220);
+                /* zero crossings in a window -> frequency */
+                #define BK_FREQ(from, to) ({ long _zc = 0; for (long _i = (from) + 1; _i < (to); _i++) \
+                    if ((bkbuf[_i - 1] < 0) != (bkbuf[_i] < 0)) _zc++; \
+                    (double)_zc / 2.0 / ((double)((to) - (from)) / 44100.0); })
+                double f0 = BK_FREQ(600, 6600), f1 = BK_FREQ(18240, 24240), f2 = BK_FREQ(35880, 41880);
+                CHECK(f0 > 205 && f0 < 235, "wf13 up: the entry hit is the repitched tone (%.0f Hz, want ~220)", f0);
+                CHECK(f1 > 232 && f1 < 262, "wf13 up: repeat 1 is a whole tone up (%.0f Hz, want ~247)", f1);
+                CHECK(f2 > 261 && f2 < 294, "wf13 up: repeat 2 is two whole tones up (%.0f Hz, want ~277)", f2);
+                macro_voice_free(v);
+            }
+        }
+
+        /* --- SHRINK: quieter and shorter per repeat --- */
+        {
+            macro_voice_t *v = macro_voice_new();
+            if (v) {
+                macro_voice_engine_raw(v, 44);
+                macro_voice_params(v, 0.0f, 0.0f, 0.0f, 0.5f);
+                warp_breaks_set_file(v, 1);
+                warp_breaks_set_roll(v, 0, 3);
+                bk_f = 0;      /* 1/4, SHRINK */
+                stub_transport_seek(0.0);   /* wf14: the scenario starts at the cycle head */
+                warp_breaks_hold(v, 0, 1);
+                BK_RENDER(v, 256 * 440);
+                float s0 = BK_PEAK(0, 3000), s2 = BK_PEAK(35280, 38280);
+                CHECK(s2 > s0 * 0.62f && s2 < s0 * 0.83f, "wf13 shrink: repeat 2 is -2.8 dB (%.3f of %.3f)", (double)s2, (double)s0);
+                /* repeat 6 starts at 105840; its gate is 4410 of the 8000-frame burst */
+                float late = BK_PEAK(105840 + 6000, 105840 + 9000), early = BK_PEAK(6000, 9000);
+                CHECK(late < early * 0.02f, "wf13 shrink: repeat 6 is gated shut (late %.3f vs %.3f)", (double)late, (double)early);
+                macro_voice_free(v);
+            }
+        }
+
+        /* --- STRETCH hold: a hit smears across its slot --- */
+        {
+            macro_voice_t *va = macro_voice_new(), *vb = macro_voice_new();
+            if (va && vb) {
+                float ea = 0, eb = 0;
+                macro_voice_engine_raw(va, 44);
+                macro_voice_params(va, 0.0f, 0.0f, 0.0f, 0.5f);
+                warp_breaks_set_file(va, 0);
+                bk_f = 0;
+                stub_transport_seek(0.0);   /* wf14: the scenario starts at the cycle head */
+                BK_RENDER(va, 256 * 40);
+                for (long i = 2500; i < 8000; i++) ea += bkbuf[i] * bkbuf[i];
+                macro_voice_engine_raw(vb, 44);
+                macro_voice_params(vb, 0.0f, 0.0f, 0.0f, 0.5f);
+                warp_breaks_set_file(vb, 0);
+                warp_breaks_hold(vb, 2, 1);         /* STRETCH */
+                bk_f = 0;
+                stub_transport_seek(0.0);   /* wf14: the scenario starts at the cycle head */
+                BK_RENDER(vb, 256 * 40);
+                for (long i = 2500; i < 8000; i++) eb += bkbuf[i] * bkbuf[i];
+                CHECK(eb > ea + 0.0005f, "wf13 stretch: the held stretch smears the click (%.4f vs %.4f)", (double)eb, (double)ea);
+                macro_voice_free(va);
+                macro_voice_free(vb);
+            }
+        }
+
+        /* --- VARIATION: deterministic under a seed; FREEZE holds it --- */
+        {
+            macro_voice_t *v = macro_voice_new();
+            if (v) {
+                macro_voice_engine_raw(v, 44);
+                macro_voice_params(v, 1.0f, 1.0f, 0.0f, 0.5f);   /* WARP 127, VARIATION 127 */
+                warp_breaks_set_file(v, 0);
+                warp_breaks_seed(v, 12345u);
+                warp_breaks_read_t r1, r2, r3;
+                warp_breaks_read(v, &r1);
+                CHECK(r1.gen_var == 127 && r1.gen_warp == 127, "wf13 var: provenance reads back (var %d, warp %d)", r1.gen_var, r1.gen_warp);
+                int diffs = 0;
+                for (int e = 0; e < 32; e++) if (r1.slice_of[e] != e) diffs++;
+                CHECK(diffs >= 3, "wf13 var: VARIATION 127 rearranges the pattern (%d eighths moved)", diffs);
+                warp_breaks_seed(v, 12345u);
+                warp_breaks_read(v, &r2);
+                CHECK(!memcmp(r1.slice_of, r2.slice_of, 32) && !memcmp(r1.warp_of, r2.warp_of, 32),
+                      "wf13 var: the same seed regenerates the same pattern");
+                warp_breaks_seed(v, 777u);
+                warp_breaks_read(v, &r3);
+                CHECK(memcmp(r1.slice_of, r3.slice_of, 32) != 0, "wf13 var: another seed, another pattern");
+                warp_breaks_set_freeze(v, 1);
+                warp_breaks_seed(v, 999u);          /* a reseed must not move a frozen pattern */
+                warp_breaks_read(v, &r2);
+                CHECK(!memcmp(r3.slice_of, r2.slice_of, 32), "wf13 freeze: the pattern holds verbatim");
+                warp_breaks_set_freeze(v, 0);
+                macro_voice_free(v);
+            }
+        }
+
+        /* --- the track in the mix: silence without a loop, sound with one --- */
+        {
+            static int16_t pcm[512 * 2];
+            breaks_mix(pcm, 512);          /* creates the voice (binds file 0) */
+            for (int i = 0; i < 512 * 2; i++) pcm[i] = (int16_t)(i * 7 % 2000 - 1000);
+            static int16_t before[512 * 2];
+            memcpy(before, pcm, sizeof pcm);
+            samples_clear();               /* the empty bank: no loop anywhere */
+            breaks_file = -1;
+            warp_breaks_set_file(breaks_voice, -1);
+            breaks_mix(pcm, 512);
+            CHECK(!memcmp(before, pcm, sizeof pcm), "wf13 mix: no loop loaded, the PCM is bit-identical");
+            samples_scan("/tmp/warp-test-wf13");
+            breaks_file = 0;
+            warp_breaks_set_file(breaks_voice, 0);
+            ps_breaks_mute(1);
+            breaks_mix(pcm, 512);
+            CHECK(!memcmp(before, pcm, sizeof pcm), "wf13 mix: muted, the PCM is bit-identical");
+            ps_breaks_mute(0);
+            CHECK(ps_breaks_level_now() == 100 && ps_breaks_mute_now() == 0,
+                  "wf13 mix: the BREAKS strip defaults to the HOOK law (level 100, unmuted)");
+            /* wf14: the track picks up at the transport's position
+             * -- place it on slice 8's click (step 32), and advance
+             * it between calls as the device's ps_render would */
+            stub_transport_seek(96.35);
+            memset(pcm, 0, sizeof pcm);
+            breaks_mix(pcm, 512);
+            stub_transport_advance(512);
+            breaks_mix(pcm, 512);
+            long e = 0;
+            for (int i = 0; i < 512 * 2; i++) e += pcm[i] * pcm[i];
+            CHECK(e > 100000, "wf13 mix: with a loop bound the track sounds in the mix (%ld)", e);
+            CHECK(ps_breaks_meter_now() > 0.0f, "wf13 mix: the meter moves (%.3f)", (double)ps_breaks_meter_now());
+        }
+
+        /* --- the page, through the real evdev path --- */
+        {
+            stub_page = 16;
+            idle_active = 0;
+            breaks_open();
+            CHECK(breaks_active == 1 && page_cycle_index() == 24 && page_cycle_total() == 26,
+                  "wf13 page: BREAKS sits at 24/26, between OSCILLOSCOPE and CONTROLS");
+            /* the stick, on the device-realistic ADC range (the wf12fix path) */
+            for (int a = 0; a < 4; a++) {
+                ev_abs_have[0][a] = 1; ev_abs_min[0][a] = 0;
+                ev_abs_max[0][a] = 4095; ev_abs_flat[0][a] = 0;
+            }
+            ev_cur_dev = 0;
+            brk_cursor = 5;
+            ev_abs(ABS_X, 4095);
+            CHECK(brk_cursor == 6, "wf13 page: ADC full deflection steps the cursor (%d)", brk_cursor);
+            ev_abs(ABS_X, 2047);
+            ev_abs(ABS_X, 0);
+            CHECK(brk_cursor == 5, "wf13 page: ADC 0 steps it back (%d)", brk_cursor);
+            ev_abs(ABS_X, 2047);
+            ev_abs(ABS_Y, 4095);
+            CHECK(brk_cursor == 13, "wf13 page: stick down moves a bar (%d)", brk_cursor);
+            ev_abs(ABS_Y, 2047);
+            /* edge exit: past slice 32 leaves to CONTROLS, past slice 1 back to OSCILLOSCOPE */
+            brk_cursor = 31;
+            ev_abs(ABS_X, 4095);
+            CHECK(breaks_active == 0 && controls_active == 1, "wf13 page: past the last slice leaves to CONTROLS");
+            controls_active = 0;
+            breaks_open();
+            ev_abs(ABS_X, 2047);   /* centre on the page: the stick latch clears */
+            brk_cursor = 0;
+            ev_abs(ABS_X, 0);
+            CHECK(breaks_active == 0 && scope_active == 1, "wf13 page: past the first slice leaves to OSCILLOSCOPE");
+            scope_active = 0;
+            ev_abs(ABS_X, 2047);
+            /* D-pad through ev_key: rate and flavour */
+            breaks_open();
+            brk_rate = 2; brk_flavour = 0;
+            ev_key(BTN_DPAD_UP, 1);
+            CHECK(brk_rate == 3, "wf13 page: D-pad up steps the roll rate to 1/32 (%d)", brk_rate);
+            ev_key(BTN_DPAD_DOWN, 1);
+            CHECK(brk_rate == 2, "wf13 page: D-pad down steps it back (%d)", brk_rate);
+            ev_key(BTN_DPAD_LEFT, 1);
+            CHECK(brk_flavour == 3, "wf13 page: D-pad left wraps the flavour to SHRINK (%d)", brk_flavour);
+            ev_key(BTN_DPAD_RIGHT, 1);
+            CHECK(brk_flavour == 0, "wf13 page: D-pad right wraps it back to PLAIN (%d)", brk_flavour);
+            /* X hold through ev_key: the engine sees the hold */
+            {
+                warp_breaks_read_t rd;
+                ev_key(BTN_NORTH, 1);
+                warp_breaks_read(breaks_voice, &rd);
+                CHECK(rd.held_fx == 0, "wf13 page: X holds REPEAT in the engine");
+                ev_key(BTN_NORTH, 0);
+                warp_breaks_read(breaks_voice, &rd);
+                CHECK(rd.held_fx == -1, "wf13 page: releasing X releases the hold");
+            }
+            /* R1 steps LO-FI, FN toggles FREEZE */
+            ev_key(BTN_TR, 1);
+            CHECK(brk_lofi == 1, "wf13 page: R1 steps LO-FI (%d)", brk_lofi);
+            ev_key(BTN_MODE, 1);
+            CHECK(brk_freeze == 1, "wf13 page: FN freezes (%d)", brk_freeze);
+            ev_key(BTN_MODE, 1);
+            CHECK(brk_freeze == 0, "wf13 page: FN thaws (%d)", brk_freeze);
+            brk_lofi = 0;
+            warp_breaks_set_lofi(breaks_voice, 0);
+            /* the knob strip cells are the page's four knobs */
+            {
+                const char *nm = NULL; char val[40]; int sel = 0;
+                knob_sel = 0;
+                CHECK(host_strip_cell(0, &nm, val, sizeof val, &sel) == 1 && nm && !strcmp(nm, "VARIATION") && sel == 1,
+                      "wf13 page: strip cell 1 is VARIATION, selected");
+                CHECK(host_strip_cell(3, &nm, val, sizeof val, &sel) == 1 && nm && !strcmp(nm, "FILTER"),
+                      "wf13 page: strip cell 4 is FILTER");
+                breaks_param_adjust(1, 4);
+                CHECK(brk_var == 4, "wf13 page: RY turns VARIATION (%d)", brk_var);
+                brk_var = 0;
+            }
+            breaks_close();
+            /* RS-X on the page steps the file (the vstep hook) */
+            breaks_open();
+            breaks_file_step(1);
+            CHECK(breaks_file == 1, "wf13 page: RS-X steps the loop file (%d)", breaks_file);
+            breaks_file_step(-1);
+            CHECK(breaks_file == 0, "wf13 page: and back (%d)", breaks_file);
+            breaks_close();
+            /* the page renders (nonzero pixels, the strip lit) */
+            breaks_open();
+            memset(frame640, 0, sizeof frame640);
+            render_breaks();
+            int nz = 0, green = 0;
+            for (int i = 0; i < 640 * 480; i++) {
+                if (frame640[i]) nz++;
+                if (frame640[i] == BRK_GREEN) green++;
+            }
+            CHECK(nz > 20000, "wf13 page: the page draws (%d px)", nz);
+            CHECK(green > 500, "wf13 page: the playhead cell is lit in the track green (%d px)", green);
+            breaks_close();
+        }
+        ps_set(P_TEMPO, 0);
+        #undef BK_RENDER
+        #undef BK_ONSET
+        #undef BK_PEAK
+        #undef BK_FREQ
+    }
+
+    /* ================= wf14: the transport lock =================
+     * Both loop engines read their cycle position from the
+     * transport (the ps_cycle_pos stub above, advanced per chunk
+     * BEFORE the render, as ps_render precedes the mix on device).
+     * The wf13 bank is still scanned: file 0 = clicks at slices
+     * 0/8/16/24 with rising levels, file 1 = tone bursts. At
+     * 150 BPM and 44100 Hz: loop 282240, a 32nd 2205 frames. */
+    {
+        static float w14buf[400000];
+        static long w14_f;
+        #define W14_RENDER(v, n) do { float _o[256], _a[256]; long _t = 0; \
+            while (_t < (n)) { int _c = (n) - _t > 256 ? 256 : (int)((n) - _t); \
+                stub_transport_advance((uint32_t)_c); \
+                macro_voice_render((v), _o, _a, (uint32_t)_c); \
+                for (int _i = 0; _i < _c; _i++) w14buf[w14_f + _i] = _o[_i]; w14_f += _c; _t += _c; } } while (0)
+        #define W14_ONSET(from, thr) ({ long _r = -1; for (long _i = (from); _i < w14_f; _i++) { float _a = w14buf[_i] < 0 ? -w14buf[_i] : w14buf[_i]; if (_a > (thr)) { _r = _i; break; } } _r; })
+        extern double warp_break_loop_frames(int bpm);
+        host_audio_rate_set(44100);
+        ps_set(P_TEMPO, 14);   /* 150 BPM */
+
+        /* --- phase entry: unmuting mid-cycle picks the loop up
+         * at the transport's step, at the transport's offset --- */
+        {
+            macro_voice_t *v = macro_voice_new();
+            if (v) {
+                macro_voice_engine_raw(v, 44);
+                macro_voice_params(v, 0.0f, 0.0f, 0.0f, 0.5f);
+                warp_breaks_set_file(v, 0);
+                stub_transport_seek(156.0);   /* beat 6.5: step 52 of the phrase */
+                w14_f = 0;
+                W14_RENDER(v, 256);
+                warp_breaks_read_t rd;
+                warp_breaks_read(v, &rd);
+                CHECK(rd.step32 == 52, "wf14 entry: the voice picks up at the transport's step (got %d, want 52)", rd.step32);
+                W14_RENDER(v, 27000);
+                /* the next click in the file is slice 16's, at step
+                 * 64: (64 - 52) 32nds after the render began */
+                long o = W14_ONSET(256, 0.2f);
+                CHECK(o > 0 && labs(o - 26460) <= 64, "wf14 entry: the dictated grid holds (slice 16 onset %ld, want 26460)", o);
+                macro_voice_free(v);
+            }
+        }
+
+        /* --- tempo follow: a mid-cycle tempo change moves the
+         * loop's cycle head to the transport's new wrap --- */
+        {
+            macro_voice_t *v = macro_voice_new();
+            if (v) {
+                macro_voice_engine_raw(v, 44);
+                macro_voice_params(v, 0.0f, 0.0f, 0.0f, 0.5f);
+                warp_breaks_set_file(v, 0);
+                stub_transport_seek(0.0);
+                w14_f = 0;
+                W14_RENDER(v, 200000);            /* at 150 BPM: the transport sits at ~272.1 ticks */
+                ps_set(P_TEMPO, 24);              /* 160 BPM, mid-cycle */
+                double tpf = 160.0 * 24.0 / (60.0 * 44100.0);
+                long expect = -1;
+                for (int c = 0; c < 600 && expect < 0; c++) {
+                    double before = stub_cycle_ticks;
+                    long base = w14_f;
+                    W14_RENDER(v, 256);
+                    if ((before + 256.0 * tpf) >= 384.0)
+                        expect = base + (long)((384.0 - before) / tpf);
+                }
+                CHECK(expect > 0, "wf14 tempo: the transport wrapped inside the hunt window");
+                long o = expect > 512 ? W14_ONSET(expect - 512, 0.1f) : -1;   /* slice 0's click is the quietest (0.165) */
+                CHECK(o > 0 && expect > 0 && labs(o - expect) <= 64,
+                      "wf14 tempo: the cycle head sounds at the new tempo's wrap (onset %ld, transport wrap %ld; the old tempo's wrap was 282240)", o, expect);
+                ps_set(P_TEMPO, 14);
+                macro_voice_free(v);
+            }
+        }
+
+        /* --- file change mid-cycle: the position survives --- */
+        {
+            macro_voice_t *v = macro_voice_new();
+            if (v) {
+                macro_voice_engine_raw(v, 44);
+                macro_voice_params(v, 0.0f, 0.0f, 0.0f, 0.5f);
+                warp_breaks_set_file(v, 0);
+                stub_transport_seek(96.0);   /* beat 4: step 32 */
+                w14_f = 0;
+                W14_RENDER(v, 256 * 4);
+                warp_breaks_set_file(v, 1);   /* the tone loop, mid-cycle */
+                long mark = w14_f;
+                W14_RENDER(v, 256);
+                warp_breaks_read_t rd;
+                warp_breaks_read(v, &rd);
+                CHECK(rd.step32 >= 32 && rd.step32 <= 36,
+                      "wf14 file change: the position survives the change (step %d, want ~32, not 0)", rd.step32);
+                /* the dictated step is s16 16 -> slice 8, whose
+                 * tone burst sounds from the change */
+                double e = 0.0;
+                for (long i = mark; i < mark + 256; i++) e += (double)w14buf[i] * w14buf[i];
+                CHECK(e > 1.0, "wf14 file change: the new file sounds at the dictated slice (energy %.2f)", e);
+                macro_voice_free(v);
+            }
+        }
+
+        /* --- frame-domain honesty: a device that negotiated
+         * 48000 plays the same music, in sync --- */
+        {
+            host_audio_rate_set(48000);
+            double lf = warp_break_loop_frames(150);
+            CHECK(labs((long)lf - 307200) <= 1, "wf14 rate: the loop is 307200 frames at 150 BPM on a 48000 device (got %.0f)", lf);
+            macro_voice_t *v = macro_voice_new();
+            if (v) {
+                macro_voice_engine_raw(v, 44);
+                macro_voice_params(v, 0.0f, 0.0f, 0.0f, 0.5f);
+                warp_breaks_set_file(v, 0);
+                stub_transport_seek(0.0);
+                w14_f = 0;
+                W14_RENDER(v, 256 * 320);          /* 81920 frames: a 32nd is 2400 here */
+                long o = W14_ONSET(70000, 0.2f);
+                CHECK(o > 0 && labs(o - 76800) <= 64, "wf14 rate: slice 8 lands on the 48000 grid (onset %ld, want 76800)", o);
+                W14_RENDER(v, 310000 - 81920);
+                long o2 = W14_ONSET(300000, 0.1f);   /* slice 0's click again */
+                CHECK(o2 > 0 && labs(o2 - 307200) <= 64, "wf14 rate: the cycle wraps at 307200 (onset %ld)", o2);
+                macro_voice_free(v);
+            }
+            host_audio_rate_set(44100);
+            CHECK(labs((long)warp_break_loop_frames(150) - 282240) <= 1,
+                  "wf14 rate: back at 44100 the loop is 282240 (got %.0f)", warp_break_loop_frames(150));
+        }
+
+        /* --- BREAKBEAT: a strike jumps the playhead (kept from
+         * wf12); once the jumped playhead has turned one full
+         * loop, free play resumes at the transport's position --- */
+        {
+            macro_voice_t *v = macro_voice_new();
+            if (v) {
+                static float out[256], aux[256];
+                macro_voice_engine_raw(v, 27);
+                macro_voice_part_hint(v, 0);
+                trk_file_sel_set(0, 28, 0);        /* the wf13 bank's clicks file */
+                macro_voice_params(v, 0.5f, 0.5f, 0.0f, 0.5f);   /* MORPH 0: repitch */
+                stub_transport_seek(0.0);
+                macro_voice_note(v, 61.0f, 1.0f);  /* pc 1: jump to slice 5, a silent stretch */
+                macro_voice_trigger(v, 0);
+                w14_f = 0;
+                /* one full loop of the jump (282240 frames), then
+                 * 80000 more: re-locked free play reaches slice 8's
+                 * click (output 70560) at 282240 + 70560 = 352800.
+                 * Un-re-locked, the playhead would sit 22050 frames
+                 * later, in silence -- so the onset proves the lock. */
+                for (long c = 0; c < (282240 + 80000) / 256; c++) {
+                    stub_transport_advance(256);
+                    macro_voice_render(v, out, aux, 256);
+                    for (int i = 0; i < 256; i++) w14buf[w14_f + i] = out[i];
+                    w14_f += 256;
+                }
+                long o = W14_ONSET(282240 + 60000, 0.05f);
+                CHECK(o > 0 && labs(o - 352800) <= 64,
+                      "wf14 breakbeat: after the jump's turn, free play is the transport's (slice 8 onset %ld, want 352800)", o);
+                macro_voice_free(v);
+            }
+        }
+        ps_set(P_TEMPO, 0);
+        #undef W14_RENDER
+        #undef W14_ONSET
     }
 
     printf(failures ? "%d FAILURES\n" : "all tests passed\n", failures);

@@ -109,6 +109,7 @@ chunks = [
     ("wf11 OSCILLOSCOPE page", part("part_scope.c")),
     ("max2ours adopted firmware pages", part("part_fw.c")),
     ("reapproach DSv1 brutalist interface", part("part_brutal.c")),
+    ("wf13 BREAKS page + track", part("part_breaks.c")),
     ("v12 native render glue", part("part_glue.c")),
     ("v9 gain + slow-tape (851-991)", splice(851, 991)),
     ("v9 wav (1100-1130)", splice(1100, 1130)),
@@ -2244,6 +2245,18 @@ static void render_scope(void);
 static void scope_open(void);
 static int scope_fn(int press, int release);
 static void scope_poll(void);
+static int breaks_active;   /* wf13: the BREAKS page + track (part_breaks.c, below) */
+static void render_breaks(void);
+static void breaks_open(void);
+static int breaks_select_enc(int d);
+static void breaks_poll(void);
+static int breaks_btn(int code, int value);
+static int breaks_stick(int code, float snorm);
+static int breaks_param_adjust(int dir, int step);
+static void breaks_file_step(int dir);
+static void breaks_mix(int16_t *pcm, int frames);
+static int breaks_eff_variation(void);
+static int brk_warp, brk_fb, brk_filter;   /* wf13: the BREAKS page's knobs (tentative; part_breaks.c owns them) */
 static void tess_set_xy(int x, int y);
 static void tess_set_wz(int w, int z);
 static void tess_note_abs(int code, int value, int mn, int mx, int have);
@@ -3666,6 +3679,48 @@ rep("""            if (vis_idle_steer(sax, snorm)) return;
             if (sax < 2 && fxgrid_stick(sax, snorm)) return;
         }
     }""")
+
+# --- wf13 reps -------------------------------------------------
+# the BREAKS page's buttons: one gate at ev_key's head (after the
+# idle and quit-cancel handling, before the switch). breaks_btn
+# gates on the page itself and takes the face buttons (A fire,
+# X/Y/B holds, L1 ECHO hold, R1 LO-FI), FN (FREEZE) and the
+# D-pad (ROLL RATE / REPEAT flavour) — page-local all, so L2/R2,
+# START and SELECT fall through untouched.
+rep("""    if (quit_confirm_armed && press && code != BTN_START && code != BTN_SELECT && code != BTN_TRIGGER_HAPPY1 && code != BTN_TRIGGER_HAPPY2)
+        quit_cancel("other input");
+    int bit = 0;""",
+"""    if (quit_confirm_armed && press && code != BTN_START && code != BTN_SELECT && code != BTN_TRIGGER_HAPPY1 && code != BTN_TRIGGER_HAPPY2)
+        quit_cancel("other input");
+    if (breaks_btn(code, value)) return;   /* wf13: the BREAKS page's buttons (breaks_btn gates on the page) */
+    int bit = 0;""")
+# the BREAKS page's left-stick slice cursor, on the same
+# normalised snorm as the FX grid (the wf12fix path), right after
+# it in the ev_abs pre-pass.
+rep("""            if (sax < 2 && fxgrid_stick(sax, snorm)) return;""",
+"""            if (sax < 2 && fxgrid_stick(sax, snorm)) return;
+            if (sax < 2 && breaks_stick(sax, snorm)) return;   /* wf13: the BREAKS page's slice cursor (same normalised path) */""")
+# RY on the BREAKS page turns the selected page knob
+# (VARIATION / WARP / FEEDBACK / FILTER), ahead of MACRO/DICE.
+rep("""            if (!macro_param_adjust(state == 1 ? +1 : -1, 4) && !dice_sides_adjust(state == 1 ? +1 : -1))   /* v24-p1: on MACRO, the right stick adjusts the selected parameter (coarse); v29e: on DICE with K1 selected, it sets the die's SIDES */""",
+"""            if (!breaks_param_adjust(state == 1 ? +1 : -1, 4) && !macro_param_adjust(state == 1 ? +1 : -1, 4) && !dice_sides_adjust(state == 1 ? +1 : -1))   /* v24-p1: on MACRO, the right stick adjusts the selected parameter (coarse); v29e: on DICE with K1 selected, it sets the die's SIDES; wf13: on BREAKS, the page's selected knob */""")
+# the frame dispatch: BREAKS owns the frame while it is on.
+rep("""    else if (scope_active) { render_scope(); }   /* wf11: OSCILLOSCOPE owns the frame while it is on */""",
+"""    else if (scope_active) { render_scope(); }   /* wf11: OSCILLOSCOPE owns the frame while it is on */
+    else if (breaks_active) { render_breaks(); }   /* wf13: BREAKS owns the frame while it is on */""")
+# the scripted page-open action, mirroring "scope".
+rep("""        if (!done && !strcmp(act, "scope")) { script_add(ms, 54, 0, 0); done = 1; }   /* wf11: open the OSCILLOSCOPE page */""",
+"""        if (!done && !strcmp(act, "scope")) { script_add(ms, 54, 0, 0); done = 1; }   /* wf11: open the OSCILLOSCOPE page */
+        if (!done && !strcmp(act, "breaks")) { script_add(ms, 55, 0, 0); done = 1; }   /* wf13: open the BREAKS page */""")
+# wf13 proof tooling: "bkhold:MS" holds X (BTN_NORTH, the BREAKS
+# page's REPEAT hold) down for MS ms through the real ev_key path,
+# so a scripted run can capture a held-effect frame.
+rep("""        if (!done && !strcmp(act, "breaks")) { script_add(ms, 55, 0, 0); done = 1; }   /* wf13: open the BREAKS page */""",
+"""        if (!done && !strcmp(act, "breaks")) { script_add(ms, 55, 0, 0); done = 1; }   /* wf13: open the BREAKS page */
+        if (!done && !strncmp(act, "bkhold:", 7)) { script_add(ms, 18, BTN_NORTH, 0); script_add(ms + (uint32_t)atoi(act + 7), 19, BTN_NORTH, 0); done = 1; }   /* wf13: hold X (REPEAT on BREAKS) */""")
+rep("""        case 54: scope_open(); break;   /* wf11: script "scope" */""",
+"""        case 54: scope_open(); break;   /* wf11: script "scope" */
+        case 55: breaks_open(); break;   /* wf13: script "breaks" */""")
 
 OUT.write_text(host)
 print(f"wrote {OUT} ({OUT.stat().st_size} bytes)")

@@ -144,7 +144,7 @@ if [ -f "$PATCH" ] && ! grep -q 'v26: the MIX HOOK track' "$RT/app/dsp/psy.h"; t
     echo "applying $PATCH (MIX HOOK track)..."
     (cd "$RT" && patch -p1 < "$PATCH")
 fi
-if ! grep -q 'ps_hook_level(int v)' "$RT/app/dsp/psy.h" || ! grep -q 'ps_hook_voice_name' "$RT/app/dsp/psy.h" || ! grep -q 'MIX_NTRACK 7' "$RT/app/app.c" || ! grep -q '"HOOK"' "$RT/app/app.c"; then
+if ! grep -q 'ps_hook_level(int v)' "$RT/app/dsp/psy.h" || ! grep -q 'ps_hook_voice_name' "$RT/app/dsp/psy.h" || ! grep -qE 'MIX_NTRACK [78]' "$RT/app/app.c" || ! grep -q '"HOOK"' "$RT/app/app.c"; then   # wf13: MIX_NTRACK is 8 once the BREAKS patch lands
     echo "ERROR: hook-track patch did not apply to $RT/app/app.c / $RT/app/dsp/psy.h / $RT/app/dsp/psy.c" >&2
     exit 1
 fi
@@ -359,8 +359,8 @@ fi
 # max2: the bank grows once more (TRK_NENGINES 44, DSP 42 =
 # DJEMBE, part_macro.cpp's nat_strike_djembe) — same guard,
 # moved tail.
-if ! grep -q 'TRK_NENGINES 45' "$RT/app/dsp/psy.c" || ! grep -q 'nat_wobble_render' "$HERE/part_macro.cpp" || ! grep -q '"RIDE KIT"' "$RT/app/dsp/psy.c" || ! grep -q '"DJEMBE"' "$RT/app/dsp/psy.c" || ! grep -q 'nat_strike_djembe' "$HERE/part_macro.cpp" || ! grep -q '"INSPIRATION"' "$RT/app/dsp/psy.c" || ! grep -q 'nat_inspiration_render' "$HERE/part_macro.cpp"; then
-    echo "ERROR: voices missing (TRK_NENGINES 45 / nat_wobble_render / RIDE KIT / DJEMBE / INSPIRATION)" >&2
+if ! grep -qE 'TRK_NENGINES 4[56]' "$RT/app/dsp/psy.c" || ! grep -q 'nat_wobble_render' "$HERE/part_macro.cpp" || ! grep -q '"RIDE KIT"' "$RT/app/dsp/psy.c" || ! grep -q '"DJEMBE"' "$RT/app/dsp/psy.c" || ! grep -q 'nat_strike_djembe' "$HERE/part_macro.cpp" || ! grep -q '"INSPIRATION"' "$RT/app/dsp/psy.c" || ! grep -q 'nat_inspiration_render' "$HERE/part_macro.cpp"; then   # wf13: TRK_NENGINES is 46 once the BREAKS patch lands
+    echo "ERROR: voices missing (TRK_NENGINES 45/46 / nat_wobble_render / RIDE KIT / DJEMBE / INSPIRATION)" >&2
     exit 1
 fi
 
@@ -437,6 +437,38 @@ if [ -f "$PATCH" ] && ! grep -q 'goom_set_inject_cb' "$HERE/goom/goom.h"; then
 fi
 if ! grep -q 'goom_set_inject_cb' "$HERE/goom/goom.h" || ! grep -q 'inject_cb' "$HERE/goom/goom_core.c"; then
     echo "ERROR: wf11-goom-inject patch did not apply to $HERE/goom" >&2
+    exit 1
+fi
+
+# wf13: the BREAKS host track (the MIX page's 8th strip) and the
+# engine bank's 46th name (BREAKS, dsp 44). BREAKS is a host track
+# like HOOK (v26): ps_breaks_level/mute/meter live in psy.c and
+# the host applies them in breaks_mix; TRK_NENGINES 45 -> 46
+# appends BREAKS, never renumbered. Same pattern as the rt/
+# patches: guarded by a grep for the marker, and the build FAILS
+# if the BREAKS track does not take.
+PATCH="$HERE/patches/wf13-breaks.patch"
+if [ -f "$PATCH" ] && ! grep -q 'wf13: the MIX BREAKS track' "$RT/app/dsp/psy.h"; then
+    echo "applying $PATCH (BREAKS host track: MIX strip 8, engine 46)..."
+    (cd "$RT" && patch -p1 < "$PATCH")
+fi
+if ! grep -q 'ps_breaks_level(int v)' "$RT/app/dsp/psy.h" || ! grep -q 'ps_breaks_meter_now' "$RT/app/dsp/psy.c" || ! grep -q 'MIX_NTRACK 8' "$RT/app/app.c" || ! grep -q '"BREAKS"' "$RT/app/app.c" || ! grep -q 'TRK_NENGINES 46' "$RT/app/dsp/psy.c"; then
+    echo "ERROR: wf13-breaks patch did not apply to $RT/app/app.c / $RT/app/dsp/psy.h / $RT/app/dsp/psy.c" >&2
+    exit 1
+fi
+
+# wf14: the transport lock. ps_cycle_pos() joins psy: the
+# transport's position in the 4-bar cycle in fractional ticks,
+# read by the host's loop engines (part_macro.cpp) every block.
+# Same pattern: guarded by a grep for the marker, and the build
+# FAILS if the accessor does not take.
+PATCH="$HERE/patches/wf14-transport-lock.patch"
+if [ -f "$PATCH" ] && ! grep -q 'wf14: the transport' "$RT/app/dsp/psy.c"; then
+    echo "applying $PATCH (transport lock: ps_cycle_pos)..."
+    (cd "$RT" && patch -p1 < "$PATCH")
+fi
+if ! grep -q 'double ps_cycle_pos(void);' "$RT/app/dsp/psy.h" || ! grep -q 'double ps_cycle_pos(void)' "$RT/app/dsp/psy.c"; then
+    echo "ERROR: wf14-transport-lock patch did not apply to $RT/app/dsp/psy.h / $RT/app/dsp/psy.c" >&2
     exit 1
 fi
 

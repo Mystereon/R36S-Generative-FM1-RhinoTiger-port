@@ -925,6 +925,18 @@ static void dice_sides_script(int v)
  * page's (GLOBAL's) real knobs. */
 static int host_strip_cell(int k, const char **nm, char *val, int valn, int *sel)
 {
+    if (breaks_active) {   /* wf13: the BREAKS page's four knobs */
+        static const char *const BN[4] = { "VARIATION", "WARP", "FEEDBACK", "FILTER" };
+        *nm = BN[k & 3];
+        if (k == 0) snprintf(val, (size_t)valn, "%d", breaks_eff_variation());
+        else if (k == 1) snprintf(val, (size_t)valn, "%d", brk_warp);
+        else if (k == 2) snprintf(val, (size_t)valn, "%d", brk_fb);
+        else if (brk_filter == 0) snprintf(val, (size_t)valn, "OFF");
+        else snprintf(val, (size_t)valn, "%s %d", brk_filter < 0 ? "LP" : "HP",
+                      brk_filter < 0 ? -brk_filter : brk_filter);
+        *sel = (knob_sel == k);
+        return 1;
+    }
     if (dice_active && k == 0) {
         *nm = "SIDES";
         snprintf(val, (size_t)valn, "%d", dice_sides_now());

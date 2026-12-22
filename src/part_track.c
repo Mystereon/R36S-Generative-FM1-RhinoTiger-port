@@ -113,7 +113,7 @@ enum { VS_CORE = 0,   /* the part's TYPE (ps_type) */
        VS_INSP };     /* wf12: the orations (own index, no knob axis) */
 
 /* per performer engine index, psy.c's TRK_ENGINES order */
-static const int8_t vstep_kind[45] = {
+static const int8_t vstep_kind[46] = {
     VS_CORE,                                   /* 0 CORE */
     VS_CONT, VS_CONT,                          /* 1 VA-VCF, 2 PHASE DIST */
     VS_SIXOP, VS_SIXOP, VS_SIXOP,              /* 3/4/5 SIXOP BANK 0/1/2 */
@@ -126,7 +126,8 @@ static const int8_t vstep_kind[45] = {
     VS_PIECE, VS_PIECE, VS_CONT, VS_CONT,      /* 29 909 KIT, 30 808 KIT, 31 ACID BASS, 32 ORGAN */
     VS_ANIMAL, VS_BED, VS_CONT, VS_CONT,       /* 33 ANIMAL, 34 SAMPLER, 35 FORMANT, 36 WOBBLE */
     VS_CONT, VS_CONT, VS_CONT, VS_CONT,        /* 37 REESE, 38 COWBELL, 39 EP, 40 GUITAR */
-    VS_CONT, VS_PIECE, VS_PIECE, VS_INSP       /* 41 HOOVER, 42 RIDE KIT, 43 DJEMBE, 44 INSPIRATION (wf12) */
+    VS_CONT, VS_PIECE, VS_PIECE, VS_INSP,      /* 41 HOOVER, 42 RIDE KIT, 43 DJEMBE, 44 INSPIRATION (wf12) */
+    VS_BREAK                                   /* 45 BREAKS (wf13): the breaks/ files, like BREAKBEAT's */
 };
 
 /* wf12: the file-selection engines (BREAKBEAT files, INSPIRATION
@@ -134,16 +135,16 @@ static const int8_t vstep_kind[45] = {
  * BREAKBEAT is the stretch flavour and the orations have no axis
  * to spare, so the selection cannot ride a knob feed the way the
  * selector engines' does. Session state, like the ENGINE pick. */
-static int8_t file_sel[NPART][45];
+static int8_t file_sel[NPART][46];
 int trk_file_sel(int part, int eng)
 {
-    if (part < 0 || part >= NPART || eng < 0 || eng >= 45)
+    if (part < 0 || part >= NPART || eng < 0 || eng >= 46)
         return 0;
     return file_sel[part][eng];
 }
 static void trk_file_sel_set(int part, int eng, int idx)
 {
-    if (part < 0 || part >= NPART || eng < 0 || eng >= 45)
+    if (part < 0 || part >= NPART || eng < 0 || eng >= 46)
         return;
     file_sel[part][eng] = (int8_t)(idx < 0 ? 0 : idx > 127 ? 127 : idx);
 }
@@ -260,7 +261,7 @@ int plat_voice_now(int part)
     eng = ps_track_engine_now(part);
     if (eng == 0)
         return ps_type_now(part);        /* CORE: the type is the voice */
-    if (eng < 0 || eng >= 45)
+    if (eng < 0 || eng >= 46)
         return 0;
     if (vstep_kind[eng] == VS_BREAK || vstep_kind[eng] == VS_INSP)
         return trk_file_sel(part, eng);
@@ -276,7 +277,7 @@ void plat_voice_set(int part, int eng, int voice)
         ps_type(part, voice);
         return;
     }
-    if (eng < 0 || eng >= 45)
+    if (eng < 0 || eng >= 46)
         return;
     kind = vstep_kind[eng];
     if (kind == VS_BREAK || kind == VS_INSP) {   /* wf12: the file index itself */
@@ -364,6 +365,10 @@ static void vstep_flick(int dir)
         0, 1, 2, 4, 5, 3, -1, -1, -1, -1, -1, -1 };   /* KICK BASS PERC EVENTS ATMOS LINE */
     int pg, part, eng, kind, count, idx;
     char a[40], b[40];
+    if (breaks_active) {   /* wf13: RS-X on the BREAKS page steps its loop file */
+        breaks_file_step(dir);
+        return;
+    }
     if (!fw_pages_active())
         return;
     pg = r36s_page_now();
@@ -386,7 +391,7 @@ static void vstep_flick(int dir)
                vstep_part_name[part], idx + 1, n, ps_type_name(part, idx));
         return;
     }
-    if (eng < 0 || eng >= 45)
+    if (eng < 0 || eng >= 46)
         return;
     kind = vstep_kind[eng];
     count = vstep_count(kind, part);
@@ -528,7 +533,7 @@ static void trk_params(int part, macro_voice_t *v)
      * has moved since (hand, dice, genre, AUTO PLAY). */
     {
         int eng = trk_loaded[part];
-        if (eng >= 1 && eng < 45) {
+        if (eng >= 1 && eng < 46) {
             int kind = vstep_kind[eng];
             int count = vstep_count(kind, part);
             if (count > 0 && kind != VS_BREAK && kind != VS_INSP) {   /* wf12: file kinds ride no axis */

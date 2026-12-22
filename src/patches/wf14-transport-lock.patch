@@ -1,0 +1,49 @@
+wf14: the transport-lock patch. Adds ps_cycle_pos() to the vendored
+sequencer (rt/app/dsp/psy.{c,h}): the transport's position in the
+4-bar cycle, in fractional ticks, read from the same s.tick/s.next
+the sequencer places beats from. The host's loop engines (BREAKS
+and the BREAKBEAT file player, part_macro.cpp -- host code, not
+patched) read it every audio block; they keep no time of their
+own. ps_render and every other psy function are untouched.
+
+--- a/app/dsp/psy.h
++++ b/app/dsp/psy.h
+@@ -23,6 +23,7 @@
+ void ps_ext_bpm(float bpm);            /* a MIDI clock's tempo over the world's (0: none) */
+ int ps_playing(void);
+ int ps_bar(void);                      /* bars since PLAY (the screen, the host's checks) */
++double ps_cycle_pos(void);             /* wf14: the transport's position in the 4-bar cycle, in ticks, fractional */
+ void ps_render(float *l, float *r, uint32_t n);   /* stereo, about -1..1 */
+ 
+ /* the parameters (the pages show them four at a time; app.c lays them out). New ones go at the end: a test's
+--- a/app/dsp/psy.c
++++ b/app/dsp/psy.c
+@@ -1306,6 +1306,28 @@
+ void ps_ext_bpm(float bpm) { ext_bpm = bpm; }
+ int ps_playing(void) { return playing; }
+ int ps_bar(void) { return (int)(s.tick / TPBAR); }
++/* wf14: the transport's position in the 4-bar cycle, in ticks,
++ * fractional -- read by the host's loop engines (BREAKS and the
++ * BREAKBEAT file player, Warp/src/part_macro.cpp) so their loops
++ * are a function of this transport and of nothing else. The
++ * sounding tick is s.tick - 1 (s.tick is the next tick's); s.next
++ * is the frames left before the next tick begins, of the sounding
++ * tick's span -- tick_len with its swing, the span the tick began
++ * with (grm_tick_scale is the same function the tick advance
++ * uses). Audio thread only: the host reads it in the same block
++ * ps_render has just advanced, exactly as ps_ui.tick is read. */
++double ps_cycle_pos(void)
++{
++    double span = (double)s.tick_len * (double)grm_tick_scale(s.tick);
++    double t;
++    if (span < 1.0) span = 1.0;
++    if (!s.tick && s.next <= 0.0f) return 0.0;   /* never played: the cycle's head */
++    t = (double)((s.tick ? s.tick - 1u : 0u) % (16u * TPBAR))
++        + (1.0 - (double)s.next / span);
++    if (t >= (double)(16u * TPBAR)) t -= (double)(16u * TPBAR);
++    if (t < 0.0) t = 0.0;
++    return t;
++}
+ int ps_bpm(void)
+ {
+     float e = ext_bpm, a = auto_bpm;

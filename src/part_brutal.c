@@ -73,6 +73,7 @@ static int brutal_template(const char **sub)
     if (vis_active || idle_active) { *sub = "VIS"; return TPL_VIS; }
     if (tess_active) { *sub = "TESSERACT"; return TPL_TESS; }
     if (scope_active) { *sub = "OSCILLOSCOPE"; return TPL_TESS; }   /* wf11: the scope wears the TESSERACT template's skeleton */
+    if (breaks_active) { *sub = "BREAKS"; return TPL_TESS; }   /* wf13: BREAKS wears it too */
     if (calib_active) { *sub = "CALIB"; return TPL_CALIB; }
     if (controls_active) { *sub = "CONTROLS"; return TPL_SYS; }
     if (genre_active || macro_active || dice_active) {
@@ -239,6 +240,12 @@ static void br_field_mix(void)
         snprintf(val, sizeof val, "%d %s %s", ps_hook_level_now(),
                  ps_hook_voice_name(ps_hook_voice_now()), ps_hook_mute_now() ? "MUTE" : "");
         br_row(y, "HOOK", val, (float)ps_hook_level_now() / 100.0f, BR_HUE[5], br_fw.mix_track == 6);
+        y += 34;
+    }
+    {
+        char val[48];   /* wf13: the BREAKS host track's row (its own green; BR_HUE has six) */
+        snprintf(val, sizeof val, "%d %s", ps_breaks_level_now(), ps_breaks_mute_now() ? "MUTE" : "");
+        br_row(y, "BREAKS", val, (float)ps_breaks_level_now() / 100.0f, C565(0x3F, 0xE6, 0x55), br_fw.mix_track == 7);
         y += 34;
     }
     frect(8, y + 2, 452, 1, BR_RULE);
@@ -656,7 +663,7 @@ static void br_field_sys(void)
         }
     }
     y += 6;
-    ftext(8, y, 2, BR_DIM, "BUILD WF12-FIX");
+    ftext(8, y, 2, BR_DIM, "BUILD WF14");
     ftext(8, y + 14, 2, BR_DIM, "LOG BUFFERED - AUDIO RESET: CONTROLS PAGE (SYS SUB)");
 }
 
@@ -739,7 +746,7 @@ static void brutal_compose(void)
     if (vis_active || idle_active || warp_splash_on()) return;   /* VIS: no skeleton */
     const char *sub = "";
     int tpl = brutal_template(&sub);
-    int fw_page = !tess_active && !scope_active && !calib_active && !controls_active && !genre_active &&
+    int fw_page = !tess_active && !scope_active && !breaks_active && !calib_active && !controls_active && !genre_active &&
                   !macro_active && !dice_active && !hooks_active;
     r36s_fw_snapshot(&br_fw);
 
@@ -808,7 +815,7 @@ static void brutal_compose(void)
         const char *nm = r36s_knob_name(knob_sel);
         char val[40], b[96];
         int pos = 0, span = 0;
-        if (macro_active || dice_active) {
+        if (macro_active || dice_active || breaks_active) {
             /* the strip's own cells are the focus truth here:
              * use whichever cell the page marks selected */
             for (int k = 0; k < 4; k++) {

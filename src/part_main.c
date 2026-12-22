@@ -846,6 +846,7 @@ logmsg("v23: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
             genre_poll();   /* v24: a firmware page change closes GENRE */
         tess_poll();   /* max2: a firmware page change closes TESSERACT; the axes drive while open */
         scope_poll();   /* wf11: a firmware page change closes OSCILLOSCOPE */
+        breaks_poll();   /* wf13: a firmware page change closes BREAKS */
             hooks_rotate_poll();   /* v18: a new AUTO PLAY chapter picks a random hook */
             hook_follow_poll();   /* v24: re-assert the hook's follow root after a chapter change */
             macro_chapter_poll();   /* v24-p1: a new AUTO PLAY chapter re-rolls the MACRO track */
@@ -868,6 +869,7 @@ logmsg("v23: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
                 audio_watch_poll(0);   /* v39: the audio watcher (rendered-time, same logic as on device) */
                 hook_mix(abuf, got);   /* v15: the hook synth, before gain/tape like the engine audio */
                 macro_mix(abuf, got);   /* v24-p1: the MACRO track, after the hooks, before gain/tape */
+                breaks_mix(abuf, got);   /* wf13: the BREAKS track, after MACRO, before the FX bus */
                 fx_mix(abuf, got);   /* wf12: the FX page's master-bus stutters/gestures (bypassed when off) */
                 gain_apply(abuf, got);
                 vis_feed(abuf, got);   /* v14: VIS waveform + spectrum */
@@ -1111,6 +1113,7 @@ logmsg("v23: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
         genre_poll();   /* v24: a firmware page change closes GENRE */
         tess_poll();   /* max2: a firmware page change closes TESSERACT; the axes drive while open */
         scope_poll();   /* wf11: a firmware page change closes OSCILLOSCOPE */
+        breaks_poll();   /* wf13: a firmware page change closes BREAKS */
         hooks_rotate_poll();   /* v18: a new AUTO PLAY chapter picks a random hook */
         hook_follow_poll();   /* v24: re-assert the hook's follow root after a chapter change */
         macro_chapter_poll();   /* v24-p1: a new AUTO PLAY chapter re-rolls the MACRO track */
@@ -1121,6 +1124,7 @@ logmsg("v23: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
             uint32_t got = native_render(abuf);
             hook_mix(abuf, got);   /* v15: the hook synth, before gain/tape like the engine audio */
             macro_mix(abuf, got);   /* v24-p1: the MACRO track, after the hooks, before gain/tape */
+            breaks_mix(abuf, got);   /* wf13: the BREAKS track, after MACRO, before the FX bus */
             fx_mix(abuf, got);   /* wf12: the FX page's master-bus stutters/gestures (bypassed when off) */
             gain_apply(abuf, got);
             vis_feed(abuf, got);   /* v14: VIS waveform + spectrum */

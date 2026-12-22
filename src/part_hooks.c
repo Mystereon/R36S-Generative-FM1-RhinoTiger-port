@@ -887,7 +887,7 @@ static int hostpage_select_enc(int d)
          * clamps at MAIN, which is the target). */
         if (d < 0) {
             controls_close();
-            scope_open();
+            breaks_open();
             live_dirty = 1;
         } else if (d > 0) {
             controls_close();
@@ -901,6 +901,7 @@ static int hostpage_select_enc(int d)
     if (macro_active) return macro_select_enc(d);   /* v24-p1 */
     if (tess_active) return tess_select_enc(d);   /* max2: TESSERACT */
     if (scope_active) return scope_select_enc(d);   /* wf11: OSCILLOSCOPE */
+    if (breaks_active) return breaks_select_enc(d);   /* wf13: BREAKS */
     if (genre_active) {
         if (d < 0) {
             genre_close();
@@ -994,7 +995,8 @@ static void hooks_poll(void)
  * CONTROLS 23), and the indicator reads "n/24". --- */
 static int page_cycle_index(void)
 {
-    if (controls_active) return 24;
+    if (controls_active) return 25;
+    if (breaks_active) return 24;
     if (scope_active) return 23;
     if (tess_active) return 22;
     if (genre_active) return 21;
@@ -1004,7 +1006,7 @@ static int page_cycle_index(void)
     if (vis_active) return 17;
     return r36s_page_now();
 }
-static int page_cycle_total(void) { return r36s_page_count() + 8; }   /* wf11: +1 for OSCILLOSCOPE (the loop is 25) */
+static int page_cycle_total(void) { return r36s_page_count() + 9; }   /* wf11: +1 for OSCILLOSCOPE (the loop is 25); wf13: +1 for BREAKS (the loop is 26) */
 static const char *page_pos_text(void)
 {
     static char b[16];

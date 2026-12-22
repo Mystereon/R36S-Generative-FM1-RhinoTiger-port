@@ -819,10 +819,11 @@ static float trk_dly[NPART][3][TRK_N];
  * bank). The performer's index is the bank's DSP number + 1;
  * part_track.c loads by raw DSP number and holds the per-engine
  * aux-mix table. */
-#define TRK_NENGINES 45   /* v35: + the eleven native engines (DSP 24..34);
+#define TRK_NENGINES 46   /* v35: + the eleven native engines (DSP 24..34);
                              v39: + seven more (DSP 35..41);
                              max2: + DJEMBE (DSP 42);
-                             wf12: + INSPIRATION (DSP 43) — appended, never
+                             wf12: + INSPIRATION (DSP 43);
+                             wf13: + BREAKS (DSP 44) — appended, never
                              renumbered: every stored engine index keeps its
                              meaning (the genre-truth audit's missing voices) */
 static const char *const TRK_ENGINES[TRK_NENGINES] = {
@@ -835,7 +836,7 @@ static const char *const TRK_ENGINES[TRK_NENGINES] = {
     "DX9 DRUMS", "DX7 DRUMS", "ACOUSTIC", "BREAKBEAT", "909 KIT", "808 KIT",
     "ACID BASS", "ORGAN", "ANIMAL", "SAMPLER", "FORMANT",
     "WOBBLE", "REESE", "COWBELL", "EP", "GUITAR", "HOOVER", "RIDE KIT",
-    "DJEMBE", "INSPIRATION",
+    "DJEMBE", "INSPIRATION", "BREAKS",
 };
 /* v36: the genre rhythm grammar's state (psy.h has the shape and
  * the rules). Zeroed at boot = the native groove. The bass offset
@@ -996,6 +997,18 @@ void ps_hook_voice(int v) { hook_trk_voice = v < 0 ? 0 : v > 6 ? 6 : v; }
 int ps_hook_voice_now(void) { return hook_trk_voice; }
 void ps_hook_meter(float peak) { hook_trk_meter = peak < 0.0f ? 0.0f : peak > 1.0f ? 1.0f : peak; }
 float ps_hook_meter_now(void) { return hook_trk_meter; }
+/* wf13: the MIX BREAKS track's state (track 8) — level 0..100
+ * (100 = unity), mute, and the break bus's instantaneous peak
+ * 0..1 (the host writes it per block). Session-only, never
+ * saved, exactly as the HOOK track's state above. */
+static int breaks_trk_level = 100, breaks_trk_mute;
+static float breaks_trk_meter;
+void ps_breaks_level(int v) { breaks_trk_level = v < 0 ? 0 : v > 100 ? 100 : v; }
+int ps_breaks_level_now(void) { return breaks_trk_level; }
+void ps_breaks_mute(int m) { breaks_trk_mute = m ? 1 : 0; }
+int ps_breaks_mute_now(void) { return breaks_trk_mute; }
+void ps_breaks_meter(float peak) { breaks_trk_meter = peak < 0.0f ? 0.0f : peak > 1.0f ? 1.0f : peak; }
+float ps_breaks_meter_now(void) { return breaks_trk_meter; }
 void ps_mute(int part) { cmd_post((uint32_t)CMD_MUTE << 16 | (uint32_t)(part & 7)); }
 void ps_out(int part, int on) { cmd_post((uint32_t)CMD_OUT << 16 | (uint32_t)(part & 7) | (uint32_t)(on != 0) << 5); }
 void ps_fill(void) { cmd_post((uint32_t)CMD_FILL << 16); }
@@ -1293,6 +1306,28 @@ void ps_restart(void) { restart_n++; }
 void ps_ext_bpm(float bpm) { ext_bpm = bpm; }
 int ps_playing(void) { return playing; }
 int ps_bar(void) { return (int)(s.tick / TPBAR); }
+/* wf14: the transport's position in the 4-bar cycle, in ticks,
+ * fractional -- read by the host's loop engines (BREAKS and the
+ * BREAKBEAT file player, Warp/src/part_macro.cpp) so their loops
+ * are a function of this transport and of nothing else. The
+ * sounding tick is s.tick - 1 (s.tick is the next tick's); s.next
+ * is the frames left before the next tick begins, of the sounding
+ * tick's span -- tick_len with its swing, the span the tick began
+ * with (grm_tick_scale is the same function the tick advance
+ * uses). Audio thread only: the host reads it in the same block
+ * ps_render has just advanced, exactly as ps_ui.tick is read. */
+double ps_cycle_pos(void)
+{
+    double span = (double)s.tick_len * (double)grm_tick_scale(s.tick);
+    double t;
+    if (span < 1.0) span = 1.0;
+    if (!s.tick && s.next <= 0.0f) return 0.0;   /* never played: the cycle's head */
+    t = (double)((s.tick ? s.tick - 1u : 0u) % (16u * TPBAR))
+        + (1.0 - (double)s.next / span);
+    if (t >= (double)(16u * TPBAR)) t -= (double)(16u * TPBAR);
+    if (t < 0.0) t = 0.0;
+    return t;
+}
 int ps_bpm(void)
 {
     float e = ext_bpm, a = auto_bpm;

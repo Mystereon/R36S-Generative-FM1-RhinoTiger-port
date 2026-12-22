@@ -132,6 +132,34 @@ void macro_voice_reset_state(macro_voice_t *v);
  * out of range returns "". */
 const char *macro_sixop_patch_name(int dsp, int patch, char *buf, int n);
 
+/* --- wf13: BREAKS (DSP 44), the live-chop break instrument ---
+ * The dedicated BREAKS track's voice is driven through these:
+ * the host binds a breaks-bank file, sets the page's state and
+ * reads the pattern back for the page's slice strip. The engine
+ * itself is self-clocked from the global BPM inside its render. */
+typedef struct {
+    int has_loop;          /* a loop is bound */
+    int file_idx;          /* the bound breaks-bank index (-1 none) */
+    int play_eighth;       /* the playhead's eighth, 0..31 */
+    int step32;            /* the phrase position, in 32nds */
+    uint8_t slice_of[32];  /* the slice sounding at each eighth */
+    uint8_t warp_of[32];   /* per-eighth warp: 0 none, 1 stretch, 2 half-speed */
+    int roll_fx;           /* the sounding roll: -1 none, 0 REPEAT, 1 BUILD, 2 STRETCH, 3 ECHO */
+    int roll_count;        /* the roll's repeat index */
+    int held_fx;           /* the hand's held effect (-1 none) */
+    int gen_var, gen_warp; /* provenance: VARIATION / WARP at generation */
+    int frozen;            /* FREEZE is on */
+    int lofi_step;         /* the LO-FI step, 0..4 */
+} warp_breaks_read_t;
+void warp_breaks_set_file(macro_voice_t *v, int idx);
+void warp_breaks_set_lofi(macro_voice_t *v, int step);
+void warp_breaks_set_roll(macro_voice_t *v, int rate_idx, int flavour);
+void warp_breaks_set_freeze(macro_voice_t *v, int on);
+void warp_breaks_hold(macro_voice_t *v, int fx, int down);   /* fx: 0 REPEAT, 1 BUILD, 2 STRETCH, 3 ECHO */
+void warp_breaks_oneshot(macro_voice_t *v, int slice);
+void warp_breaks_seed(macro_voice_t *v, uint32_t s);
+void warp_breaks_read(macro_voice_t *v, warp_breaks_read_t *r);
+
 #ifdef __cplusplus
 }
 #endif

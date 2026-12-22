@@ -66,6 +66,10 @@
 #include "part_samples.h"   /* v35: the SAMPLER engine's bank (Stage F) */
 
 extern "C" int ps_bpm(void);
+extern "C" int ps_root(void);        /* wf13: the comb tunes to the world's root */
+extern "C" int ps_shedding(void);    /* wf13: ECONOMY sheds the per-hit stretch first */
+extern "C" double ps_cycle_pos(void);   /* wf14: the transport's position in the 4-bar cycle, in ticks (psy; patches/wf14-transport-lock.patch) */
+extern "C" int host_audio_rate(void);   /* wf14: the negotiated audio rate (host.c) — the loop engines' frame domain */
 
 /* ------------------------------------------------ native engines (v35) ---
  * DSP engines 24..34 are Warp-native (they have no counterpart in
@@ -84,8 +88,9 @@ extern "C" int ps_bpm(void);
  * track's rhythm plays the whole kit, in any register.
  */
 #define NAT_DSP_FIRST 24
-#define NAT_DSP_LAST 43   /* v39: 35..41 join (the genre-truth audit's missing voices);
-                             max2: 42 = DJEMBE; wf12: 43 = INSPIRATION */
+#define NAT_DSP_LAST 44   /* v39: 35..41 join (the genre-truth audit's missing voices);
+                             max2: 42 = DJEMBE; wf12: 43 = INSPIRATION;
+                             wf13: 44 = BREAKS (the live-chop break instrument) */
 #define NAT_SR 44100.0f
 
 struct NSlot {
@@ -129,11 +134,54 @@ struct NativeState {
   int brk_gage[4];          /* granular grains: ages (output frames) */
   int brk_gnext;            /* frames until the next grain launches */
   uint32_t brk_nz;          /* grain jitter noise */
+  /* wf14: a strike's jump, measured against the transport: the
+   * slice it jumped to (output frames) and the frames rendered
+   * since. Free play is the transport's position; a jump displaces
+   * it until the jumped playhead has turned one full loop. */
+  double bb_jump_pos, bb_jump_age;
+  int bb_jumped, bb_jump_done;
   /* wf12: INSPIRATION (the orations as a pitched, looped voice) */
   const int16_t *insp_data;
   int insp_len, insp_idx;
   float insp_pos, insp_rate, insp_vel, insp_lp;
   int insp_playing;
+  /* wf13: BREAKS (the live-chop break instrument, DSP 44) */
+  const int16_t *bk_data;   /* the bound loop (the breaks bank's view) */
+  int bk_len, bk_file, bk_init;
+  double bk_pos32;          /* phrase position, in 32nd notes (0..128) */
+  int bk_step32;            /* the last 32nd boundary fired */
+  int8_t bk_slice[64];      /* the pattern: slice per 16th step (-1 rest) */
+  uint8_t bk_warp[64];      /* per-step warp: 0 none, 1 stretch, 2 half-speed */
+  uint8_t bk_retrig[64];    /* per-step fill retrigger marks */
+  uint32_t bk_rng;          /* the pattern generator's own stream */
+  int bk_gen_var, bk_gen_warp;   /* provenance: the knobs at generation */
+  int bk_freeze;            /* FREEZE: the pattern repeats verbatim */
+  int bk_fill_fx, bk_fill_from32, bk_fill_until32;   /* this phrase's fill (-1 none) */
+  int bk_roll_fx;           /* the sounding roll: -1 none, 0 REPEAT, 1 BUILD, 2 STRETCH, 3 ECHO */
+  int bk_roll_held_fx;      /* the hand's held effect (-1 none) */
+  int bk_roll_slice, bk_roll_count, bk_roll_next32, bk_roll_release;
+  int bk_roll_start32, bk_roll_rate32, bk_roll_fill;   /* the roll's start, its interval override (0 = the set rate), its source */
+  int bk_rate_idx, bk_flavour;   /* the page's ROLL RATE (0..3) and flavour (0..3), set by the host */
+  int bk_fill_sweep;        /* this phrase's fill carries the DJ-filter sweep */
+  int bk_oneshot;           /* a pending one-shot slice (-1 none) */
+  int bk_lofi_step, bk_lofi_ctr;
+  float bk_lofi_held;
+  float bk_comb[1024];      /* the root-tuned comb's ring */
+  int bk_comb_idx;
+  float bk_fb_cur;          /* the comb feedback, gliding */
+  float bk_svf_low, bk_svf_band, bk_fc_cur;
+  struct BkVoice {
+    double pos;             /* source position (frames) */
+    double rate;            /* source frames per output frame */
+    double tpos;            /* stretch: the timeline position */
+    double gpos[2];         /* stretch: the grains' read positions */
+    float gage[2];          /* stretch: the grains' ages (source frames) */
+    float gain, fade;       /* the hit's gain; the fade ramp 0..1 */
+    float gate_left;        /* SHRINK's gate: samples of sound left (0 = through) */
+    float lp, lp_c;         /* ECHO's darkening one-pole */
+    float peak;             /* the steal choice's level estimate */
+    int active, mode;       /* mode: 0 plain, 1 stretched */
+  } bk_v[2];
 };
 
 static inline float nat_clamp(float x, float lo, float hi) { return x < lo ? lo : x > hi ? hi : x; }
@@ -1302,7 +1350,7 @@ extern "C" double warp_break_loop_frames(int bpm)
 {
   if (bpm < 50) bpm = 50;
   if (bpm > 250) bpm = 250;
-  return 16.0 * 60.0 / (double)bpm * 44100.0;   /* 4 bars = 16 beats */
+  return 16.0 * 60.0 / (double)bpm * (double)host_audio_rate();   /* 4 bars = 16 beats, in the negotiated rate's frames (wf14) */
 }
 extern "C" int warp_break_slice_for_pc(int pc)
 {
@@ -1324,9 +1372,22 @@ static void nat_breakbeat_file_render(macro_voice_t *v, float *out, uint32_t n, 
   double loop = warp_break_loop_frames(bpm);          /* output frames per 4 bars */
   double rate = (double)len / loop;                   /* source frames per output frame (repitch) */
   float mor = v->patch.morph;
+  /* wf14: free play's home is the transport. ps_cycle_pos() is
+   * the cycle's position at this block's end (ps_render has just
+   * advanced across the block), so the block starts n frames
+   * earlier; the position is read, never accumulated. A strike
+   * still jumps the playhead to its slice (the wf12 design,
+   * kept): the jump is measured in frames rendered since the
+   * strike -- the same frame domain as the transport, so it
+   * cannot drift -- and once the jumped playhead has turned one
+   * full loop, free play resumes at the transport's position. */
+  double phase = ps_cycle_pos() / (4.0 * 96.0) * loop - (double)n;   /* 384 ticks a cycle (4 bars x TPBAR 96); the block's start */
   if (strike) {
     int pc = ((int)(v->mod.note + 0.5f) % 12 + 12) % 12;
-    st.brk_phase = (float)(warp_break_slice_for_pc(pc) * loop / 64.0);
+    st.bb_jump_pos = warp_break_slice_for_pc(pc) * loop / 64.0;
+    st.bb_jump_age = 0.0;
+    st.bb_jumped = 1; st.bb_jump_done = 0;
+    st.brk_phase = (float)st.bb_jump_pos;
     st.bb_presence = 1.0f;
     for (int g = 0; g < 4; g++) st.brk_gage[g] = 1 << 30;   /* old grains die with the jump */
     st.brk_gnext = 0;
@@ -1335,7 +1396,17 @@ static void nat_breakbeat_file_render(macro_voice_t *v, float *out, uint32_t n, 
   float gain = 0.22f + 0.78f * st.bb_presence;
   const int GRAIN = 2048, HOP = 512;
   for (uint32_t i = 0; i < n; i++) {
-    double src = (double)st.brk_phase * rate;         /* the loop position in source frames */
+    if (st.bb_jump_done) { st.bb_jumped = 0; st.bb_jump_done = 0; }   /* the jump's turn completed last sample: re-locked */
+    double pos;
+    if (st.bb_jumped) {
+      double jp = st.bb_jump_pos + st.bb_jump_age + (double)i;
+      pos = jp;
+      if (jp - st.bb_jump_pos >= loop) st.bb_jump_done = 1;   /* re-locks from the next sample */
+    } else {
+      pos = phase + (double)i;
+      if (pos < 0.0) pos += loop; else if (pos >= loop) pos -= loop;
+    }
+    double src = pos * rate;         /* the loop position in source frames */
     float rep = brk_interp(d, len, (float)fmod(src, (double)len));
     float gran = 0.0f;
     if (mor > 0.001f) {
@@ -1360,9 +1431,9 @@ static void nat_breakbeat_file_render(macro_voice_t *v, float *out, uint32_t n, 
     }
     float s = (rep * (1.0f - mor) + gran * mor) * gain * 0.9f * (0.4f + 0.6f * st.c_vel);
     out[i] = s;
-    st.brk_phase += 1.0f;
-    if ((double)st.brk_phase >= loop) st.brk_phase -= (float)loop;
+    st.brk_phase = (float)pos;   /* wf14: kept current for continuity; the position itself is the transport's */
   }
+  if (st.bb_jumped) st.bb_jump_age += (double)n;
   st.bb_presence *= expf(-((float)n / NAT_SR) / (2.0f * (60.0f / (float)bpm / 4.0f) * 16.0f));
 }
 
@@ -1510,6 +1581,521 @@ static void nat_breakbeat_render(macro_voice_t *v, float *out, uint32_t n, int s
   for (uint32_t i = 0; i < n; i++) out[i] = tmp[i];
 }
 
+/* BREAKS (wf13, DSP 44): the live-chop break instrument — a
+ * clean-room design from the study notes in
+ * ~/workspace/amenity-reference/NOTES.md (techniques only; no
+ * Amenity code — that project is GPL-3 and this bank is not).
+ *
+ * The seventh track's engine. It plays the breaks bank's loops
+ * (the same Warp/samples/breaks/ folder engine 28 reads) under
+ * the standing contract — four bars of 4/4 stretched to exactly
+ * four bars at the global BPM, following the tempo live — but
+ * where BREAKBEAT plays a transcribed pattern, BREAKS chops the
+ * loop itself: 32 eighth-note slices, a slice playing THROUGH to
+ * the loop's end (chopping is by retrigger), two voices stealing
+ * the quieter with ~1 ms fades, and a per-phrase pattern the
+ * VARIATION and WARP knobs regenerate. The scheduler runs on a
+ * 128-step 32nd grid inside the render, so every boundary lands
+ * on its exact sample — tick-lateness compensation is
+ * structural, never block-quantised.
+ *
+ * The dedicated voice (part_breaks.c) drives it through the
+ * warp_breaks_* API below; selected on a normal track it reads
+ * the track's knobs instead (HARMONICS = VARIATION, TIMBRE =
+ * WARP, MORPH = FEEDBACK, DECAY = FILTER) and a strike restarts
+ * its phrase. No loop bound: silence. */
+static float bk_rnd(NativeState &st)
+{
+  uint32_t s = st.bk_rng;
+  s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+  st.bk_rng = s;
+  return (float)(s >> 8) * (1.0f / 16777216.0f);
+}
+static void bk_generate(NativeState &st, int var, int warp)
+{
+  for (int s = 0; s < 64; s++) { st.bk_slice[s] = (int8_t)(s / 2); st.bk_warp[s] = 0; st.bk_retrig[s] = 0; }
+  st.bk_gen_var = var; st.bk_gen_warp = warp;
+  st.bk_fill_fx = -1; st.bk_fill_from32 = st.bk_fill_until32 = 0; st.bk_fill_sweep = 0;
+  float pv = var / 127.0f;
+  if (var > 0) {
+    float p_fill = 0.65f * pv, p_swap = p_fill / 3.0f;
+    float p_flip = 0.5f * pv;
+    /* swaps: an eighth sounds another eighth's slice (the first
+     * four eighths are exempt — the break states its theme) */
+    for (int e = 4; e < 32; e++)
+      if (bk_rnd(st) < p_swap) {
+        int o = 4 + (int)(bk_rnd(st) * 28.0f); if (o > 31) o = 31;
+        st.bk_slice[e * 2] = st.bk_slice[e * 2 + 1] = (int8_t)o;
+      }
+    /* 16th retrigger fills: a step repeats the slice before it
+     * (and is marked: a fill step is a hit, where a plain step
+     * is the loop playing through) */
+    for (int s = 8; s < 64; s++)
+      if (bk_rnd(st) < p_fill) { st.bk_slice[s] = st.bk_slice[s - 1]; st.bk_retrig[s] = 1; }
+    /* the beat-3 flip: from the "and" of beat 3, the bar's
+     * remainder is the break's first three eighths */
+    for (int b = 0; b < 4; b++)
+      if (bk_rnd(st) < p_flip) {
+        int base = b * 16;
+        st.bk_slice[base + 10] = st.bk_slice[base + 11] = 0;
+        st.bk_slice[base + 12] = st.bk_slice[base + 13] = 1;
+        st.bk_slice[base + 14] = st.bk_slice[base + 15] = 2;
+      }
+    /* the phrase's fill: a held effect over the last 8/4/2
+     * steps, the pool aware of the length it has to work in */
+    if (bk_rnd(st) < 0.75f * pv) {
+      static const int TAIL16[3] = { 8, 4, 2 };
+      int tail16 = TAIL16[(int)(bk_rnd(st) * 3.0f) % 3];
+      st.bk_fill_until32 = 128;
+      st.bk_fill_from32 = 128 - tail16 * 2;
+      if (tail16 >= 4) st.bk_fill_fx = (int)(bk_rnd(st) * 4.0f) % 4;
+      else st.bk_fill_fx = bk_rnd(st) < 0.5f ? 0 : 2;
+      if (bk_rnd(st) < 0.25f) st.bk_fill_sweep = 1;   /* 1-in-4: the filter sweep */
+    }
+  }
+  if (warp > 0) {
+    float p_warp = 0.5f * (warp / 127.0f);
+    for (int e = 4; e < 32; e++)
+      if (bk_rnd(st) < p_warp) {
+        uint8_t w = bk_rnd(st) < (2.0f / 3.0f) ? 1 : 2;   /* 2/3 stretch, 1/3 half-speed */
+        st.bk_warp[e * 2] = st.bk_warp[e * 2 + 1] = w;
+      }
+  }
+}
+static void bk_init_state(NativeState &st)
+{
+  st.bk_init = 1;
+  st.bk_file = -1;
+  st.bk_rng = 0x9E3779B9u;
+  st.bk_step32 = -1;
+  st.bk_roll_fx = -1; st.bk_roll_held_fx = -1; st.bk_oneshot = -1;
+  st.bk_rate_idx = 2;   /* 1/16 */
+  bk_generate(st, 0, 0);
+}
+static void bk_trigger(NativeState &st, int slice, float pitch_mult, float gain_mult,
+                       float gate_samples, int stretch, int echo_r, double base_rate,
+                       double off = 0.0)
+{
+  if (!st.bk_data || st.bk_len <= 0 || slice < 0) return;
+  if (slice > 31) slice = 31;
+  /* steal the quieter voice (an idle one first) */
+  int vi;
+  if (!st.bk_v[0].active) vi = 0;
+  else if (!st.bk_v[1].active) vi = 1;
+  else vi = st.bk_v[0].peak <= st.bk_v[1].peak ? 0 : 1;
+  NativeState::BkVoice &vc = st.bk_v[vi];
+  vc.active = 1;
+  vc.mode = stretch ? 1 : 0;
+  vc.pos = (double)slice * (double)st.bk_len / 32.0 + off;
+  vc.tpos = vc.pos;
+  vc.rate = base_rate * (double)pitch_mult;
+  vc.gain = gain_mult;
+  vc.fade = 0.0f;
+  vc.gate_left = gate_samples;
+  vc.peak = 0.0f;
+  for (int g = 0; g < 2; g++) { vc.gpos[g] = vc.pos; vc.gage[g] = g * 838; }
+  if (echo_r >= 0) {
+    float fc = 5000.0f * powf(0.45f, (float)echo_r);
+    if (fc < 700.0f) fc = 700.0f;
+    vc.lp_c = 1.0f - expf(-6.2831853f * fc / NAT_SR);
+  } else vc.lp_c = 0.0f;
+  vc.lp = 0.0f;
+}
+/* is this 16th step a HIT — a retrigger — or the loop playing
+ * through? The plain pattern is the loop itself: a voice plays
+ * it straight, and a step is a hit only where the pattern
+ * departs from free play: the phrase head, a swapped/flipped
+ * slice (not the natural next slice), a marked fill retrigger,
+ * or a warped eighth (its rendering changes, so it restarts). */
+static int bk_step_is_hit(const NativeState &st, int s16)
+{
+  if (s16 == 0) return 1;
+  if (st.bk_retrig[s16]) return 1;
+  if ((s16 & 1) == 0 && st.bk_warp[s16]) return 1;
+  return (s16 & 1) == 0 && st.bk_slice[s16] != s16 / 2;
+}
+/* resume free play at a step that is not a hit: a voice starts
+ * on the step's slice at the step's own offset into it, so the
+ * loop picks up exactly where it should be (a roll's exit). */
+static void bk_resume(NativeState &st, int s16, double base_rate)
+{
+  int slice = st.bk_slice[s16];
+  if (slice < 0) return;
+  bk_trigger(st, slice, 1.0f, 1.0f, 0.0f, 0, -1, base_rate,
+             (double)(s16 & 1) * (double)st.bk_len / 64.0);
+}
+/* fire one pattern hit: warp flags and the stretch holds */
+static void bk_fire_hit(NativeState &st, int s16, double base_rate, int cur32)
+{
+  int slice = st.bk_slice[s16];
+  if (slice < 0) return;
+  int stretch = 0;
+  float pitch = 1.0f;
+  if (st.bk_warp[s16] == 1) stretch = 1;
+  else if (st.bk_warp[s16] == 2) pitch = 0.5f;
+  if (st.bk_roll_held_fx == 2) stretch = 1;                       /* the STRETCH hold */
+  if (st.bk_fill_fx == 2 && cur32 >= st.bk_fill_from32) stretch = 1;   /* a stretch fill */
+  if (stretch && ps_shedding()) stretch = 0;   /* ECONOMY sheds the per-hit stretch first */
+  bk_trigger(st, slice, pitch, 1.0f, 0.0f, stretch, -1, base_rate);
+}
+/* one repeat of the sounding roll */
+static void bk_fire_repeat(NativeState &st, double base_rate, double f32)
+{
+  int r = st.bk_roll_count;
+  float pitch = 1.0f, gain = 1.0f, gate = 0.0f;
+  int echo_r = -1;
+  if (st.bk_roll_fx == 0) {          /* REPEAT, in its flavour */
+    if (st.bk_flavour == 1) { int st2 = 2 * r; if (st2 > 24) st2 = 24; pitch = powf(2.0f, st2 / 12.0f); }
+    else if (st.bk_flavour == 2) { int st2 = 2 * r; if (st2 > 24) st2 = 24; pitch = powf(2.0f, -st2 / 12.0f); }
+    else if (st.bk_flavour == 3) {
+      gain = powf(10.0f, -1.4f * (float)r / 20.0f);
+      int iv = st.bk_roll_rate32 > 0 ? st.bk_roll_rate32 : (8 >> st.bk_rate_idx);
+      int k = r < 7 ? r : 7;
+      gate = (float)(iv * f32) * (float)(8 - k) / 8.0f;
+    }
+  } else if (st.bk_roll_fx == 3) {   /* ECHO: darker and quieter each time round */
+    gain = powf(10.0f, -2.5f * (float)r / 20.0f);
+    echo_r = r;
+  }
+  bk_trigger(st, st.bk_roll_slice, pitch, gain, gate, 0, echo_r, base_rate);
+}
+static int bk_roll_interval(const NativeState &st, int cur32)
+{
+  if (st.bk_roll_fx == 3) return 3;                       /* dotted 8th */
+  if (st.bk_roll_rate32 > 0) return st.bk_roll_rate32;
+  if (st.bk_roll_fx == 1) {                               /* BUILD escalates a beat at a time */
+    int beats = (cur32 - st.bk_roll_start32) / 8;
+    if (beats < 0) beats = 0; if (beats > 3) beats = 3;
+    return 8 >> beats;
+  }
+  return 8 >> st.bk_rate_idx;                             /* the set ROLL RATE */
+}
+/* wf14: entry is pickup. A voice that starts (the track unmutes,
+ * the file changes, a strike restarts the phrase) sounds the step
+ * the transport dictates, from the offset into its eighth the
+ * transport dictates -- as if the loop had been playing since
+ * beat 1 of the cycle. The step's warp treatment mirrors
+ * bk_fire_hit's; a held roll (or the phrase's fill) sounding at
+ * the entry step adopts the pickup as its entry hit, exactly as
+ * the boundary logic would have entered it there. */
+static void bk_pickup(NativeState &st, double pos32, double base_rate)
+{
+  int cur32 = (int)pos32; if (cur32 < 0) cur32 = 0; if (cur32 > 127) cur32 = 127;
+  int s16 = cur32 / 2;
+  int slice = st.bk_slice[s16];
+  if (slice < 0) return;
+  int adopt_fx = -1, adopt_fill = 0;
+  if (st.bk_roll_fx < 0) {
+    if (st.bk_roll_held_fx >= 0 && st.bk_roll_held_fx != 2 && (cur32 & 1) == 0) { adopt_fx = st.bk_roll_held_fx; adopt_fill = 0; }
+    else if (st.bk_fill_fx >= 0 && st.bk_fill_fx != 2 && cur32 >= st.bk_fill_from32) { adopt_fx = st.bk_fill_fx; adopt_fill = 1; }
+  }
+  int e = cur32 / 4; if (e > 31) e = 31;
+  double off = (pos32 - 4.0 * (double)e) / 4.0 * (double)st.bk_len / 32.0;
+  int stretch = 0;
+  float pitch = 1.0f;
+  if (st.bk_warp[s16] == 1) stretch = 1;
+  else if (st.bk_warp[s16] == 2) pitch = 0.5f;
+  if (st.bk_roll_held_fx == 2) stretch = 1;                       /* the STRETCH hold */
+  if (st.bk_fill_fx == 2 && cur32 >= st.bk_fill_from32) stretch = 1;   /* a stretch fill */
+  if (stretch && ps_shedding()) stretch = 0;   /* ECONOMY sheds the per-hit stretch first */
+  bk_trigger(st, slice, pitch, 1.0f, 0.0f, stretch, adopt_fx == 3 ? 0 : -1, base_rate, off);
+  if (adopt_fx >= 0) {
+    st.bk_roll_fx = adopt_fx; st.bk_roll_fill = adopt_fill;
+    st.bk_roll_slice = slice; st.bk_roll_count = 0;
+    st.bk_roll_start32 = cur32; st.bk_roll_release = 0;
+    st.bk_roll_rate32 = adopt_fill && adopt_fx == 0 ? ((st.bk_fill_until32 - st.bk_fill_from32) >= 16 ? 4 : 2) : 0;
+    st.bk_roll_next32 = cur32 + bk_roll_interval(st, cur32);
+  }
+}
+static void nat_breaks_render(macro_voice_t *v, float *out, uint32_t n, int strike)
+{
+  NativeState &st = v->nat;
+  if (!st.bk_init) bk_init_state(st);
+  int var = (int)(v->patch.harmonics * 127.0f + 0.5f);
+  int warp = (int)(v->patch.timbre * 127.0f + 0.5f);
+  if (strike) {   /* a track voice's strike restarts the phrase (wf14: at the transport's position, not at zero) */
+    st.bk_step32 = -1; st.bk_roll_fx = -1;
+    if (!st.bk_freeze) bk_generate(st, var, warp);
+  }
+  if (!st.bk_data || st.bk_len <= 0) return;   /* no loop: silence (out is already zero) */
+  int bpm = ps_bpm(); if (bpm < 50) bpm = 50; if (bpm > 250) bpm = 250;
+  double loop = warp_break_loop_frames(bpm);
+  double base_rate = (double)st.bk_len / loop;
+  double f32 = loop / 128.0;                 /* frames per 32nd */
+  double d32 = 1.0 / f32;
+  /* wf14: the phrase position is a reading of the transport,
+   * taken every block: ps_cycle_pos() is the cycle's position at
+   * this block's end (ps_render has just advanced across it), so
+   * the block starts n frames earlier. Within the block it
+   * advances by d32 a frame -- the transport's own rate -- and it
+   * is never accumulated across blocks, so no clock disagreement
+   * can drift it. 3 ticks make a 32nd (PS_TPB 24 a beat). */
+  double pos32 = ps_cycle_pos() / 3.0 - (double)n * d32;
+  while (pos32 < 0.0) pos32 += 128.0;
+  while (pos32 >= 128.0) pos32 -= 128.0;
+  if (st.bk_step32 < 0) { bk_pickup(st, pos32, base_rate); st.bk_step32 = (int)pos32; }
+  /* the comb's feedback and the filter's coefficient glide a
+   * quarter-step per block toward their knobs (the notes' law) */
+  float fb_t = v->patch.morph * 0.99f;
+  st.bk_fb_cur += (fb_t - st.bk_fb_cur) * 0.25f;
+  float fv = v->patch.decay * 2.0f - 1.0f;   /* -1 LP .. 0 off .. +1 HP */
+  int sweep = st.bk_fill_sweep && st.bk_fill_fx >= 0 &&
+              (int)pos32 >= st.bk_fill_from32 && (int)pos32 < st.bk_fill_until32;
+  if (sweep) fv = -1.0f;
+  int fmode = 0; float fc_t = 0.0f;
+  if (fv < -0.0625f) { fmode = -1; fc_t = 12000.0f * powf(150.0f / 12000.0f, -fv); }
+  else if (fv > 0.0625f) { fmode = 1; fc_t = 30.0f * powf(4000.0f / 30.0f, fv); }
+  if (fmode != 0) {
+    if (st.bk_fc_cur <= 0.0f) st.bk_fc_cur = fc_t;
+    st.bk_fc_cur += (fc_t - st.bk_fc_cur) * 0.25f;
+  }
+  static const int LOFI_DIV[5] = { 1, 2, 3, 5, 7 };
+  static const int LOFI_BITS[5] = { 16, 13, 11, 8, 6 };
+  int lofi = st.bk_lofi_step < 0 ? 0 : st.bk_lofi_step > 4 ? 4 : st.bk_lofi_step;
+  /* the comb's delay: the world's root note's pitch class, C2..B2 */
+  int pc = ((ps_root() % 12) + 12) % 12;
+  float root_hz = 65.406f * powf(2.0f, pc / 12.0f);
+  int comb_d = (int)((float)host_audio_rate() / root_hz + 0.5f);   /* wf14: the negotiated rate's frames */
+  if (comb_d > 1023) comb_d = 1023;
+  float comb_scale = sqrtf(1.0f - st.bk_fb_cur * st.bk_fb_cur);
+  for (uint32_t i = 0; i < n; i++) {
+    /* --- the 32nd grid: every boundary on its exact sample --- */
+    int cur32 = (int)pos32;
+    if (cur32 != st.bk_step32) {
+      st.bk_step32 = cur32;
+      if (st.bk_oneshot >= 0) { bk_trigger(st, st.bk_oneshot, 1.0f, 1.0f, 0.0f, 0, -1, base_rate); st.bk_oneshot = -1; }
+      /* a held REPEAT/BUILD/ECHO takes over at the next 16th,
+       * on the slice sounding there (the notes' entry law) */
+      if (st.bk_roll_fx < 0 && st.bk_roll_held_fx >= 0 && st.bk_roll_held_fx != 2 && (cur32 & 1) == 0) {
+        int slice = st.bk_slice[cur32 / 2];
+        if (slice >= 0) {
+          st.bk_roll_fx = st.bk_roll_held_fx;
+          st.bk_roll_fill = 0;
+          st.bk_roll_slice = slice;
+          st.bk_roll_count = 0;
+          st.bk_roll_start32 = cur32;
+          st.bk_roll_rate32 = 0;
+          st.bk_roll_release = 0;
+          st.bk_roll_next32 = cur32 + bk_roll_interval(st, cur32);
+          bk_trigger(st, slice, 1.0f, 1.0f, 0.0f, 0, st.bk_roll_fx == 3 ? 0 : -1, base_rate);
+        }
+      }
+      /* the phrase's fill takes over (REPEAT/BUILD/ECHO as a roll) */
+      if (st.bk_roll_fx < 0 && st.bk_fill_fx >= 0 && st.bk_fill_fx != 2 && cur32 >= st.bk_fill_from32) {
+        int s16 = cur32 / 2, slice = st.bk_slice[s16];
+        if (slice < 0) { for (int s = s16; s >= 0 && slice < 0; s--) slice = st.bk_slice[s]; }
+        if (slice >= 0) {
+          st.bk_roll_fx = st.bk_fill_fx; st.bk_roll_fill = 1;
+          st.bk_roll_slice = slice; st.bk_roll_count = 0;
+          st.bk_roll_start32 = cur32; st.bk_roll_release = 0;
+          st.bk_roll_rate32 = st.bk_fill_fx == 0 ? ((st.bk_fill_until32 - st.bk_fill_from32) >= 16 ? 4 : 2) : 0;
+          st.bk_roll_next32 = cur32 + bk_roll_interval(st, cur32);
+          bk_trigger(st, slice, 1.0f, 1.0f, 0.0f, 0, st.bk_roll_fx == 3 ? 0 : -1, base_rate);
+        }
+      }
+      if (st.bk_roll_fx >= 0 && st.bk_roll_fx != 2) {
+        /* a fill roll ends at its boundary; the pattern resumes */
+        if (st.bk_roll_fill && cur32 >= st.bk_fill_until32) {
+          st.bk_roll_fx = -1; st.bk_fill_fx = -1;
+          if ((cur32 & 1) == 0) {
+            int s16 = cur32 / 2;
+            if (bk_step_is_hit(st, s16)) bk_fire_hit(st, s16, base_rate, cur32);
+            else bk_resume(st, s16, base_rate);
+          }
+        } else if (cur32 >= st.bk_roll_next32) {
+          if (st.bk_roll_release) {
+            /* the hand let go: resolve at the pattern's next
+             * hit — or resume free play where the loop should
+             * be, so there is never a gap */
+            if ((cur32 & 1) == 0) {
+              int s16 = cur32 / 2;
+              st.bk_roll_fx = -1; st.bk_roll_release = 0;
+              if (bk_step_is_hit(st, s16)) bk_fire_hit(st, s16, base_rate, cur32);
+              else bk_resume(st, s16, base_rate);
+            } else if (++st.bk_roll_release > 6) {
+              st.bk_roll_fx = -1; st.bk_roll_release = 0;
+              bk_resume(st, (cur32 + 1) / 2 < 64 ? (cur32 + 1) / 2 : 63, base_rate);
+            }
+            else st.bk_roll_next32 = cur32 + 1;
+          } else {
+            st.bk_roll_count++;
+            bk_fire_repeat(st, base_rate, f32);
+            st.bk_roll_next32 = cur32 + bk_roll_interval(st, cur32);
+          }
+        }
+      } else if (st.bk_roll_fx < 0 && (cur32 & 1) == 0 && bk_step_is_hit(st, cur32 / 2)) {
+        bk_fire_hit(st, cur32 / 2, base_rate, cur32);
+      }
+    }
+    /* --- the two voices --- */
+    float x = 0.0f;
+    for (int vi = 0; vi < 2; vi++) {
+      NativeState::BkVoice &vc = st.bk_v[vi];
+      if (!vc.active) continue;
+      float s;
+      if (vc.mode == 1) {   /* the two-grain stretch: timeline at 1/4 rate, grains at full rate */
+        float acc = 0.0f, wsum = 0.0f;
+        for (int g = 0; g < 2; g++) {
+          if (vc.gage[g] >= 1676.0f) { vc.gpos[g] = vc.tpos; vc.gage[g] = 0.0f; }
+          float ph = vc.gage[g] / 1676.0f;
+          float w = 0.5f - 0.5f * cosf(6.2831853f * ph);
+          acc += brk_interp(st.bk_data, st.bk_len, (float)fmod(vc.gpos[g], (double)st.bk_len)) * w;
+          wsum += w;
+          vc.gpos[g] += vc.rate; vc.gage[g] += (float)vc.rate;
+        }
+        s = wsum > 0.01f ? acc / wsum * 0.794f : 0.0f;   /* the 4x level compensation */
+        vc.tpos += vc.rate * 0.25;
+        if (vc.tpos >= (double)st.bk_len) vc.active = 0;
+      } else {
+        s = brk_interp(st.bk_data, st.bk_len, (float)vc.pos);
+        vc.pos += vc.rate;
+        if (vc.pos >= (double)st.bk_len) vc.active = 0;
+      }
+      if (vc.lp_c > 0.0f) { vc.lp += vc.lp_c * (s - vc.lp); s = vc.lp; }
+      if (vc.gate_left > 0.0f) {   /* SHRINK's gate is running down */
+        vc.gate_left -= 1.0f;
+        if (vc.gate_left <= 0.0f) vc.gate_left = -0.5f;   /* now closing */
+      }
+      if (vc.gate_left < 0.0f) {   /* closing: a 24-sample fade, then off */
+        vc.fade -= 1.0f / 24.0f;
+        if (vc.fade <= 0.0f) { vc.fade = 0.0f; vc.active = 0; }
+      } else if (vc.fade < 1.0f) { vc.fade += 1.0f / 48.0f; if (vc.fade > 1.0f) vc.fade = 1.0f; }
+      s *= vc.gain * vc.fade;
+      vc.peak = vc.peak * 0.999f > (s < 0 ? -s : s) ? vc.peak * 0.999f : (s < 0 ? -s : s);
+      x += s;
+    }
+    /* --- the track chain: lo-fi, comb, DJ filter (level-matched) --- */
+    if (lofi > 0) {
+      if ((st.bk_lofi_ctr++ % LOFI_DIV[lofi]) == 0) {
+        float q = 2.0f / (float)(1 << LOFI_BITS[lofi]);
+        st.bk_lofi_held = floorf(x / q + 0.5f) * q;   /* round, then truncate (the notes) */
+      }
+      x = st.bk_lofi_held;
+    }
+    {
+      float delayed = st.bk_comb[(st.bk_comb_idx - comb_d + 1024) & 1023];
+      st.bk_comb[st.bk_comb_idx] = x + delayed * st.bk_fb_cur;   /* the ring carries the unscaled path */
+      st.bk_comb_idx = (st.bk_comb_idx + 1) & 1023;
+      x = (x + delayed * st.bk_fb_cur) * comb_scale;   /* the output scaled sqrt(1-fb^2): character, not loudness */
+    }
+    if (fmode != 0) {
+      float F = 2.0f * sinf(3.14159265f * st.bk_fc_cur / (2.0f * (float)host_audio_rate()));   /* wf14: the SVF's 2x rate is the negotiated rate's */
+      if (F > 0.99f) F = 0.99f;
+      for (int os = 0; os < 2; os++) {   /* the SVF runs at 2x rate */
+        st.bk_svf_low += F * st.bk_svf_band;
+        float high = x - st.bk_svf_low - 1.0f * st.bk_svf_band;
+        st.bk_svf_band += F * high;
+      }
+      x = fmode < 0 ? st.bk_svf_low : (x - st.bk_svf_low - 1.0f * st.bk_svf_band);
+    }
+    out[i] = x * 0.9f;
+    pos32 += d32;
+    if (pos32 >= 128.0) {
+      pos32 -= 128.0;
+      st.bk_step32 = -1;
+      if (st.bk_roll_fx >= 0 && st.bk_roll_fill) { st.bk_roll_fx = -1; st.bk_roll_fill = 0; }   /* a fill ends with its phrase */
+      else if (st.bk_roll_fx >= 0) st.bk_roll_next32 -= 128, st.bk_roll_start32 -= 128;   /* a held roll plays on */
+      if (!st.bk_freeze) bk_generate(st, var, warp);
+    }
+    st.bk_pos32 = pos32;   /* the readback (the page's playhead) */
+  }
+}
+
+/* --- wf13: the BREAKS engine's host API (the dedicated voice's
+ * controls; declared in macro_voice.h) --- */
+extern "C" void warp_breaks_set_file(macro_voice_t *v, int idx)
+{
+  if (!v) return;
+  NativeState &st = v->nat;
+  if (!st.bk_init) bk_init_state(st);
+  if (idx < 0 || idx >= samples_breaks()) { st.bk_data = 0; st.bk_len = 0; st.bk_file = -1; return; }
+  int len = 0;
+  const int16_t *d = samples_break_data(idx, &len);
+  if (!d || len <= 0) { st.bk_data = 0; st.bk_len = 0; st.bk_file = -1; return; }
+  st.bk_data = d; st.bk_len = len; st.bk_file = idx;
+  st.bk_rng = 0x9E3779B9u ^ (uint32_t)(idx + 1) * 2654435761u;
+  if (!st.bk_rng) st.bk_rng = 0x9E3779B9u;
+  /* wf14: NO phase reset -- the next render picks the new file up
+   * at the position the transport dictates (bk_step32 = -1 asks
+   * for the pickup). The old file's voices stop here, so the new
+   * file starts clean at its dictated slice. */
+  st.bk_step32 = -1; st.bk_roll_fx = -1;
+  for (int vi = 0; vi < 2; vi++) st.bk_v[vi].active = 0;
+  bk_generate(st, (int)(v->patch.harmonics * 127.0f + 0.5f), (int)(v->patch.timbre * 127.0f + 0.5f));
+}
+extern "C" void warp_breaks_set_lofi(macro_voice_t *v, int step)
+{
+  if (!v) return;
+  NativeState &st = v->nat;
+  if (!st.bk_init) bk_init_state(st);
+  st.bk_lofi_step = step < 0 ? 0 : step > 4 ? 4 : step;
+}
+extern "C" void warp_breaks_set_roll(macro_voice_t *v, int rate_idx, int flavour)
+{
+  if (!v) return;
+  NativeState &st = v->nat;
+  if (!st.bk_init) bk_init_state(st);
+  st.bk_rate_idx = rate_idx < 0 ? 0 : rate_idx > 3 ? 3 : rate_idx;
+  st.bk_flavour = flavour < 0 ? 0 : flavour > 3 ? 3 : flavour;
+}
+extern "C" void warp_breaks_set_freeze(macro_voice_t *v, int on)
+{
+  if (!v) return;
+  NativeState &st = v->nat;
+  if (!st.bk_init) bk_init_state(st);
+  st.bk_freeze = on ? 1 : 0;
+}
+extern "C" void warp_breaks_hold(macro_voice_t *v, int fx, int down)
+{
+  if (!v) return;
+  NativeState &st = v->nat;
+  if (!st.bk_init) bk_init_state(st);
+  if (fx < 0 || fx > 3) return;
+  if (down) { st.bk_roll_held_fx = fx; return; }
+  if (st.bk_roll_held_fx == fx) st.bk_roll_held_fx = -1;
+  if (st.bk_roll_fx == fx && !st.bk_roll_fill) st.bk_roll_release = 1;   /* resolve at the next hit */
+}
+extern "C" void warp_breaks_oneshot(macro_voice_t *v, int slice)
+{
+  if (!v) return;
+  NativeState &st = v->nat;
+  if (!st.bk_init) bk_init_state(st);
+  st.bk_oneshot = slice < 0 ? 0 : slice > 31 ? 31 : slice;
+}
+extern "C" void warp_breaks_seed(macro_voice_t *v, uint32_t s)
+{
+  if (!v) return;
+  NativeState &st = v->nat;
+  if (!st.bk_init) bk_init_state(st);
+  st.bk_rng = s ? s : 0x9E3779B9u;
+  if (!st.bk_freeze)
+    bk_generate(st, (int)(v->patch.harmonics * 127.0f + 0.5f), (int)(v->patch.timbre * 127.0f + 0.5f));
+}
+extern "C" void warp_breaks_read(macro_voice_t *v, warp_breaks_read_t *r)
+{
+  if (!r) return;
+  memset(r, 0, sizeof *r);
+  r->roll_fx = -1; r->file_idx = -1;
+  if (!v) return;
+  NativeState &st = v->nat;
+  if (!st.bk_init) bk_init_state(st);
+  r->has_loop = st.bk_data && st.bk_len > 0 ? 1 : 0;
+  r->file_idx = st.bk_file;
+  r->play_eighth = ((int)st.bk_pos32) / 4 % 32;
+  r->step32 = (int)st.bk_pos32;
+  for (int e = 0; e < 32; e++) {
+    r->slice_of[e] = (uint8_t)(st.bk_slice[e * 2] < 0 ? 0 : st.bk_slice[e * 2]);
+    r->warp_of[e] = st.bk_warp[e * 2];
+  }
+  r->roll_fx = st.bk_roll_fx;
+  r->roll_count = st.bk_roll_count;
+  r->held_fx = st.bk_roll_held_fx;
+  r->gen_var = st.bk_gen_var;
+  r->gen_warp = st.bk_gen_warp;
+  r->frozen = st.bk_freeze;
+  r->lofi_step = st.bk_lofi_step;
+}
+
 /* the native dispatcher: strike = a fresh trigger this block,
  * gate = the wrapper's held gate. */
 static void nat_render(macro_voice_t *v, float *out, float *aux, uint32_t n, int strike, int gate)
@@ -1537,6 +2123,7 @@ static void nat_render(macro_voice_t *v, float *out, float *aux, uint32_t n, int
   }
   case 27: nat_breakbeat_render(v, out, n, strike); break;
   case 43: nat_inspiration_render(v, out, n, strike); break;   /* wf12: INSPIRATION */
+  case 44: nat_breaks_render(v, out, n, strike); break;   /* wf13: BREAKS */
   case 30: nat_acid_render(v, out, n, strike, gate); break;
   case 31: nat_organ_render(v, out, n, strike, gate); break;
   case 32: nat_animal_render(v, out, n, strike, gate); break;

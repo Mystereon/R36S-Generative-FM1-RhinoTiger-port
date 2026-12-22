@@ -1405,6 +1405,18 @@ static void render_scope(void);
 static void scope_open(void);
 static int scope_fn(int press, int release);
 static void scope_poll(void);
+static int breaks_active;   /* wf13: the BREAKS page + track (part_breaks.c, below) */
+static void render_breaks(void);
+static void breaks_open(void);
+static int breaks_select_enc(int d);
+static void breaks_poll(void);
+static int breaks_btn(int code, int value);
+static int breaks_stick(int code, float snorm);
+static int breaks_param_adjust(int dir, int step);
+static void breaks_file_step(int dir);
+static void breaks_mix(int16_t *pcm, int frames);
+static int breaks_eff_variation(void);
+static int brk_warp, brk_fb, brk_filter;   /* wf13: the BREAKS page's knobs (tentative; part_breaks.c owns them) */
 static void tess_set_xy(int x, int y);
 static void tess_set_wz(int w, int z);
 static void tess_note_abs(int code, int value, int mn, int mx, int have);
@@ -1457,6 +1469,7 @@ static void render_frame(void)
     else if (controls_active) { render_controls(); }   /* v29d: CONTROLS owns the frame while it is on */
     else if (tess_active) { render_tess(); }   /* max2: TESSERACT owns the frame while it is on */
     else if (scope_active) { render_scope(); }   /* wf11: OSCILLOSCOPE owns the frame while it is on */
+    else if (breaks_active) { render_breaks(); }   /* wf13: BREAKS owns the frame while it is on */
     else {
     /* v10: the LCD is r36s_lcd (true RGB565 — lcd_blit already swapped
      * gfx.c's byte-swapped canvas back). Copy it x2 into the left
@@ -1671,7 +1684,7 @@ static void host_theme_poll(void)
 /* the page flags + friends, defined in their own parts below
  * (tentative declarations — the vis_active pattern). */
 static int hooks_active, calib_active, macro_active, dice_active;
-static int genre_active, controls_active, tess_active, scope_active, idle_active;
+static int genre_active, controls_active, tess_active, scope_active, idle_active, breaks_active;
 static void render_vis(void);
 static int page_cycle_index(void);
 static const char *page_pos_text(void);
@@ -1776,6 +1789,7 @@ static void frame_compose(void)
     /* --- the mini-viz picture, refreshed at half rate --- */
     if (tess_active) { brutal_compose(); return; }   /* DSv1: TESSERACT — skeleton only, NO preview (its own viz) */
     if (scope_active) { brutal_compose(); return; }   /* wf11: OSCILLOSCOPE — the same treatment (its own viz) */
+    if (breaks_active) { brutal_compose(); return; }   /* wf13: BREAKS — the same treatment (its own page) */
     if (++frame_viz_tick >= 2) {
         frame_viz_tick = 0;
         frame_viz_refresh();
@@ -9190,7 +9204,7 @@ static int hostpage_select_enc(int d)
          * clamps at MAIN, which is the target). */
         if (d < 0) {
             controls_close();
-            scope_open();
+            breaks_open();
             live_dirty = 1;
         } else if (d > 0) {
             controls_close();
@@ -9204,6 +9218,7 @@ static int hostpage_select_enc(int d)
     if (macro_active) return macro_select_enc(d);   /* v24-p1 */
     if (tess_active) return tess_select_enc(d);   /* max2: TESSERACT */
     if (scope_active) return scope_select_enc(d);   /* wf11: OSCILLOSCOPE */
+    if (breaks_active) return breaks_select_enc(d);   /* wf13: BREAKS */
     if (genre_active) {
         if (d < 0) {
             genre_close();
@@ -9297,7 +9312,8 @@ static void hooks_poll(void)
  * CONTROLS 23), and the indicator reads "n/24". --- */
 static int page_cycle_index(void)
 {
-    if (controls_active) return 24;
+    if (controls_active) return 25;
+    if (breaks_active) return 24;
     if (scope_active) return 23;
     if (tess_active) return 22;
     if (genre_active) return 21;
@@ -9307,7 +9323,7 @@ static int page_cycle_index(void)
     if (vis_active) return 17;
     return r36s_page_now();
 }
-static int page_cycle_total(void) { return r36s_page_count() + 8; }   /* wf11: +1 for OSCILLOSCOPE (the loop is 25) */
+static int page_cycle_total(void) { return r36s_page_count() + 9; }   /* wf11: +1 for OSCILLOSCOPE (the loop is 25); wf13: +1 for BREAKS (the loop is 26) */
 static const char *page_pos_text(void)
 {
     static char b[16];
@@ -10331,6 +10347,18 @@ static void dice_sides_script(int v)
  * page's (GLOBAL's) real knobs. */
 static int host_strip_cell(int k, const char **nm, char *val, int valn, int *sel)
 {
+    if (breaks_active) {   /* wf13: the BREAKS page's four knobs */
+        static const char *const BN[4] = { "VARIATION", "WARP", "FEEDBACK", "FILTER" };
+        *nm = BN[k & 3];
+        if (k == 0) snprintf(val, (size_t)valn, "%d", breaks_eff_variation());
+        else if (k == 1) snprintf(val, (size_t)valn, "%d", brk_warp);
+        else if (k == 2) snprintf(val, (size_t)valn, "%d", brk_fb);
+        else if (brk_filter == 0) snprintf(val, (size_t)valn, "OFF");
+        else snprintf(val, (size_t)valn, "%s %d", brk_filter < 0 ? "LP" : "HP",
+                      brk_filter < 0 ? -brk_filter : brk_filter);
+        *sel = (knob_sel == k);
+        return 1;
+    }
     if (dice_active && k == 0) {
         *nm = "SIDES";
         snprintf(val, (size_t)valn, "%d", dice_sides_now());
@@ -11829,7 +11857,7 @@ enum { VS_CORE = 0,   /* the part's TYPE (ps_type) */
        VS_INSP };     /* wf12: the orations (own index, no knob axis) */
 
 /* per performer engine index, psy.c's TRK_ENGINES order */
-static const int8_t vstep_kind[45] = {
+static const int8_t vstep_kind[46] = {
     VS_CORE,                                   /* 0 CORE */
     VS_CONT, VS_CONT,                          /* 1 VA-VCF, 2 PHASE DIST */
     VS_SIXOP, VS_SIXOP, VS_SIXOP,              /* 3/4/5 SIXOP BANK 0/1/2 */
@@ -11842,7 +11870,8 @@ static const int8_t vstep_kind[45] = {
     VS_PIECE, VS_PIECE, VS_CONT, VS_CONT,      /* 29 909 KIT, 30 808 KIT, 31 ACID BASS, 32 ORGAN */
     VS_ANIMAL, VS_BED, VS_CONT, VS_CONT,       /* 33 ANIMAL, 34 SAMPLER, 35 FORMANT, 36 WOBBLE */
     VS_CONT, VS_CONT, VS_CONT, VS_CONT,        /* 37 REESE, 38 COWBELL, 39 EP, 40 GUITAR */
-    VS_CONT, VS_PIECE, VS_PIECE, VS_INSP       /* 41 HOOVER, 42 RIDE KIT, 43 DJEMBE, 44 INSPIRATION (wf12) */
+    VS_CONT, VS_PIECE, VS_PIECE, VS_INSP,      /* 41 HOOVER, 42 RIDE KIT, 43 DJEMBE, 44 INSPIRATION (wf12) */
+    VS_BREAK                                   /* 45 BREAKS (wf13): the breaks/ files, like BREAKBEAT's */
 };
 
 /* wf12: the file-selection engines (BREAKBEAT files, INSPIRATION
@@ -11850,16 +11879,16 @@ static const int8_t vstep_kind[45] = {
  * BREAKBEAT is the stretch flavour and the orations have no axis
  * to spare, so the selection cannot ride a knob feed the way the
  * selector engines' does. Session state, like the ENGINE pick. */
-static int8_t file_sel[NPART][45];
+static int8_t file_sel[NPART][46];
 int trk_file_sel(int part, int eng)
 {
-    if (part < 0 || part >= NPART || eng < 0 || eng >= 45)
+    if (part < 0 || part >= NPART || eng < 0 || eng >= 46)
         return 0;
     return file_sel[part][eng];
 }
 static void trk_file_sel_set(int part, int eng, int idx)
 {
-    if (part < 0 || part >= NPART || eng < 0 || eng >= 45)
+    if (part < 0 || part >= NPART || eng < 0 || eng >= 46)
         return;
     file_sel[part][eng] = (int8_t)(idx < 0 ? 0 : idx > 127 ? 127 : idx);
 }
@@ -11976,7 +12005,7 @@ int plat_voice_now(int part)
     eng = ps_track_engine_now(part);
     if (eng == 0)
         return ps_type_now(part);        /* CORE: the type is the voice */
-    if (eng < 0 || eng >= 45)
+    if (eng < 0 || eng >= 46)
         return 0;
     if (vstep_kind[eng] == VS_BREAK || vstep_kind[eng] == VS_INSP)
         return trk_file_sel(part, eng);
@@ -11992,7 +12021,7 @@ void plat_voice_set(int part, int eng, int voice)
         ps_type(part, voice);
         return;
     }
-    if (eng < 0 || eng >= 45)
+    if (eng < 0 || eng >= 46)
         return;
     kind = vstep_kind[eng];
     if (kind == VS_BREAK || kind == VS_INSP) {   /* wf12: the file index itself */
@@ -12080,6 +12109,10 @@ static void vstep_flick(int dir)
         0, 1, 2, 4, 5, 3, -1, -1, -1, -1, -1, -1 };   /* KICK BASS PERC EVENTS ATMOS LINE */
     int pg, part, eng, kind, count, idx;
     char a[40], b[40];
+    if (breaks_active) {   /* wf13: RS-X on the BREAKS page steps its loop file */
+        breaks_file_step(dir);
+        return;
+    }
     if (!fw_pages_active())
         return;
     pg = r36s_page_now();
@@ -12102,7 +12135,7 @@ static void vstep_flick(int dir)
                vstep_part_name[part], idx + 1, n, ps_type_name(part, idx));
         return;
     }
-    if (eng < 0 || eng >= 45)
+    if (eng < 0 || eng >= 46)
         return;
     kind = vstep_kind[eng];
     count = vstep_count(kind, part);
@@ -12244,7 +12277,7 @@ static void trk_params(int part, macro_voice_t *v)
      * has moved since (hand, dice, genre, AUTO PLAY). */
     {
         int eng = trk_loaded[part];
-        if (eng >= 1 && eng < 45) {
+        if (eng >= 1 && eng < 46) {
             int kind = vstep_kind[eng];
             int count = vstep_count(kind, part);
             if (count > 0 && kind != VS_BREAK && kind != VS_INSP) {   /* wf12: file kinds ride no axis */
@@ -16574,8 +16607,8 @@ static int scope_select_enc(int d)
     }
     if (d > 0) {
         scope_close();
-        controls_open();
-        logmsg("scope: OSCILLOSCOPE page off (on to CONTROLS)\n");
+        breaks_open();
+        logmsg("scope: OSCILLOSCOPE page off (on to BREAKS)\n");
         return 1;
     }
     return 1;
@@ -17310,6 +17343,7 @@ static int brutal_template(const char **sub)
     if (vis_active || idle_active) { *sub = "VIS"; return TPL_VIS; }
     if (tess_active) { *sub = "TESSERACT"; return TPL_TESS; }
     if (scope_active) { *sub = "OSCILLOSCOPE"; return TPL_TESS; }   /* wf11: the scope wears the TESSERACT template's skeleton */
+    if (breaks_active) { *sub = "BREAKS"; return TPL_TESS; }   /* wf13: BREAKS wears it too */
     if (calib_active) { *sub = "CALIB"; return TPL_CALIB; }
     if (controls_active) { *sub = "CONTROLS"; return TPL_SYS; }
     if (genre_active || macro_active || dice_active) {
@@ -17476,6 +17510,12 @@ static void br_field_mix(void)
         snprintf(val, sizeof val, "%d %s %s", ps_hook_level_now(),
                  ps_hook_voice_name(ps_hook_voice_now()), ps_hook_mute_now() ? "MUTE" : "");
         br_row(y, "HOOK", val, (float)ps_hook_level_now() / 100.0f, BR_HUE[5], br_fw.mix_track == 6);
+        y += 34;
+    }
+    {
+        char val[48];   /* wf13: the BREAKS host track's row (its own green; BR_HUE has six) */
+        snprintf(val, sizeof val, "%d %s", ps_breaks_level_now(), ps_breaks_mute_now() ? "MUTE" : "");
+        br_row(y, "BREAKS", val, (float)ps_breaks_level_now() / 100.0f, C565(0x3F, 0xE6, 0x55), br_fw.mix_track == 7);
         y += 34;
     }
     frect(8, y + 2, 452, 1, BR_RULE);
@@ -17893,7 +17933,7 @@ static void br_field_sys(void)
         }
     }
     y += 6;
-    ftext(8, y, 2, BR_DIM, "BUILD WF12-FIX");
+    ftext(8, y, 2, BR_DIM, "BUILD WF14");
     ftext(8, y + 14, 2, BR_DIM, "LOG BUFFERED - AUDIO RESET: CONTROLS PAGE (SYS SUB)");
 }
 
@@ -17976,7 +18016,7 @@ static void brutal_compose(void)
     if (vis_active || idle_active || warp_splash_on()) return;   /* VIS: no skeleton */
     const char *sub = "";
     int tpl = brutal_template(&sub);
-    int fw_page = !tess_active && !scope_active && !calib_active && !controls_active && !genre_active &&
+    int fw_page = !tess_active && !scope_active && !breaks_active && !calib_active && !controls_active && !genre_active &&
                   !macro_active && !dice_active && !hooks_active;
     r36s_fw_snapshot(&br_fw);
 
@@ -18045,7 +18085,7 @@ static void brutal_compose(void)
         const char *nm = r36s_knob_name(knob_sel);
         char val[40], b[96];
         int pos = 0, span = 0;
-        if (macro_active || dice_active) {
+        if (macro_active || dice_active || breaks_active) {
             /* the strip's own cells are the focus truth here:
              * use whichever cell the page marks selected */
             for (int k = 0; k < 4; k++) {
@@ -18086,6 +18126,415 @@ focus_done:
         ftext(634 - ftext_w(b, 2), 470, 2, BR_DIM, b);
     }
     frm_pop();
+}
+/* ================================================================
+ * wf13: the BREAKS page and the seventh track (Ian, 2026-12-20:
+ * "an extra breakbeat track for the breaks", on a lineup of
+ * "kick, perc, bass, events, atmos and hook.. plus breaks").
+ *
+ * BREAKS is a HOST track on the HOOK/MACRO precedent: it is not
+ * a firmware part. Its engine is real — bank engine 46, BREAKS
+ * (DSP 44 in part_macro.cpp, a clean-room live-chop instrument
+ * designed from the study notes in amenity-reference/NOTES.md;
+ * techniques only, no Amenity code, that project is GPL-3) —
+ * running on a dedicated macro voice the host owns here. Its
+ * MIX citizenship is the ps_breaks_* state in psy.c (level /
+ * mute / meter, the HOOK pattern), drawn as the MIX page's
+ * eighth strip and as a row in the brutalist MIX field.
+ *
+ * The page sits in the SELECT cycle after OSCILLOSCOPE and
+ * before CONTROLS (the loop is 26 now). Its knobs ride the
+ * unified strip like MACRO's do: K1 VARIATION, K2 WARP,
+ * K3 FEEDBACK (the root-tuned comb), K4 FILTER (the DJ filter);
+ * RY turns the selected one, L2/R2 select, as everywhere.
+ *
+ * Page controls (the brief's map, the delegated choices named
+ * in RELEASE-wf13.md): left stick moves the slice cursor (X a
+ * slice at a time, Y a bar at a time; pushing past slice 1 or
+ * slice 32 leaves the page, the scope's edge-exit in stick
+ * form), A fires the cursor's slice as a one-shot on the next
+ * 32nd, X holds REPEAT, Y holds BUILD, B holds STRETCH, L1
+ * holds ECHO, R1 steps LO-FI, FN toggles FREEZE, D-pad U/D
+ * steps the ROLL RATE, D-pad L/R the REPEAT flavour, and
+ * right-stick X steps the loop file (the vstep hook, on this
+ * page only). Holds start on the next 16th; a release resolves
+ * at the pattern's next hit — never a gap.
+ * ================================================================ */
+
+static int breaks_active = 0;   /* also tentatively declared before render_frame() */
+static int breaks_enter_page;
+static macro_voice_t *breaks_voice;
+static int breaks_file = -1;         /* the bound breaks-bank index */
+static int brk_var, brk_warp, brk_fb, brk_filter;   /* the page knobs: 0..127, 0..127, 0..127, -64..64 */
+static int brk_lofi, brk_freeze, brk_cursor;
+static int brk_rate = 2, brk_flavour;               /* ROLL RATE index (1/16), REPEAT flavour */
+static long brk_var_hold_bar = -1;                  /* AUTO DJ: the hand's VARIATION holds to this bar */
+static const char *const brk_rate_names[4] = { "1/4", "1/8", "1/16", "1/32" };
+static const char *const brk_flavour_names[4] = { "PLAIN", "UP", "DOWN", "SHRINK" };
+static const char *const brk_lofi_names[5] = { "OFF", "22K 13B", "14K 11B", "8K 8B", "6K 6B" };
+static const char *const brk_fx_names[4] = { "REPEAT", "BUILD", "STRETCH", "ECHO" };
+#define BRK_GREEN C565(0x3F, 0xE6, 0x55)
+
+static macro_voice_t *breaks_ensure_voice(void)
+{
+    if (!breaks_voice) {
+        breaks_voice = macro_voice_new();
+        if (!breaks_voice) return NULL;
+        macro_voice_engine_raw(breaks_voice, 44);
+        macro_voice_part_hint(breaks_voice, -1);
+        logmsg("breaks: dedicated voice up (engine BREAKS, dsp 44)\n");
+    }
+    if (breaks_file < 0 && samples_breaks() > 0) {
+        breaks_file = 0;
+        warp_breaks_set_file(breaks_voice, 0);
+        logmsg("breaks: bound '%s' (1 of %d)\n", samples_break_name(0), samples_breaks());
+    }
+    return breaks_voice;
+}
+
+static void breaks_open(void)
+{
+    breaks_ensure_voice();
+    breaks_active = 1;
+    breaks_enter_page = r36s_page_now();
+    live_dirty = 1;
+    logmsg("breaks: BREAKS page on (%s)\n",
+           breaks_file >= 0 ? samples_break_name(breaks_file) : "no loop");
+}
+static void breaks_close(void)
+{
+    if (breaks_active) logmsg("breaks: BREAKS page off\n");
+    breaks_active = 0;
+    live_dirty = 1;
+}
+static int breaks_select_enc(int d)
+{
+    if (d < 0) {
+        breaks_close();
+        scope_open();
+        logmsg("breaks: BREAKS page off (back to OSCILLOSCOPE)\n");
+        return 1;
+    }
+    if (d > 0) {
+        breaks_close();
+        controls_open();
+        logmsg("breaks: BREAKS page off (on to CONTROLS)\n");
+        return 1;
+    }
+    return 1;
+}
+static void breaks_poll(void)
+{
+    if (!breaks_active) return;
+    live_dirty = 1;   /* the playhead moves: the present keeps cadence */
+    if (r36s_page_now() != breaks_enter_page) {
+        breaks_close();
+        logmsg("breaks: BREAKS page off (firmware page changed to %s)\n",
+               r36s_page_name());
+    }
+}
+
+/* --- the page's actions (the suite drives these through the
+ * real evdev path; the names say what the hand does) --- */
+static void breaks_fire_cursor(void)
+{
+    macro_voice_t *v = breaks_ensure_voice();
+    char b[8];
+    if (!v) return;
+    warp_breaks_oneshot(v, brk_cursor);
+    snprintf(b, sizeof b, "%d", brk_cursor + 1);
+    app_say("SLICE", b);
+    logmsg("breaks: one-shot slice %d\n", brk_cursor + 1);
+}
+static void breaks_hold_btn(int fx, int down)
+{
+    macro_voice_t *v = breaks_ensure_voice();
+    if (!v) return;
+    warp_breaks_hold(v, fx, down);
+    if (down) {
+        app_say(brk_fx_names[fx], "HELD");
+        logmsg("breaks: %s held\n", brk_fx_names[fx]);
+    }
+}
+static void breaks_lofi_step(void)
+{
+    macro_voice_t *v = breaks_ensure_voice();
+    if (!v) return;
+    brk_lofi = (brk_lofi + 1) % 5;
+    warp_breaks_set_lofi(v, brk_lofi);
+    app_say("LO-FI", brk_lofi_names[brk_lofi]);
+    logmsg("breaks: lo-fi %s\n", brk_lofi_names[brk_lofi]);
+}
+static void breaks_freeze_toggle(void)
+{
+    macro_voice_t *v = breaks_ensure_voice();
+    if (!v) return;
+    brk_freeze = !brk_freeze;
+    warp_breaks_set_freeze(v, brk_freeze);
+    app_say("FREEZE", brk_freeze ? "ON" : "OFF");
+    logmsg("breaks: freeze %s\n", brk_freeze ? "on" : "off");
+}
+static void breaks_rate_step(int d)
+{
+    brk_rate += d;
+    if (brk_rate < 0) brk_rate = 0;
+    if (brk_rate > 3) brk_rate = 3;
+    app_say("ROLL", brk_rate_names[brk_rate]);
+    logmsg("breaks: roll rate %s\n", brk_rate_names[brk_rate]);
+}
+static void breaks_flavour_step(int d)
+{
+    brk_flavour = (brk_flavour + d) % 4;
+    if (brk_flavour < 0) brk_flavour += 4;
+    app_say("REPEAT", brk_flavour_names[brk_flavour]);
+    logmsg("breaks: repeat flavour %s\n", brk_flavour_names[brk_flavour]);
+}
+/* right-stick X on this page steps the loop file (vstep_flick's
+ * head calls this; the announcement mirrors engine 28's) */
+static void breaks_file_step(int dir)
+{
+    macro_voice_t *v = breaks_ensure_voice();
+    int count = samples_breaks();
+    char a[48], b[48];
+    if (count <= 0) {
+        app_say("BREAKS", "NO BREAKS IN BANK");
+        logmsg("breaks: file step with an empty bank\n");
+        return;
+    }
+    if (!v) return;
+    breaks_file = (breaks_file + dir) % count;
+    if (breaks_file < 0) breaks_file += count;
+    warp_breaks_set_file(v, breaks_file);
+    vstep_bed_label_generic(samples_break_name(breaks_file), a, sizeof a);
+    snprintf(b, sizeof b, "BREAK %d OF %d", breaks_file + 1, count);
+    app_say(a, b);
+    logmsg("breaks: file %d/%d '%s'\n", breaks_file + 1, count, samples_break_name(breaks_file));
+}
+/* the left stick: the slice cursor (page-local; X steps a
+ * slice, Y a bar; pushing past either end leaves the page) */
+static int breaks_stick(int code, float snorm)
+{
+    static int latch_x, latch_y;
+    if (!breaks_active) return 0;
+    if (code == 0) {   /* X */
+        if (snorm > 0.3f) {
+            if (!latch_x) {
+                latch_x = 1;
+                if (brk_cursor >= 31) { breaks_select_enc(1); return 1; }
+                brk_cursor++;
+                live_dirty = 1;
+            }
+        } else if (snorm < -0.3f) {
+            if (!latch_x) {
+                latch_x = 1;
+                if (brk_cursor <= 0) { breaks_select_enc(-1); return 1; }
+                brk_cursor--;
+                live_dirty = 1;
+            }
+        } else latch_x = 0;
+        return 1;
+    }
+    if (code == 1) {   /* Y: a bar at a time (the strip is 4 rows of 8) */
+        if (snorm > 0.3f) {
+            if (!latch_y) {
+                latch_y = 1;
+                brk_cursor += 8;
+                if (brk_cursor > 31) brk_cursor = 31;
+                live_dirty = 1;
+            }
+        } else if (snorm < -0.3f) {
+            if (!latch_y) {
+                latch_y = 1;
+                brk_cursor -= 8;
+                if (brk_cursor < 0) brk_cursor = 0;
+                live_dirty = 1;
+            }
+        } else latch_y = 0;
+        return 1;
+    }
+    return 1;   /* the page consumes its stick */
+}
+/* every face/D-pad/FN event on the page (ev_key's head calls
+ * this first): 1 = the page took it */
+static int breaks_btn(int code, int val)
+{
+    if (!breaks_active) return 0;
+    int down = val != 0;
+    switch (code) {
+    case BTN_SOUTH: if (down) breaks_fire_cursor(); return 1;      /* A: fire the cursor's slice */
+    case BTN_NORTH: breaks_hold_btn(0, down); return 1;            /* X: REPEAT */
+    case BTN_WEST:  breaks_hold_btn(1, down); return 1;            /* Y: BUILD */
+    case BTN_EAST:  breaks_hold_btn(2, down); return 1;            /* B: STRETCH */
+    case BTN_TL:    breaks_hold_btn(3, down); return 1;            /* L1: ECHO */
+    case BTN_TR:    if (down) breaks_lofi_step(); return 1;        /* R1: LO-FI step */
+    case BTN_MODE:  if (down) breaks_freeze_toggle(); return 1;    /* FN: FREEZE (this page only) */
+    case BTN_DPAD_UP:    case KEY_UP:    if (down) breaks_rate_step(1); return 1;
+    case BTN_DPAD_DOWN:  case KEY_DOWN:  if (down) breaks_rate_step(-1); return 1;
+    case BTN_DPAD_LEFT:  case KEY_LEFT:  if (down) breaks_flavour_step(-1); return 1;
+    case BTN_DPAD_RIGHT: case KEY_RIGHT: if (down) breaks_flavour_step(1); return 1;
+    }
+    return 0;
+}
+/* RY on the page turns the selected page knob (the strip's
+ * cells are VARIATION / WARP / FEEDBACK / FILTER) */
+static int breaks_param_adjust(int dir, int step)
+{
+    char b[24];
+    if (!breaks_active) return 0;
+    int k = knob_sel & 3;
+    if (k == 0) {
+        int nv = brk_var + dir * step;
+        brk_var = nv < 0 ? 0 : nv > 127 ? 127 : nv;
+        brk_var_hold_bar = (long)(r36s_beat_tick() / 96u) + 32;   /* the hand holds VARIATION for 32 bars */
+        snprintf(b, sizeof b, "%d", brk_var);
+        app_say("VARIATION", b);
+    } else if (k == 1) {
+        int nv = brk_warp + dir * step;
+        brk_warp = nv < 0 ? 0 : nv > 127 ? 127 : nv;
+        snprintf(b, sizeof b, "%d", brk_warp);
+        app_say("WARP", b);
+    } else if (k == 2) {
+        int nv = brk_fb + dir * step;
+        brk_fb = nv < 0 ? 0 : nv > 127 ? 127 : nv;
+        snprintf(b, sizeof b, "%d", brk_fb);
+        app_say("FEEDBACK", b);
+    } else {
+        int nv = brk_filter + dir * (step > 2 ? 2 : 1);
+        brk_filter = nv < -64 ? -64 : nv > 64 ? 64 : nv;
+        if (brk_filter == 0) snprintf(b, sizeof b, "OFF");
+        else snprintf(b, sizeof b, "%s %d", brk_filter < 0 ? "LP" : "HP", brk_filter < 0 ? -brk_filter : brk_filter);
+        app_say("FILTER", b);
+    }
+    live_dirty = 1;
+    return 1;
+}
+/* AUTO DJ steering: with AUTO PLAY on and the hand off
+ * VARIATION for 32 bars, the variation cycles by phrase —
+ * the AU doctrine (the hand's turn holds, then the set steers) */
+static int breaks_eff_variation(void)
+{
+    if (r36s_autoplay_on() && (long)(r36s_beat_tick() / 96u) >= brk_var_hold_bar) {
+        int phrase = (int)(r36s_beat_tick() / 384u);
+        return 32 + (phrase % 4) * 32;   /* 32, 64, 96, 127, ... */
+    }
+    return brk_var;
+}
+
+/* the track in the mix: called from both render loops after
+ * macro_mix. No loop bound: the PCM is not touched at all (the
+ * audio identity gate's silence is this early return). Muted or
+ * at level 0 the engine is not rendered either — the pattern
+ * pauses, as a muted track should. */
+static void breaks_mix(int16_t *pcm, int frames)
+{
+    macro_voice_t *v = breaks_ensure_voice();
+    if (!v || breaks_file < 0) { ps_breaks_meter(0.0f); return; }
+    if (ps_breaks_mute_now() || ps_breaks_level_now() <= 0) { ps_breaks_meter(0.0f); return; }
+    float out[256], aux[256];
+    float gain = ps_breaks_level_now() / 100.0f;
+    float peak = 0.0f;
+    macro_voice_params(v, brk_warp / 127.0f, breaks_eff_variation() / 127.0f,
+                       brk_fb / 127.0f, (brk_filter + 64) / 128.0f);
+    warp_breaks_set_roll(v, brk_rate, brk_flavour);
+    for (int off = 0; off < frames; off += 256) {
+        int chunk = frames - off > 256 ? 256 : frames - off;
+        macro_voice_render(v, out, aux, (uint32_t)chunk);
+        for (int i = 0; i < chunk; i++) {
+            float s = out[i] * gain;
+            float a = s < 0 ? -s : s;
+            if (a > peak) peak = a;
+            int32_t m = (int32_t)(s * 32767.0f);
+            int32_t l = pcm[(off + i) * 2] + m, r = pcm[(off + i) * 2 + 1] + m;
+            pcm[(off + i) * 2] = (int16_t)(l < -32768 ? -32768 : l > 32767 ? 32767 : l);
+            pcm[(off + i) * 2 + 1] = (int16_t)(r < -32768 ? -32768 : r > 32767 ? 32767 : r);
+        }
+    }
+    ps_breaks_meter(peak);
+}
+
+/* --- the page --- */
+static void render_breaks(void)
+{
+    warp_breaks_read_t rd;
+    macro_voice_t *v = breaks_ensure_voice();
+    if (v) warp_breaks_read(v, &rd); else memset(&rd, 0, sizeof rd);
+
+    frect(0, 0, 640, 480, r36s_vis_part_col(1, 14));
+    hostpage_frame();
+    frm_push_clip(4, 4, 632, 54);
+    ftext(8, 6, 2, C_TEXT, "BREAKS");
+    {
+        int x = 8 + ftext_w("BREAKS", 2) + 8;
+        ftext(x, 6, 2, C_DIMT, page_pos_text());
+    }
+    ftext(8, 44, 2, C_DIMT, "THE LOOP, CHOPPED LIVE - 32 SLICES, TWO VOICES");
+    frm_pop();
+
+    if (!rd.has_loop) {
+        frm_push_clip(4, 200, 632, 120);
+        ftext(8, 210, 2, BRK_GREEN, "NO BREAK");
+        ftext(8, 240, 2, C_TEXT, "LOOPS IN Warp/samples/breaks/");
+        ftext(8, 276, 1, C_DIMT, "FOUR BARS OF 4/4 EACH - THEY ARE STRETCHED TO THE SET TEMPO");
+        frm_pop();
+        el_knob_strip();
+        return;
+    }
+
+    /* the loop's name and number */
+    frm_push_clip(4, 58, 632, 26);
+    {
+        char b[96], lbl[48];
+        vstep_bed_label_generic(samples_break_name(breaks_file), lbl, sizeof lbl);
+        snprintf(b, sizeof b, "%s  -  BREAK %d OF %d", lbl, breaks_file + 1, samples_breaks());
+        ftext(8, 62, 2, C_TEXT, b);
+    }
+    frm_pop();
+
+    /* the 32-slice strip: four rows of eight (the four bars).
+     * The playhead's cell is lit green, the cursor's is framed
+     * amber; a warped eighth carries its letter (S stretch,
+     * H half-speed) and every cell names the slice it sounds. */
+    for (int e = 0; e < 32; e++) {
+        int cx = 10 + (e % 8) * 78, cy = 92 + (e / 8) * 40;
+        int playing = (e == rd.play_eighth), cursor = (e == brk_cursor);
+        if (playing) frect(cx, cy, 74, 34, BRK_GREEN);
+        fborder(cx, cy, 74, 34, cursor ? 2 : 1, cursor ? BR_AMBER : BR_RULE);
+        {
+            char n[8], s[8];
+            snprintf(n, sizeof n, "%d", e + 1);
+            ftext(cx + 4, cy + 4, 1, playing ? BR_FIELD : C_DIMT, n);
+            snprintf(s, sizeof s, "%d", (int)rd.slice_of[e] + 1);
+            ftext(cx + 4, cy + 20, 1, playing ? BR_FIELD : C_TEXT, s);
+            if (rd.warp_of[e])
+                ftext(cx + 58, cy + 20, 1, playing ? BR_FIELD : BR_AMBER,
+                      rd.warp_of[e] == 1 ? "S" : "H");
+        }
+    }
+
+    /* the state rows */
+    frm_push_clip(4, 256, 632, 118);
+    {
+        char b[128];
+        snprintf(b, sizeof b, "PATTERN VAR %d WARP %d%s", rd.gen_var, rd.gen_warp,
+                 rd.frozen ? "  -  FREEZE ON" : "");
+        ftext(8, 260, 2, C_TEXT, b);
+        if (rd.roll_fx >= 0)
+            snprintf(b, sizeof b, "%s x%d  -  ROLL %s %s", brk_fx_names[rd.roll_fx],
+                     rd.roll_count, brk_rate_names[brk_rate], brk_flavour_names[brk_flavour]);
+        else if (rd.held_fx >= 0)
+            snprintf(b, sizeof b, "HOLDING %s  -  ROLL %s %s", brk_fx_names[rd.held_fx],
+                     brk_rate_names[brk_rate], brk_flavour_names[brk_flavour]);
+        else
+            snprintf(b, sizeof b, "ROLL %s  -  REPEAT %s", brk_rate_names[brk_rate],
+                     brk_flavour_names[brk_flavour]);
+        ftext(8, 288, 2, C_TEXT, b);
+        snprintf(b, sizeof b, "LO-FI %s", brk_lofi_names[brk_lofi]);
+        ftext(8, 316, 2, C_TEXT, b);
+        ftext(8, 348, 1, C_DIMT, "STICK CURSOR - A FIRE - X REPEAT Y BUILD B STRETCH L1 ECHO");
+        ftext(8, 362, 1, C_DIMT, "R1 LO-FI - FN FREEZE - DPAD RATE + FLAVOUR - RS-X FILE - STICK PAST THE END LEAVES");
+    }
+    frm_pop();
+    el_knob_strip();   /* the frame (the page's knobs ride the strip) */
 }
 /* ------------------------------------------------------- native render --- */
 /* One 256-frame block (APP_BLOCK) through the real engine. The app
@@ -19110,6 +19559,9 @@ static int pcm_fd = -1;
 static snd_pcm_t *libpcm;   /* v8: non-NULL while the libasound route is live */
 static int alsa_backend;    /* v8: 0 none, 1 libasound, 2 direct ioctls */
 static uint32_t alsa_buffer_frames;   /* reapproach: the granted buffer, published like alsa_period_frames */
+static int alsa_rate_hz = 44100;   /* wf14: the negotiated rate, published by whichever route opened the device (44100 until one does: the headless and null routes render in the 44100 domain by construction). The loop engines (part_macro.cpp) convert transport ticks into frames with it -- they assume no rate of their own. */
+int host_audio_rate(void) { return alsa_rate_hz; }
+void host_audio_rate_set(int hz) { if (hz > 0) alsa_rate_hz = hz; }
 static uint32_t alsa_granted_period;   /* reapproach: the granted period on either route (alsa_period_frames is libasound-only and declared later) */
 static char alsa_opened_name[128];    /* reapproach: the device/node actually opened (empty = none) */
 static unsigned alsa_xruns;        /* xruns since start (diagnostic) */
@@ -19220,6 +19672,7 @@ static int alsa_setup_node(const char *path, int *out_fd)
     }
     /* Read back what the kernel actually chose. */
     unsigned got_rate = IV(&hp, SNDRV_PCM_HW_PARAM_RATE)->min;
+    host_audio_rate_set((int)got_rate);   /* wf14: publish the negotiated rate for the loop engines */
     unsigned got_ch = IV(&hp, SNDRV_PCM_HW_PARAM_CHANNELS)->min;
     unsigned got_per = IV(&hp, SNDRV_PCM_HW_PARAM_PERIOD_SIZE)->min;
     unsigned got_buf = IV(&hp, SNDRV_PCM_HW_PARAM_BUFFER_SIZE)->min;
@@ -19663,8 +20116,11 @@ static int alsa_lib_setup(const char *dev, snd_pcm_t **out)
         if (rc < 0) goto hw_fail;
         /* Read back what was actually granted (may be clamped). */
         snd_pcm_uframes_t got_per = 0, got_buf = 0;
+        unsigned int got_rate = 0;   /* wf14: the granted rate, read back like the rest */
         snd_pcm_hw_params_get_period_size(hp, &got_per, 0);
         snd_pcm_hw_params_get_buffer_size(hp, &got_buf);
+        snd_pcm_hw_params_get_rate(hp, &got_rate, 0);
+        if (got_rate) host_audio_rate_set((int)got_rate);   /* wf14: publish it for the loop engines */
         /* Start playback once one period is buffered (same as the
          * old set_params behaviour and the ioctl path). */
         snd_pcm_sw_params_t *sp = NULL;
@@ -20210,6 +20666,7 @@ static void ev_key(int code, int value)
      * standard codes. Any other press (including FN, 0x2c4) cancels. */
     if (quit_confirm_armed && press && code != BTN_START && code != BTN_SELECT && code != BTN_TRIGGER_HAPPY1 && code != BTN_TRIGGER_HAPPY2)
         quit_cancel("other input");
+    if (breaks_btn(code, value)) return;   /* wf13: the BREAKS page's buttons (breaks_btn gates on the page) */
     int bit = 0;
     switch (code) {
     case BTN_TRIGGER_HAPPY2:
@@ -20312,6 +20769,7 @@ static void ev_abs(int code, int value)
              * deflection — every other page falls through to the
              * stick's ordinary jobs below. */
             if (sax < 2 && fxgrid_stick(sax, snorm)) return;
+            if (sax < 2 && breaks_stick(sax, snorm)) return;   /* wf13: the BREAKS page's slice cursor (same normalised path) */
         }
     }
     /* v18: idle screensaver — a stick move is input too (and it exits
@@ -20458,7 +20916,7 @@ static void ev_abs(int code, int value)
     if (axis == 3) {   /* right stick Y: the selected knob's level */
         if (tess_active) { stick_state[axis] = state; return; }   /* max2: on TESSERACT the right stick is the pad (W/Z) */
         if (state != 0 && state != stick_state[axis]) {
-            if (!macro_param_adjust(state == 1 ? +1 : -1, 4) && !dice_sides_adjust(state == 1 ? +1 : -1))   /* v24-p1: on MACRO, the right stick adjusts the selected parameter (coarse); v29e: on DICE with K1 selected, it sets the die's SIDES */
+            if (!breaks_param_adjust(state == 1 ? +1 : -1, 4) && !macro_param_adjust(state == 1 ? +1 : -1, 4) && !dice_sides_adjust(state == 1 ? +1 : -1))   /* v24-p1: on MACRO, the right stick adjusts the selected parameter (coarse); v29e: on DICE with K1 selected, it sets the die's SIDES; wf13: on BREAKS, the page's selected knob */
                 panel_enc(E_K1 + knob_sel, state == 1 ? +1 : -1);
             stick_state[axis] = state;
         } else if (state == 0) {
@@ -20582,6 +21040,8 @@ static void script_parse(const char *s)
         if (!done && !strncmp(act, "tesswz:", 7)) { int tw = 0, tz = 0; sscanf(act + 7, "%d:%d", &tw, &tz); script_add(ms, 51, tw, tz); done = 1; }   /* max2: the pad's W/Z (-100..100) */
         if (!done && !strncmp(act, "rsx:", 4)) { int rd = atoi(act + 4); script_add(ms, 52, rd < 0 ? -1 : 1, 0); script_add(ms + 100, 53, 0, 0); done = 1; }   /* max2vstep: rsx:DIR — a right-stick X flick through the real ev_abs path (deflect, centre 100 ms later) */
         if (!done && !strcmp(act, "scope")) { script_add(ms, 54, 0, 0); done = 1; }   /* wf11: open the OSCILLOSCOPE page */
+        if (!done && !strcmp(act, "breaks")) { script_add(ms, 55, 0, 0); done = 1; }   /* wf13: open the BREAKS page */
+        if (!done && !strncmp(act, "bkhold:", 7)) { script_add(ms, 18, BTN_NORTH, 0); script_add(ms + (uint32_t)atoi(act + 7), 19, BTN_NORTH, 0); done = 1; }   /* wf13: hold X (REPEAT on BREAKS) */
         if (!done && !strncmp(act, "hook:", 5)) {   /* v15: hook:OFF|FLIM|HELIOSPHAN */
             for (int h = 0; h < HOOK_N && !done; h++)
                 if (!strcmp(act + 5, hook_name(h))) { script_add(ms, 15, h, 0); done = 1; }
@@ -20767,6 +21227,7 @@ static void script_apply(uint32_t ms)
         case 51: tess_set_wz(script_evs[i].a, script_evs[i].b); break;   /* max2: script "tesswz:W:Z" */
         case 52: ev_abs(ABS_RX, script_evs[i].a > 0 ? 25000 : -25000); break;   /* max2vstep: script "rsx:DIR" deflect */
         case 54: scope_open(); break;   /* wf11: script "scope" */
+        case 55: breaks_open(); break;   /* wf13: script "breaks" */
         case 53: ev_abs(ABS_RX, 0); break;   /* max2vstep: script "rsx:DIR" centre */
         case 27: ps_glitch(script_evs[i].a); break;   /* v25: script "glitch:N" (the MIX GLITCH knob's amount, 0..100) */
         case 28: { int c0 = 0, c1 = 0, c2 = 0; r36s_expect("glitch_chop", &c0); r36s_expect("glitch_rev", &c1); r36s_expect("glitch_stut", &c2); logmsg("glitch: counts CHOP %d REVERSE %d STUTTER %d (amount %d)\n", c0, c1, c2, ps_glitch_now()); break; }   /* v25: script "glitchlog" */
@@ -21622,6 +22083,7 @@ logmsg("v23: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
             genre_poll();   /* v24: a firmware page change closes GENRE */
         tess_poll();   /* max2: a firmware page change closes TESSERACT; the axes drive while open */
         scope_poll();   /* wf11: a firmware page change closes OSCILLOSCOPE */
+        breaks_poll();   /* wf13: a firmware page change closes BREAKS */
             hooks_rotate_poll();   /* v18: a new AUTO PLAY chapter picks a random hook */
             hook_follow_poll();   /* v24: re-assert the hook's follow root after a chapter change */
             macro_chapter_poll();   /* v24-p1: a new AUTO PLAY chapter re-rolls the MACRO track */
@@ -21644,6 +22106,7 @@ logmsg("v23: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
                 audio_watch_poll(0);   /* v39: the audio watcher (rendered-time, same logic as on device) */
                 hook_mix(abuf, got);   /* v15: the hook synth, before gain/tape like the engine audio */
                 macro_mix(abuf, got);   /* v24-p1: the MACRO track, after the hooks, before gain/tape */
+                breaks_mix(abuf, got);   /* wf13: the BREAKS track, after MACRO, before the FX bus */
                 fx_mix(abuf, got);   /* wf12: the FX page's master-bus stutters/gestures (bypassed when off) */
                 gain_apply(abuf, got);
                 vis_feed(abuf, got);   /* v14: VIS waveform + spectrum */
@@ -21887,6 +22350,7 @@ logmsg("v23: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
         genre_poll();   /* v24: a firmware page change closes GENRE */
         tess_poll();   /* max2: a firmware page change closes TESSERACT; the axes drive while open */
         scope_poll();   /* wf11: a firmware page change closes OSCILLOSCOPE */
+        breaks_poll();   /* wf13: a firmware page change closes BREAKS */
         hooks_rotate_poll();   /* v18: a new AUTO PLAY chapter picks a random hook */
         hook_follow_poll();   /* v24: re-assert the hook's follow root after a chapter change */
         macro_chapter_poll();   /* v24-p1: a new AUTO PLAY chapter re-rolls the MACRO track */
@@ -21897,6 +22361,7 @@ logmsg("v23: gain %.2fx, tempo %s, master %d, native (no wasm)\n", audio_gain,
             uint32_t got = native_render(abuf);
             hook_mix(abuf, got);   /* v15: the hook synth, before gain/tape like the engine audio */
             macro_mix(abuf, got);   /* v24-p1: the MACRO track, after the hooks, before gain/tape */
+            breaks_mix(abuf, got);   /* wf13: the BREAKS track, after MACRO, before the FX bus */
             fx_mix(abuf, got);   /* wf12: the FX page's master-bus stutters/gestures (bypassed when off) */
             gain_apply(abuf, got);
             vis_feed(abuf, got);   /* v14: VIS waveform + spectrum */

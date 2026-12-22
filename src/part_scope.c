@@ -73,8 +73,8 @@ static int scope_select_enc(int d)
     }
     if (d > 0) {
         scope_close();
-        controls_open();
-        logmsg("scope: OSCILLOSCOPE page off (on to CONTROLS)\n");
+        breaks_open();
+        logmsg("scope: OSCILLOSCOPE page off (on to BREAKS)\n");
         return 1;
     }
     return 1;
